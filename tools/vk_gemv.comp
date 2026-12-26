@@ -1,0 +1,42 @@
+#version 450
+/* y[row] = dot(A[row, :], x) for a row-major A (m x n).
+ * One workgroup per output row, 64 invocations reduce the row. */
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint m;
+    uint n;
+} pc;
+
+shared float partial[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.m) {
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint col = tid; col < pc.n; col += 64u) {
+        acc += a[row * pc.n + col] * x[col];
+    }
+    partial[tid] = acc;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            partial[tid] += partial[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        y[row] = partial[0];
+    }
+}

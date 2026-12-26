@@ -1,0 +1,55 @@
+# build products
+/fold8
+/fold8.*
+*.o
+*.pyc
+__pycache__/
+
+# compiled tools (sources sit next to them)
+/tools/q4_ref
+/tools/bench_deq
+/tools/bench_fastpaths
+/tools/bench_gemm
+/tools/bench_hl
+/tools/bench_iq1
+/tools/bench_kq8
+/tools/bench_ple_gather
+/tools/bench_tern
+/tools/bw_probe
+/tools/check_logits
+/tools/debug_logits
+/tools/htp/ref_tests/qwen4_engine
+/tools/htp/ref_tests/qwen4_engine_dbg
+/tools/llama_dump
+/tools/llama_greedy
+/tools/llama_logits
+/tools/npu_probe
+/tools/out_gguf_budget
+/tools/sme_probe
+/tools/sme_readout_probe
+/tools/storage_diag
+/tools/test_bf16_dot
+/tools/test_deq_exact
+/tools/test_dot_canon
+/tools/test_iq1_hl
+/tools/test_iq1_int8
+/tools/test_iq1m_hl
+/tools/test_iq2_hl
+/tools/test_kernels
+/tools/test_kq8_hl
+/tools/test_prefill_fused
+/tools/test_q8_hl
+/tools/test_sme
+/tools/test_smmla
+/tools/test_vk
+/tools/ufs_probe
+
+# compiled probes, generated DSP code, and vendor libraries copied from the phone
+/tools/gpu/out/
+/tools/htp/out/
+
+# local run output and settings
+*.log
+*.err
+*.out
+.claude/

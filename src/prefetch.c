@@ -1,0 +1,142 @@
+/* prefetch.c - fire-and-forget O_DIRECT reads into caller buffers (see prefetch.h) */
+#define _GNU_SOURCE
+#include "prefetch.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+
+/* O_DIRECT into a destination get_user_pages cannot pin (a dma-buf mmap,
+ * VM_PFNMAP: the GPU expert arena, FOLD8_GPU_EXPERTS) fails with EFAULT;
+ * read those through a per-thread 4K-aligned bounce buffer instead. */
+#include <stdlib.h>
+static ssize_t pread_bounce(int fd, void *dst, size_t len, off_t off) {
+    static __thread unsigned char *bb;
+    enum { BB = 1 << 20 };
+    if (!bb && posix_memalign((void **)&bb, 4096, BB) != 0) { bb = NULL; errno = ENOMEM; return -1; }
+    size_t n = len < BB ? len : BB;
+    size_t an = (n + 4095) & ~(size_t)4095;
+    ssize_t r = pread(fd, bb, an, off);
+    if (r <= 0) return r;
+    if ((size_t)r > n) r = (ssize_t)n;
+    memcpy(dst, bb, (size_t)r);
+    return r;
+}
+
+typedef struct {
+    uint64_t off; size_t cap; void *dst;
+    _Atomic int state;      /* 0 free, 1 queued, 2 running, 3 done, 4 error */
+} pfq_job;
+
+struct pfq {
+    int fd, nth;
+    pthread_t th[PFQ_MAX_THREADS];
+    pthread_mutex_t mu;
+    pthread_cond_t cv, done_cv;
+    pfq_job job[PFQ_MAX_JOBS];
+    int head, tail;          /* queue of job indices [head, tail) mod MAX */
+    int queue[PFQ_MAX_JOBS];
+    int stop;
+    _Atomic uint64_t bytes, reads;
+};
+
+static void *pfq_thread(void *arg) {
+    pfq *q = (pfq *)arg;
+    for (;;) {
+        pthread_mutex_lock(&q->mu);
+        while (q->head == q->tail && !q->stop) pthread_cond_wait(&q->cv, &q->mu);
+        if (q->stop && q->head == q->tail) { pthread_mutex_unlock(&q->mu); return NULL; }
+        int j = q->queue[q->head % PFQ_MAX_JOBS];
+        q->head++;
+        pthread_mutex_unlock(&q->mu);
+        pfq_job *jb = &q->job[j];
+        atomic_store(&jb->state, 2);
+        size_t got = 0;
+        int err = 0;
+        while (got < jb->cap) {
+            ssize_t r = pread(q->fd, (char *)jb->dst + got, jb->cap - got, (off_t)(jb->off + got));
+            if (r < 0 && errno == EFAULT)
+                r = pread_bounce(q->fd, (char *)jb->dst + got, jb->cap - got, (off_t)(jb->off + got));
+            if (r < 0) { if (errno == EINTR) continue; err = 1; break; }
+            if (r == 0) break;           /* EOF: tail of the file, padding only */
+            got += (size_t)r;
+        }
+        atomic_fetch_add(&q->bytes, got);
+        atomic_fetch_add(&q->reads, 1);
+        pthread_mutex_lock(&q->mu);
+        atomic_store(&jb->state, err ? 4 : 3);
+        pthread_cond_broadcast(&q->done_cv);
+        pthread_mutex_unlock(&q->mu);
+    }
+}
+
+pfq *pfq_open(const char *path, int nthreads) {
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > PFQ_MAX_THREADS) nthreads = PFQ_MAX_THREADS;
+    int fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    pfq *q = (pfq *)calloc(1, sizeof(*q));
+    if (!q) { close(fd); return NULL; }
+    q->fd = fd;
+    pthread_mutex_init(&q->mu, NULL);
+    pthread_cond_init(&q->cv, NULL);
+    pthread_cond_init(&q->done_cv, NULL);
+    for (int i = 0; i < nthreads; i++) {
+        if (pthread_create(&q->th[i], NULL, pfq_thread, q) != 0) break;
+        q->nth++;
+    }
+    if (!q->nth) { pfq_close(q); return NULL; }
+    return q;
+}
+
+void pfq_close(pfq *q) {
+    if (!q) return;
+    pthread_mutex_lock(&q->mu);
+    q->stop = 1;
+    pthread_cond_broadcast(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+    for (int i = 0; i < q->nth; i++) pthread_join(q->th[i], NULL);
+    if (q->fd >= 0) close(q->fd);
+    free(q);
+}
+
+int pfq_submit(pfq *q, uint64_t off, size_t len, void *dst) {
+    uint64_t a = off & ~(uint64_t)4095;
+    size_t cap = (size_t)(((off - a) + len + 4095) & ~(uint64_t)4095);
+    pthread_mutex_lock(&q->mu);
+    if (q->tail - q->head >= PFQ_MAX_JOBS) { pthread_mutex_unlock(&q->mu); return -1; }
+    int j = -1;
+    for (int i = 0; i < PFQ_MAX_JOBS; i++)
+        if (atomic_load(&q->job[i].state) == 0) { j = i; break; }
+    if (j < 0) { pthread_mutex_unlock(&q->mu); return -1; }
+    q->job[j].off = a; q->job[j].cap = cap; q->job[j].dst = dst;
+    atomic_store(&q->job[j].state, 1);
+    q->queue[q->tail % PFQ_MAX_JOBS] = j;
+    q->tail++;
+    pthread_cond_signal(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+    return j;
+}
+
+int pfq_poll(pfq *q, int t) {
+    int s = atomic_load(&q->job[t].state);
+    return s == 3 ? 1 : s == 4 ? -1 : 0;
+}
+
+int pfq_wait(pfq *q, int t) {
+    int s = atomic_load(&q->job[t].state);
+    if (s < 3) {
+        pthread_mutex_lock(&q->mu);
+        while ((s = atomic_load(&q->job[t].state)) < 3) pthread_cond_wait(&q->done_cv, &q->mu);
+        pthread_mutex_unlock(&q->mu);
+    }
+    atomic_store(&q->job[t].state, 0);
+    return s == 3 ? 0 : -1;
+}
+
+uint64_t pfq_bytes(pfq *q) { return q ? atomic_load(&q->bytes) : 0; }
+uint64_t pfq_reads(pfq *q) { return q ? atomic_load(&q->reads) : 0; }

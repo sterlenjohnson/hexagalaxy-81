@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>fold8 engine explained</title>
+<meta name="claude:search" content="An illustrated explainer of fold8, a C inference engine that runs the Qwen4-35B-A3B language model on a Galaxy Z Fold 8 Ultra. A switchable chip map shows what the CPU, NPU, memory and flash do while reading a prompt or writing an answer, followed by long conversations, next-token guessing, speed history, time breakdown, accuracy checks, failed experiments, limits and commands. Cobalt and white engineering datasheet style. Also: on-device LLM, architecture overview.">
+<meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0d14,#eef1fb);--soft:light-dark(#4a5064,#a9b2cc);--zone:light-dark(#eef2ff,#141a2e);--line:light-dark(#c4cdea,#303a5c);--co:light-dark(#1240e0,#7f9bff);--on:light-dark(#fff,#0a0d18);--idle:light-dark(#dde3f5,#222a44)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.big{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;line-height:1.08;text-wrap:balance;margin:0}
+h1{font-size:clamp(32px,5vw,50px)}h2{font-size:clamp(24px,3.2vw,34px);margin-bottom:12px}h3{font-size:18px;line-height:1.25}
+p{max-width:68ch;margin:0 0 14px}
+.band{padding:clamp(28px,4vw,56px) max(16px,calc((100vw - 1180px)/2))}
+.zone{background:var(--zone)}
+header.band{background:#1240e0;color:#fff;padding-block:clamp(24px,3vw,40px)}
+header p{margin:12px 0 0;font-size:17px}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:24px}
+.big{font-size:clamp(26px,4.4vw,44px);display:block}
+.figs span{font-size:14px;display:block;line-height:1.4}
+.modes{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+button{font:500 16px Inter,sans-serif;min-height:44px;padding:8px 18px;border:1.5px solid var(--co);background:transparent;color:var(--co);border-radius:4px;cursor:pointer}
+button[aria-pressed=true]{background:var(--co);color:var(--on)}
+button:focus-visible,a:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.map{border:2px solid var(--ink);border-radius:18px;padding:clamp(10px,2vw,20px);background:var(--bg)}
+.chip{display:grid;grid-template-columns:2fr 1.5fr 1fr;gap:10px}
+.u{background:var(--idle);border-radius:6px;padding:12px;min-height:148px}
+.u.on{background:var(--co);color:var(--on)}
+.u p,.flow{font-size:14px;line-height:1.4;margin:6px 0 0}
+.flow{margin:8px 4px;font-weight:500;color:var(--co)}
+.row{display:flex;gap:3px}.row div{padding:10px 8px;font-size:13px;line-height:1.3;border-radius:4px;background:var(--idle);overflow-wrap:anywhere}
+.row .on{background:var(--co);color:var(--on)}.row b{display:block;font-weight:600}
+.lab{font-weight:600;font-size:14px;margin:0 4px 6px}
+figcaption{font-size:14px;color:var(--soft);margin-top:12px;max-width:80ch}figure{margin:0}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(24px,4vw,56px)}
+.bar{display:grid;grid-template-columns:minmax(0,11.5em) minmax(0,1fr) 4.2em;gap:10px;align-items:center;padding:6px 0;font-size:15px;line-height:1.3}
+.bar small{display:block;color:var(--soft);font-size:13px}
+.bar i{display:block;height:22px;background:var(--co);border-radius:2px}.bar.d i{background:var(--soft)}
+.bar b{font-variant-numeric:tabular-nums;text-align:right}
+.two h3{margin-bottom:8px}
+.note{font-size:14px;color:var(--soft)}
+table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:left;padding:10px 14px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}th{font-weight:600}
+dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px clamp(24px,4vw,56px);margin:0}dt{font-weight:600}dd{margin:4px 0 0;color:var(--soft)}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:14px;overflow-x:auto;font-size:14px;margin:0 0 12px}code{font-family:ui-monospace,Menlo,monospace;font-size:.92em;overflow-wrap:anywhere}pre code{overflow-wrap:normal}
+@media(max-width:640px){.chip{grid-template-columns:1fr 1fr}.chip .u:first-child{grid-column:1/-1}.u{min-height:0}.two,dl{grid-template-columns:minmax(0,1fr)}.bar{grid-template-columns:minmax(0,8.5em) minmax(0,1fr) 3.6em}
+.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{border:0;padding:2px 0}.stack td:first-child{font-weight:600}}
+</style></head><body>
+<header class="band">
+<h1>fold8 runs a 35-billion-parameter model on a phone</h1>
+<p>It is a from-scratch C engine for the Galaxy Z Fold 8 Ultra, running in Termux without root. The model, Qwen4-35B-A3B, takes 21.3 GB on disk. The phone has about 11 GB of RAM.</p>
+<div class="figs">
+<div><b class="big">118–121</b><span>tokens per second reading a 929-token prompt</span></div>
+<div><b class="big">20–25</b><span>tokens per second writing a 64-token answer on a cool phone</span></div>
+<div><b class="big">about 10</b><span>tokens per second over 1,500 tokens, once the phone is hot</span></div>
+</div>
+</header>
+
+<section class="band">
+<h2>Which part of the phone does what</h2>
+<div class="modes" role="group" aria-label="What the engine is doing"><button id="read" aria-pressed="true">Reading a prompt</button><button id="write" aria-pressed="false">Writing an answer</button></div>
+<figure><div class="map" aria-live="polite">
+<div class="chip">
+<div class="u on"><h3>CPU, 6 threads</h3><p id="cpu"></p></div>
+<div class="u" id="npuBox"><h3>Hexagon NPU</h3><p id="npu"></p></div>
+<div class="u"><h3>Adreno GPU</h3><p>Idle by default. Sending it work made writing slower.</p></div>
+</div>
+<p class="flow" id="f1"></p>
+<p class="lab">RAM, about 11 GB in total</p>
+<div class="row"><div class="on" style="flex:1.6"><b>1.6 GB</b>core weights, pinned</div><div class="on" style="flex:3"><b>2–3 GB</b>most-used experts</div><div style="flex:6.4"><b>the rest</b>Android, conversation state, file cache</div></div>
+<p class="flow" id="f2"></p>
+<p class="lab">Flash storage, 21.3 GB of model files</p>
+<div class="row"><div class="on" style="flex:7.9"><b>7.9 GB</b>all the experts</div><div style="flex:1.9"><b>1.9 GB</b>core file, copied to RAM at start</div><div class="on" style="flex:11.5"><b>11.5 GB</b>Engram lookup table</div></div>
+</div><figcaption>Blue parts are working in the selected mode. Block widths within the RAM and flash rows are roughly to scale. The core weights on flash are the saved file: 1.6 GB is copied into RAM at start and used from there. The other 0.3 GB is the word-embedding table, where each token needs only one 1.2 KB row.</figcaption></figure>
+</section>
+
+<section class="band zone">
+<h2>Three ideas make it fit and keep it moving</h2>
+<dl>
+<div><dt>Only a few experts run per token</dt><dd>Each of the 40 layers holds 256 small expert networks and picks 8 per token. The engine keeps the popular ones in RAM and fetches the others from flash, several at once, while cached ones are already computing. In long runs 93–98% of lookups hit the cache.</dd></div>
+<div><dt>The biggest file is barely read</dt><dd>The Engram table is more than half of the download, but a token needs only about 16 of its rows. It stays on flash.</dd></div>
+<div><dt>It guesses one token ahead</dt><dd>A small draft layer proposes the next token in about 10 ms. The full model then checks two positions together in roughly 120–135 ms. A right guess yields two tokens for one pass. Recent 150 to 200-token runs averaged about 1.7 to 1.9 tokens per pass.</dd></div>
+<div><dt>The NPU stays on the line</dt><dd>30 of the 40 layers use gated DeltaNet, a recurrent form of attention. While reading, its core math runs on the NPU’s matrix unit. A worker there watches shared memory for jobs, which cut the hand-off cost from about 1.1 ms to 0.12 ms per job.</dd></div>
+</dl>
+</section>
+
+<section class="band">
+<h2>Conversations can now run past 2,048 tokens</h2>
+<div class="two">
+<div><p>The model was trained to look back at a selection of the conversation, not all of it. Its 10 full-attention layers score the history in blocks of 4 tokens and read only the best 512 blocks, plus the newest few tokens. The engine now does the same.</p>
+<p>The window can be set as high as 131,072 tokens. The default is still 2,048, and up to that length nothing changes. History takes about 44 KB of RAM per token, or about 12 KB in the 8-bit format.</p></div>
+<div><h3>Compared with llama.cpp on a 5,200-token text</h3>
+<table class="stack"><thead><tr><th>Looking back at</th><th>KL</th><th>Same top pick</th></tr></thead><tbody>
+<tr><td>Best 512 blocks (new)</td><td>KL 0.0014</td><td>94.8% same</td></tr>
+<tr><td>Everything</td><td>KL 0.0016</td><td>91.7% same</td></tr>
+</tbody></table>
+<p class="note" style="margin-top:12px">Scored on the last 96 positions. The gap is too small to prove better answers. In one timed pair after a 3,786-token prompt, writing ran at 9.5 tokens per second against 8.1 when reading everything.</p></div>
+</div>
+</section>
+
+<section class="band zone">
+<h2>Better guesses on long prompts, quicker second tries</h2>
+<div class="two">
+<div><h3>Guesses that were right</h3><div id="ac"></div>
+<p style="margin-top:14px">The draft layer used to see none of the prompt. Now it gets all of it, which helps when the answer draws on a long text. The written text is identical either way.</p>
+<p>Guessing also stays on when answers are sampled with a temperature, where it used to switch off.</p></div>
+<div><h3>Wait before the server starts answering</h3><div id="ck"></div>
+<p style="margin-top:14px">The new built-in server speaks the OpenAI, Anthropic and Ollama formats. It saves its state at the end of each prompt, so a retry or an edited reply no longer means reading the whole conversation again.</p></div>
+</div>
+<p class="note" style="margin-top:14px">Better guesses have not yet shown up as speed. In the one cooled pair timed, the new version needed 82 passes instead of 94 but wrote 12.1 tokens per second against 12.6. The waits are single runs on a warm phone with about 1,800 tokens of history, and the phone was hotter for the 48-second one.</p>
+</section>
+
+<section class="band">
+<h2>Reading is over ten times faster than on 19 December</h2>
+<div class="two">
+<div><h3>Reading, tokens per second</h3><div id="pp"></div></div>
+<div><h3>Writing, tokens per second</h3><div id="tg"></div></div>
+</div>
+<p class="note" style="margin-top:14px">Prompts and lengths changed along the way, so treat these as milestones, not a controlled series. The grey bars are 1,500-token runs, where heat matters. Phone temperature alone moves results by 10% or more. The last writing bar is the average of six cool runs, from 21.1 to 24.6. Earlier logs show the version from before 24 December already reaching about 19.5 to 21.4 in similar short tests.</p>
+</section>
+
+<section class="band zone">
+<div class="two">
+<div><h2>Where reading time goes</h2><p>Seconds spent on the 929-token prompt, 7.86 s in total.</p><div id="st"></div></div>
+<div><h2>Heat limits long answers</h2><p>Writing starts at 20 to 25 tokens per second on a cool phone. In 150-token tests it fell from 20 to between 10 and 14 once the phone was hot. After a 1,008-token prompt it ran at about 12.</p><p>CPU clocks drop to about 1.25 GHz within 67 seconds of continuous writing. Memory speed does not drop, and cache misses, swapping and flash waits were each measured and ruled out.</p><p>Full attention also gets slower as the conversation grows. So the gains that last are the ones that give the CPU less work per token. Checking guesses in 8-bit instead of 16-bit arithmetic added 9.4% on 1,500-token runs.</p></div>
+</div>
+</section>
+
+<section class="band">
+<h2>Speedups are checked against full precision</h2>
+<p>Each shortcut is scored on 117 text positions against the engine’s own 32-bit run. KL measures how far the predicted probabilities move (0 is identical). Top pick is how often the most likely token stays the same.</p>
+<table class="stack"><thead><tr><th>Setting</th><th>KL</th><th>Top pick unchanged</th></tr></thead><tbody>
+<tr><td>Reading, CPU only</td><td>KL 0.0017</td><td>100%</td></tr>
+<tr><td>Reading with the NPU (default)</td><td>KL 0.0032</td><td>100%</td></tr>
+<tr><td>Writing (default)</td><td>KL 0.0128</td><td>96.6% unchanged</td></tr>
+<tr><td>Skipping 21% of experts (off by default)</td><td>KL 0.043</td><td>91.4% unchanged</td></tr>
+</tbody></table>
+<p class="note" style="margin-top:12px">This measures the engine’s shortcuts only. It does not measure what the model lost when its weights were compressed, and it is not a benchmark of answer quality.</p>
+</section>
+
+<section class="band zone">
+<h2>What did not work</h2>
+<table class="stack"><thead><tr><th>Idea</th><th>Result</th></tr></thead><tbody>
+<tr><td>Moving attention and the output head to the GPU</td><td>Writing fell from 9.80 to 5.78 tokens per second. Each hand-off costs at least 0.19 ms, about 250 times per token.</td></tr>
+<tr><td>Writing on the NPU matrix unit</td><td>It can do about 12 trillion operations per second, but each new token needs fresh weights from memory, and memory is the limit.</td></tr>
+<tr><td>Drafting a longer block of tokens (DFlash2)</td><td>Tied on code and lost about 16% on prose. Every extra token to check costs 45–50 ms.</td></tr>
+<tr><td>Cleverer matching of guesses to sampled answers</td><td>Two methods made only 1 to 5 more guesses in 100 come out right, so the simple exact match stayed.</td></tr>
+<tr><td>Four extra code speedups from 24 December</td><td>No measurable gain on short answers: 22.9 tokens per second with them, 23.6 without, averaged over six runs each. Single runs ranged from 20.1 to 24.5. They stay on because the output is identical.</td></tr>
+<tr><td>Pinning a 6 GB expert cache</td><td>Android ran short of memory and killed Termux.</td></tr>
+<tr><td>Using all 8 CPU threads</td><td>20% slower once hot. Six is the default.</td></tr>
+</tbody></table>
+</section>
+
+<section class="band">
+<h2>Limits and open work</h2>
+<dl>
+<div><dt>Long conversations are lightly tested</dt><dd>The longest text checked so far is 5,200 tokens. Going past 2,048 needs the <code>-c</code> option, and chat mode still starts fresh when the window fills.</dd></div>
+<div><dt>Unsettled: how much faster the 25 December changes are</dt><dd>On short answers they make no measurable difference. On long prompts each comparison was timed only once, which cannot separate a small gain from phone temperature.</dd></div>
+<div><dt>Unsettled: looking up table rows in parallel</dt><dd>Meant to speed up reading. A 1,008-token prompt ran at 115 and 129 tokens per second with it, 100 and 115 without. Two runs each is too few to be sure.</dd></div>
+<div><dt>Unsettled: resuming against rereading</dt><dd>Resuming from a saved state matches never having stopped, bit for bit. But in the server test, rereading the whole conversation from scratch gave a differently worded answer. The cause has not been traced.</dd></div>
+<div><dt>To recheck: guessing with a temperature</dt><dd>It gave the same text as plain writing at two settings. The sampling code was rewritten after that test, which has not been run again.</dd></div>
+<div><dt>Short prompts gain little from the NPU</dt><dd>At 140 tokens the NPU path is about even with the CPU.</dd></div>
+<div><dt>To measure: stream mixing on all threads</dt><dd>This is now built in and on by default while reading. The 1.66 s shown above was measured before it.</dd></div>
+<div><dt>Next: run the experts on the NPU while reading</dt><dd>Another project reports 171–172 tokens per second this way on the same NPU generation, with a related model in a different format.</dd></div>
+<div><dt>Unsettled: skipping weak experts</dt><dd>It gave about 5% in 200-token runs at a visible accuracy cost. The 1,500-token test has no result yet.</dd></div>
+<div><dt>The demo that inspired this is still ahead</dt><dd>A public video claims about 520 tokens per second reading and 22 writing on a Fold 8. No code or independent reproduction had been found when this was last checked.</dd></div>
+</dl>
+</section>
+
+<section class="band zone">
+<h2>Run it</h2>
+<p>Build in Termux, then open a chat. These commands assume both model files are in <code>~/models/qwen4</code>.</p>
+<pre><code id="cmd">cd ~/fold8-engine && make
+M=~/models/qwen4/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+E=~/models/qwen4/Qwen4-35B-A3B-engram-IQ4_NL.gguf
+./fold8 -m "$M" --engram "$E" --chat</code></pre>
+<button id="copy">Copy commands</button>
+<p style="margin-top:20px">To run the server with a longer window, replace <code>--chat</code> with <code>--serve -c 8192 --kv-type q8_0</code>. It listens on <code>127.0.0.1:8080</code>, so only apps on the phone can reach it.</p>
+<p style="margin-top:20px">Keep Termux in the foreground. In the background, Android moves it to slower cores and everything runs 2–4 times slower. To turn the NPU off, set <code>FOLD8_NPU_GDN=0</code>. If its library is missing, the engine falls back to the CPU by itself.</p>
+<p class="note">Figures come from the project’s own measurements, 19–26 December 2026.</p>
+</section>
+<script>{
+const $=i=>document.getElementById(i);
+const T={read:{cpu:'Expert networks, attention and the projections around the NPU’s work, with many tokens handled together.',npu:'Runs the core of 30 recurrent layers, up to 128 tokens per job.',f1:'↑ Weights are loaded once and reused across the whole batch of tokens',f2:'↑ The next layer’s experts are predicted and fetched early'},
+write:{cpu:'Everything. It drafts one token, then checks two positions in a single pass.',npu:'Waiting. A single token gives it too little to reuse.',f1:'↑ Weights are streamed again for every pass, so memory and heat set the pace',f2:'↑ Only experts missing from RAM, plus about 16 table rows per token'}};
+const set=m=>{for(const k in T[m])$(k).textContent=T[m][k];$('npuBox').classList.toggle('on',m=='read');for(const b of['read','write'])$(b).setAttribute('aria-pressed',b==m)};
+$('read').onclick=()=>set('read');$('write').onclick=()=>set('write');set('read');
+const bars=(id,max,a)=>$(id).innerHTML=a.map(([n,s,v,l,d])=>`<div class="bar${d?' d':''}"><span>${n}<small>${s}</small></span><i style="width:${v/max*100}%"></i><b>${l}</b></div>`).join('');
+bars('pp',121,[['19 Dec, start','256 tokens',9,'~9'],['19 Dec, new kernels','256 tokens',31,'31'],['19 Dec, CPU matrix unit','256 tokens',56,'53–59'],['22 Dec, attention rewrite','867 tokens',85.3,'85'],['23 Dec, NPU worker','929 tokens',120,'118–121']]);
+bars('tg',25,[['19 Dec, start','short run',2.4,'2.4'],['19 Dec, faster flash reads','short run',9,'9'],['22 Dec, tuned drafting','200 tokens',15.03,'15.0'],['26 Dec, cool phone','64 tokens',22.8,'22.8'],['23 Dec, before 8-bit','1,500 tokens',8.65,'8.6',1],['23 Dec, current defaults','1,500 tokens',10.15,'10.2',1]]);
+bars('st',3.15,[['Expert networks','',3.15,'3.15 s'],['Recurrent layers','includes NPU time',1.8,'1.80 s'],['Stream mixing','hyper-connections',1.66,'1.66 s'],['Full attention','10 layers',.98,'0.98 s'],['Everything else','',.27,'0.27 s']]);
+bars('ac',100,[['Summary, before','1,008-token prompt',56.7,'56.7%',1],['Summary, now','1,008-token prompt',82.6,'82.6%'],['Code, before','54-token prompt',88.7,'88.7%',1],['Code, now','54-token prompt',89.5,'89.5%'],['Explanation','33 tokens, unchanged',80.2,'80.2%'],['Prose','44 tokens, unchanged',68.1,'68.1%']]);
+bars('ck',48.15,[['Same question again','rereading everything',28.15,'28.2 s',1],['Same question again','from saved state',.01,'0.01 s'],['After an edited reply','rereading everything',48.15,'48.2 s',1],['After an edited reply','from saved state',2.38,'2.4 s']]);
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('cmd').textContent);$('copy').textContent='Copied'}catch(e){$('copy').textContent='Select the text to copy'}};
+}</script></body></html>
