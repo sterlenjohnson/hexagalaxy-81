@@ -87,4 +87,8 @@ differ from the table above, the table is newer.
   for the model code.
 - Picture and sound files are decoded with Wuffs and miniaudio, in `src/third_party`.
 
-License texts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Their license texts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The third-party parts listed above keep their own licenses.
