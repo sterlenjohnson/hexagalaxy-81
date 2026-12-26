@@ -1,4 +1,9 @@
 #define _GNU_SOURCE
+#include "ink2.h"
+#include "dory.h"
+#include "gemma.h"
+#include "media.h"
+#include <glob.h>
 #include "model.h"
 #include "qmat.h"
 #include "qwen4.h"
@@ -57,6 +62,8 @@ static char *read_file(const char *path) {
 
 typedef struct {
     const char *model, *prompt, *prompt_file, *system, *engram, *dump_logits;
+    int loops, last_loop_kv;                                  /* Dory 2.0 */
+    const char *image[16], *audio[16]; int n_image, n_audio; media_opts media;
     const char *tf_logits;
     int n_predict, ctx, threads, batch;
     float temp, top_p, rep_pen;
@@ -73,12 +80,41 @@ typedef struct {
     const char *host, *kv_type, *model_name;
 } opts;
 
+/* ---- pictures and sound: files of the command line, or /image and /audio lines in a chat, go with the next message ---- */
+static char *att_pic, *att_txt;
+static void att_add(char **to, char *s) { if (!s) return; size_t a = *to ? strlen(*to) : 0; *to = (char *) realloc(*to, a + strlen(s) + 1); strcpy(*to + a, s); free(s); }
+static int att_start(const opts *o, int kind) {
+    media_init(o->model, kind, o->threads, &o->media);
+    for (int i = 0; i < o->n_image; i++) { char *s = media_picture(o->image[i], NULL, 0); if (!s) return -1; att_add(&att_pic, s); }
+    for (int i = 0; i < o->n_audio; i++) { char *s = media_sound(o->audio[i], NULL, 0); if (!s) return -1; att_add(&att_txt, s); }
+    return 0;
+}
+static int att_line(const char *msg) {
+    int p = !strncmp(msg, "/image ", 7); if (!p && strncmp(msg, "/audio ", 7)) return 0;
+    const char *f = msg + 7; while (*f == ' ') f++;
+    char *s = p ? media_picture(f, NULL, 0) : media_sound(f, NULL, 0); if (s) { if (!p && !strchr(s, 1)) fprintf(stderr, "%s", s); att_add(p ? &att_pic : &att_txt, s); fprintf(stderr, "[attached to your next message]\n"); }
+    return 1;
+}
+/* the message with its attachments in front; pictures only when `pic` (Inkling gives them their own block) */
+static char *att_join(const char *u, int pic) {
+    const char *a = pic && att_pic ? att_pic : "", *b = att_txt ? att_txt : ""; char *s = (char *) malloc(strlen(a) + strlen(b) + strlen(u) + 1); strcpy(s, a); strcat(s, b); strcat(s, u);
+    if (pic) { free(att_pic); att_pic = NULL; }
+    free(att_txt); att_txt = NULL; return s;
+}
+
 static void usage(void) {
     fprintf(stderr,
         "fold8 - from-scratch Qwen3 inference engine in C (Q8_0, NEON dotprod)\n"
         "usage: fold8 --model model.gguf [options]\n"
         "  -p, --prompt <text>     user prompt (default: Hello)\n"
         "      --prompt-file <f>   read prompt from a file\n"
+        "      --loops <1-4>       Dory 2.0: runs of the shared block (default 2)\n"
+        "      --last-loop-kv      Dory 2.0: one KV per attention layer instead of one per loop\n"
+        "      --image <file>      show the model a picture (JPEG PNG GIF BMP; repeatable; Inkling 2 Mini, Qwen4)\n"
+        "      --audio <file>      let it hear a recording: transcript + sound labels (repeatable; every model)\n"
+        "      --image-tokens <n>  most tokens per picture (default 576, up to 4096; more = finer detail)\n"
+        "      --mmproj <file>     picture encoder (default: mmproj-*.gguf next to the model)\n"
+        "      --whisper <file>, --sounds <file>, --lang <code>   hearing models (default: ../hearing), spoken language\n"
         "      --engram <file>     Qwen4 Engram sidecar GGUF (auto-detected if omitted)\n"
         "  -n, --n-predict <n>     max new tokens (default 128)\n"
         "  -c, --ctx <n>           KV cache positions (default 2048; Qwen4 max 131072)\n"
@@ -119,7 +155,7 @@ static void usage(void) {
         "                          with --gpu the NPU keeps IQ1_S until its call budget ends)\n"
         "      --mtp-probe         observe-only MTP speculative-draft acceptance probe\n"
         "      --mtp-spec          MTP speculative decoding (default on, greedy and\n"
-        "                          sampling; same output as the plain loop per seed)\n"
+        "                          sampling; same text as the plain loop when FOLD8_ROUTE_SWAP=-1)\n"
         "      --no-mtp-spec       disable the default MTP speculative loop\n");
 }
 
@@ -354,6 +390,8 @@ static int run_qwen4_chat(qwen4_model *m, const opts *o) {
             fprintf(stderr, "[reset]\n"); free(msg); continue;
         }
         if (!msg[0]) { free(msg); continue; }
+        if (att_line(msg)) { free(msg); continue; }
+        { char *j = att_join(msg, 1); free(msg); msg = j; }
         int nf = 0;
         for (int attempt = 0; attempt < 2; attempt++) {
             /* text that closes the previous reply (if any) and opens this turn */
@@ -372,7 +410,7 @@ static int run_qwen4_chat(qwen4_model *m, const opts *o) {
                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>%s", msg, o->think ? "" : "</think>");
             nf = 0;
             if (n_proc > 0 && pending >= 0) ft[nf++] = pending;
-            int k = tok_encode((tokenizer *) tok, text, ft + nf, ftcap - nf, 1);
+            int k = media_encode((tokenizer *) tok, text, ft + nf, ftcap - nf, 1);
             free(text);
             if (k <= 0) { nf = -1; break; }
             nf += k;
@@ -634,6 +672,7 @@ static void guess_time(guess_ctl *g, int ng, int nd, double dr, double ver, int 
 }
 
 static int run_qwen4(const opts *o) {
+    if (att_start(o, MEDIA_QWEN)) return 1;
     double tl = now_sec();
     if (o->gpu_strict) gpu_set_strict(1);
     if (npu_requested(o->npu)) npu_init();
@@ -669,6 +708,7 @@ static int run_qwen4(const opts *o) {
         return rc;
     }
 
+    if (media_check(2048)) { qwen4_free(m); return 1; }
     if (o->serve) {
         const char *mname = o->model_name;
         if (!mname || !*mname) {
@@ -695,11 +735,12 @@ static int run_qwen4(const opts *o) {
 
     if (o->chat) return run_qwen4_chat(m, o);
 
-    char *text = o->raw ? strdup(o->prompt) : build_qwen4_chat_prompt(o);
+    opts oa = *o; char *joined = att_join(o->prompt ? o->prompt : "", 1); oa.prompt = joined;
+    char *text = o->raw ? strdup(joined) : build_qwen4_chat_prompt(&oa); free(joined);
     if (!text) { qwen4_free(m); return 1; }
     int cap = n_ctx + 16;
     int *ids = (int *)malloc(sizeof(int) * (size_t)cap);
-    int len = tok_encode(tok, text, ids, cap, 1);
+    int len = media_encode(tok, text, ids, cap, 1);
     free(text);
     if (len <= 0) { fprintf(stderr, "empty/failed tokenization\n"); free(ids); qwen4_free(m); return 1; }
     if (o->dump_tokens) {
@@ -753,6 +794,51 @@ static int run_qwen4(const opts *o) {
     }
 
     qwen4_mtp_context(m, o->mtp_spec);
+    {   /* FOLD8_RESET_TEST=<n>: the same prompt read in one go by a fresh
+         * process, after a reset, after another conversation + reset, and
+         * split at n. The first three must agree bit for bit; the split may
+         * round differently (other batch sizes), reported as KL / argmax. */
+        int n = q4_env_int_main("FOLD8_RESET_TEST", 0);
+        if (n > 0 && n < len) {
+            size_t vb = sizeof(float) * (size_t) n_vocab;
+            float *a = malloc(vb);
+            if (!a) return 1;
+            for (int pass = 0; pass < 5; pass++) {
+                if (pass) qwen4_reset(m);
+                if (pass == 2) {   /* another conversation, with a draft */
+                    int q = len / 3 < 400 ? len / 3 : 400;
+                    qwen4_eval(m, ids + len / 2, q, 0);
+                    qwen4_mtp_draft(m, ids[5], qwen4_mtp_h(m), q);
+                    qwen4_reset(m);
+                }
+                if (pass < 3) qwen4_eval(m, ids, len, 0);
+                else {
+                    qwen4_eval(m, ids, n, 0);
+                    if (pass == 3) qwen4_eval(m, ids + n, len - n, n);
+                    else for (int i = n; i < len; i++) qwen4_eval(m, ids + i, 1, i);
+                }
+                const float *b = qwen4_logits(m);
+                if (pass == 0) { memcpy(a, b, vb); continue; }
+                double ma = -1e30, mb = -1e30, sa = 0, sb = 0, kl = 0, mx = 0;
+                int ia = 0, ib = 0; double a2 = -1e30;
+                for (int i = 0; i < n_vocab; i++) {
+                    if (a[i] > ma) { a2 = ma; ma = a[i]; ia = i; } else if (a[i] > a2) a2 = a[i];
+                    if (b[i] > mb) { mb = b[i]; ib = i; }
+                }
+                for (int i = 0; i < n_vocab; i++) { sa += exp(a[i] - ma); sb += exp(b[i] - mb); }
+                for (int i = 0; i < n_vocab; i++) {
+                    double la = a[i] - ma - log(sa), lb = b[i] - mb - log(sb), df = fabs((double) a[i] - b[i]);
+                    kl += exp(la) * (la - lb);
+                    if (df > mx) mx = df;
+                }
+                static const char *const nm[] = { "", "after reset", "after another conversation", "split at n", "n, then one by one" };
+                fprintf(stderr, "[reset] %-27s %s  KL %.6f  max diff %.4f  top pick %s (margin %.2f)\n", nm[pass],
+                        memcmp(a, b, vb) ? "DIFFER   " : "identical", kl, mx, ia == ib ? "same" : "CHANGED", ma - a2);
+            }
+            free(a); free(ids); qwen4_free(m);
+            return 0;
+        }
+    }
     {   /* FOLD8_CKPT_TEST=<n>: resuming from a checkpoint after n tokens must
          * give the same bits as going on without one, also after other
          * tokens (decode + a drafted verify) ran in between */
@@ -1212,6 +1298,286 @@ static int run_qwen4(const opts *o) {
     return 0;
 }
 
+/* ---- Inkling 2 Mini ---- */
+static int ink2_read(ink2 *m, const int *ids, int n, int pos, float *logits) {
+    int B = ink2_batch(m);
+    for (int o = 0; o < n; o += B) {
+        int T = n - o < B ? n - o : B;
+        if (ink2_eval(m, ids + o, T, pos + o, o + T == n ? 1 : 0, logits)) return -1;
+        ink2_draft_inject(m, pos + o, T);
+    }
+    return 0;
+}
+/* INK2_IDS=<file of token ids>: evaluate them (INK2_T tokens per call, default the
+ * batch) and write every row of logits to INK2_LOGITS, for tools/logit_cmp.py */
+static int ink2_test(ink2 *m, const char *idf) {
+    char *t = read_file(idf); if (!t) return 1;
+    int cap = ink2_n_ctx(m), *ids = (int *) malloc(sizeof(int) * (size_t) cap), n = 0;
+    for (char *p = strtok(t, " \n"); p && n < cap; p = strtok(NULL, " \n")) ids[n++] = atoi(p);
+    const char *of = getenv("INK2_LOGITS"), *ts = getenv("INK2_T"); FILE *f = of ? fopen(of, "wb") : NULL;
+    int T = ts ? atoi(ts) : ink2_batch(m), V = ink2_n_vocab(m); float *l = (float *) malloc(sizeof(float) * (size_t) V * (size_t) T);
+    double t0 = now_sec();
+    for (int o = 0; o < n; o += T) {
+        int k = n - o < T ? n - o : T;
+        if (ink2_eval(m, ids + o, k, o, f ? k : 1, l)) return 1;
+        if (f) fwrite(l, 4, (size_t) V * (size_t) k, f);
+    }
+    double dt = now_sec() - t0;
+    fprintf(stderr, "evaluated %d tokens, %d per call: %.2f s, %.2f tok/s\n", n, T, dt, n / dt);
+    ink2_stats(m, n); if (f) fclose(f); return 0;
+}
+/* time of one step that evaluates T tokens, relative to T = 1: interleaved runs on a
+ * warm phone, 2026-12-26 (5 and 7 interpolated). Neighbouring tokens share few experts. */
+static const double ink2_step_cost[9] = { 0, 1.0, 1.74, 2.07, 2.93, 3.5, 4.1, 4.5, 4.94 };
+static int run_ink2(const opts *o) {
+    if (att_start(o, MEDIA_INKLING)) return 1;
+    ink2 *m = ink2_load(o->model, o->ctx, o->threads, o->batch);
+    if (!m) { fprintf(stderr, "failed to load model\n"); return 1; }
+    const char *idf = getenv("INK2_IDS");
+    if (idf && *idf) return ink2_test(m, idf);
+    if (media_check(ink2_n_embd(m))) return 1;
+    const tokenizer *tok = ink2_tokenizer(m);
+    int V = ink2_n_vocab(m), C = ink2_n_ctx(m), pos = 0, first = 1, *ids = (int *) malloc(sizeof(int) * (size_t) (C + 16)), *hist = (int *) malloc(sizeof(int) * (size_t) (C + 16));
+    float *logits = (float *) malloc(sizeof(float) * (size_t) V);
+    sampler s = { o->temp, o->top_k, o->top_p, o->rep_pen, o->seed };
+    /* DSpark draft: --engram <file>, else a dspark-*.gguf next to the model */
+    int spec = 0; char dp[1024] = "";
+    if (!o->no_mtp_spec) {
+        if (o->engram) snprintf(dp, sizeof dp, "%s", o->engram);
+        else {
+            const char *sl = strrchr(o->model, '/'); int dl = sl ? (int) (sl - o->model) : 1; glob_t gl; char pat[1024];
+            snprintf(pat, sizeof pat, "%.*s/dspark-*.gguf", dl, sl ? o->model : ".");
+            if (!glob(pat, 0, NULL, &gl)) { snprintf(dp, sizeof dp, "%s", gl.gl_pathv[0]); globfree(&gl); }
+        }
+        if (dp[0]) spec = ink2_draft_load(m, dp) == 0;
+    }
+    float *rows = (float *) malloc(sizeof(float) * (size_t) V * 8); const char *io = getenv("INK2_IDS_OUT"); FILE *idout = io && *io ? fopen(io, "w") : NULL;
+    static qwen_model vm; vm.c.n_vocab = V;                   /* qwen_sample only reads the vocabulary size */
+    for (;;) {
+        char *msg = NULL;
+        if (o->chat) {
+            printf("\n> "); fflush(stdout); msg = read_user_msg();
+            if (!msg || !strcmp(msg, "/exit") || !strcmp(msg, "/quit")) break;
+            if (!strcmp(msg, "/reset")) { pos = 0; first = 1; free(msg); continue; }
+            if (att_line(msg)) { free(msg); continue; }
+            if (!msg[0]) { free(msg); continue; }
+        }
+        char *u = att_join(msg ? msg : o->prompt, 0); size_t cap = strlen(u) + (att_pic ? strlen(att_pic) : 0) + (o->system ? strlen(o->system) : 0) + 512, k = 0; char *text = (char *) malloc(cap);
+        if (o->raw) snprintf(text, cap, "%s", u);
+        else {
+            if (first && o->system && o->system[0]) k += (size_t) snprintf(text + k, cap - k, "<|message_system|><|content_text|>%s<|end_message|>", o->system);
+            if (first) k += (size_t) snprintf(text + k, cap - k, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>", o->think ? "0.9" : "0");
+            /* without --think the reply is opened as plain text, so no thinking block is written */
+            snprintf(text + k, cap - k, "%s<|message_user|><|content_text|>%s<|end_message|>%s", att_pic ? att_pic : "", u, o->think ? "" : "<|message_model|><|content_text|>");
+        }
+        int n = media_encode((tokenizer *) tok, text, ids, C, 1); free(text); free(msg); free(u); free(att_pic); att_pic = NULL; first = 0;
+        if (o->dump_tokens) { printf("%d\n", n); for (int i = 0; i < n; i++) printf("%d%c", ids[i], i + 1 == n ? '\n' : ' '); return 0; }
+        if (n < 1 || pos + n + 2 > C) { fprintf(stderr, "[prompt does not fit the context of %d tokens]\n", C); if (o->chat) { pos = 0; first = 1; continue; } return 1; }
+        double t0 = now_sec();
+        if (ink2_read(m, ids, n, pos, logits)) return 1;
+        memcpy(hist + pos, ids, sizeof(int) * (size_t) n); pos += n;
+        double t1 = now_sec(); ink2_stats(m, n);
+        int g = 0, lim = o->n_predict_set ? o->n_predict : o->chat ? 1024 : o->n_predict, stop = 0, cyc = 0, prop = 0, acc = 0, hl[8] = { 0 }, ask = 4, pause = 0, idle = 0; char piece[512];
+        const char *de = getenv("INK2_DRAFT"); int fixed = de && *de, nd = spec ? (fixed ? atoi(de) : 7) : 0;
+        const double *cost = ink2_step_cost;
+        if (nd > 7) nd = 7;
+        int nr = pos < 64 ? pos : 64, id = qwen_sample(&vm, logits, &s, hist + pos - nr, nr);
+        while (!stop) {
+            /* id is chosen but not evaluated; ch = id + drafted tokens */
+            int ch[8] = { id }, T = 1;
+            if (nd > 0 && pos + nd + 2 < C && pause > 0) pause--;
+            else if (nd > 0 && pos + nd + 2 < C) {
+                float pr[7]; int k = ink2_draft_propose(m, id, pos, fixed ? nd : ask, ch + 1, pr), best = 0;
+                /* verify the prefix with the most expected tokens per unit of time */
+                double e = 1, c = 1, r = 1 / cost[1];
+                for (int i = 0; i < k; i++) { c *= pr[i]; e += c; if (e / cost[i + 2] > r) { r = e / cost[i + 2]; best = i + 1; } }
+                T += fixed ? k : best;
+                /* propose one or two more than were useful last time */
+                ask = best + 2 > 7 ? 7 : best + 2;
+                /* drafting costs ~15% of a step: back off while it is not useful */
+                if (best || fixed) idle = 0; else { idle = idle ? (idle < 8 ? 2 * idle : 8) : 1; pause = idle; }
+            }
+            for (int i = 0; !stop; i++) {
+                int e = ch[i]; g++; hist[pos + i] = e;
+                if (e == ink2_eos(m)) { stop = 1; break; }
+                const char *w = tok->tokens[e];
+                if (!strcmp(w, "<|content_thinking|>")) printf("[thinking] "); else if (!strcmp(w, "<|end_message|>")) printf("\n");
+                else if (strncmp(w, "<|", 2)) { int L = tok_decode((tokenizer *) tok, e, piece, sizeof piece); fwrite(piece, 1, (size_t) L, stdout); }
+                fflush(stdout);
+                if (idout) fprintf(idout, "%d ", e);
+                if (g >= lim || pos + i + 2 >= C) { stop = 1; }
+                if (i == 0) { if (stop && !o->chat) break; if (ink2_eval(m, ch, T, pos, T, rows)) return 1; cyc++; prop += T - 1; }
+                nr = pos + i + 1 < 64 ? pos + i + 1 : 64;
+                id = qwen_sample(&vm, rows + (size_t) i * V, &s, hist + pos + i + 1 - nr, nr);
+                if (stop || i + 1 >= T || id != ch[i + 1]) { ink2_draft_inject(m, pos, i + 1); pos += i + 1; acc += i; hl[i]++; break; }
+            }
+        }
+        double t2 = now_sec(); printf("\n"); fflush(stdout);
+        fprintf(stderr, "[prompt %d tok, %.2f tok/s | reply %d tok, %.2f tok/s | rss %.0f MB]\n", n, n / (t1 - t0), g, g / (t2 - t1), rss_mb());
+        if (cyc && prop) fprintf(stderr, "[draft: %d of %d proposed tokens accepted, %.2f tokens per step; steps by accepted count %d %d %d %d %d %d %d %d]\n", acc, prop, (double) g / cyc, hl[0], hl[1], hl[2], hl[3], hl[4], hl[5], hl[6], hl[7]);
+        ink2_stats(m, g);
+        if (!o->chat) break;
+    }
+    ink2_free(m); return 0;
+}
+
+/* ---- Gemma 4 ---- */
+/* GEMMA_IDS=<token ids>: evaluate (GEMMA_T per call), logits to GEMMA_LOGITS; GEMMA_ROLL=1 evaluates wrong tokens first */
+static int gemma_test(gemma *m, const char *idf) {
+    char *t = read_file(idf); if (!t) return 1;
+    int *ids = (int *) malloc(sizeof(int) * 65536), n = 0; for (char *p = strtok(t, " \n"); p && n < 65536; p = strtok(NULL, " \n")) ids[n++] = atoi(p);
+    const char *of = getenv("GEMMA_LOGITS"), *ts = getenv("GEMMA_T"); FILE *f = of && *of ? fopen(of, "wb") : NULL; int T = ts ? atoi(ts) : gemma_batch(m), V = gemma_n_vocab(m), roll = getenv("GEMMA_ROLL") != NULL;
+    float *l = (float *) malloc(sizeof(float) * (size_t) V * (size_t) (f ? T : 8)); double t0 = now_sec();
+    for (int o = 0; o < n; o += T) {
+        int k = n - o < T ? n - o : T;
+        if (roll && o + 6 < n) { int w[6] = { ids[o], 100, 200, 300, 400, 500 }; if (gemma_eval(m, w, 6, o, 0, NULL)) return 1; }
+        if (gemma_eval(m, ids + o, k, o, f ? k : o + k == n, l)) return 1;
+        if (f) fwrite(l, 4, (size_t) V * (size_t) k, f);
+    }
+    double dt = now_sec() - t0; fprintf(stderr, "evaluated %d tokens, %d per call: %.2f s, %.2f tok/s\n", n, T, dt, n / dt); gemma_stats(m, n); if (f) fclose(f); return 0;
+}
+static int run_gemma(const opts *o) {
+    if (att_start(o, MEDIA_GEMMA)) return 1;
+    const char *de = getenv("GEMMA_DRAFT"), *io = getenv("GEMMA_IDS_OUT"), *pe = getenv("GEMMA_PMIN"); int nd = o->no_mtp_spec ? 0 : de && *de ? atoi(de) : 7; if (nd > 7) nd = 7;
+    float pmin = pe && *pe ? (float) atof(pe) : 0.8f; char dp[1024] = "";
+    if (nd > 0) { const char *sl = strrchr(o->model, '/'); char pat[1024]; glob_t G; snprintf(pat, sizeof pat, "%.*smtp-*.gguf", sl ? (int) (sl - o->model + 1) : 0, o->model); if (!glob(pat, 0, NULL, &G)) { snprintf(dp, sizeof dp, "%s", G.gl_pathv[0]); globfree(&G); } }
+    const int pic = o->chat ? 1120 : media_largest();
+    gemma *m = gemma_load(o->model, dp, o->ctx, o->threads, pic > o->batch ? pic : o->batch); if (!m) { fprintf(stderr, "failed to load model\n"); return 1; }
+    const char *idf = getenv("GEMMA_IDS"); if (idf && *idf) return gemma_test(m, idf);
+    if (!gemma_can_draft(m)) nd = 0;
+    if (gemma_from_flash(m)) { if (!pe) pmin = 0.4f; } else if (!de && nd > 4) nd = 4;      /* a pass that reads flash costs the same for eight tokens */
+    if (media_check(gemma_n_embd(m))) return 1;
+    const tokenizer *tok = gemma_tokenizer(m); int V = gemma_n_vocab(m), C = o->ctx, B = gemma_batch(m), pos = 0, first = 1, *hist = (int *) malloc(sizeof(int) * (size_t) (C + 32)), *ids = (int *) malloc(sizeof(int) * (size_t) (C + 32));
+    float *rows = (float *) malloc(sizeof(float) * (size_t) V * 8); FILE *idout = io && *io ? fopen(io, "w") : NULL;
+    sampler s = { o->temp, o->top_k, o->top_p, o->rep_pen, o->seed }; static qwen_model vm; vm.c.n_vocab = V;
+    for (;;) {
+        char *msg = NULL;
+        if (o->chat) {
+            printf("\n> "); fflush(stdout); msg = read_user_msg(); if (!msg || !strcmp(msg, "/exit") || !strcmp(msg, "/quit")) break;
+            if (!strcmp(msg, "/reset")) { pos = 0; first = 1; free(msg); continue; }
+            if (att_line(msg)) { free(msg); continue; }
+            if (!msg[0]) { free(msg); continue; }
+        }
+        char *u = att_join(msg ? msg : o->prompt, 1); size_t cap = strlen(u) + (o->system ? strlen(o->system) : 0) + 512, k = 0; char *text = (char *) malloc(cap);
+        if (o->raw) snprintf(text, cap, "<bos>%s", u);
+        else {
+            if (first) { k += (size_t) snprintf(text + k, cap - k, "<bos>"); if (o->think || o->system) k += (size_t) snprintf(text + k, cap - k, "<|turn>system\n%s%s<turn|>\n", o->think ? "<|think|>\n" : "", o->system ? o->system : ""); }
+            else k += (size_t) snprintf(text + k, cap - k, "<turn|>\n");
+            snprintf(text + k, cap - k, "<|turn>user\n%s<turn|>\n<|turn>model\n%s", u, !o->think && gemma_opens_thought(m) ? "<|channel>thought\n<channel|>" : "");
+        }
+        int n = media_encode((tokenizer *) tok, text, ids, C, 1); free(text); free(msg); free(u); first = 0;
+        if (o->dump_tokens) { printf("%d\n", n); for (int i = 0; i < n; i++) printf("%d%c", ids[i], i + 1 == n ? '\n' : ' '); return 0; }
+        if (n < 1 || pos + n + 2 > C) { fprintf(stderr, "[prompt does not fit the context of %d tokens]\n", C); if (o->chat) { pos = 0; first = 1; continue; } return 1; }
+        double t0 = now_sec(); for (int i = 0, T; i < n; i += T) { T = n - i < B ? n - i : B; if (i + T < n && ids[i + T] >= MEDIA_ID) { int w, h, k = media_place(ids[i + T] - MEDIA_ID, &w, &h); if (h > 1 && k > 0 && k < T) T -= k; } if (gemma_eval(m, ids + i, T, pos + i, i + T == n, rows)) return 1; }
+        memcpy(hist + pos, ids, sizeof(int) * (size_t) n); pos += n; double t1 = now_sec(), tdr = 0; gemma_stats(m, n);
+        int g = 0, lim = o->n_predict_set ? o->n_predict : o->chat ? 1024 : o->n_predict, stop = 0, cyc = 0, prop = 0, acc = 0, hl[8] = { 0 }; char piece[512];
+        int nr = pos < 64 ? pos : 64, id = qwen_sample(&vm, rows, &s, hist + pos - nr, nr);
+        while (!stop) {
+            int ch[8] = { id }, T = 1;
+            if (nd > 0 && pos + nd + 2 < C) { double a = now_sec(); T += gemma_draft(m, id, pos, nd, pmin, ch + 1); tdr += now_sec() - a; }
+            for (int i = 0; !stop; i++) {
+                int e = ch[i]; g++; hist[pos + i] = e; if (e == 1 || e == 106) { stop = 1; break; }              /* <eos>, <turn|> */
+                int L = tok_decode((tokenizer *) tok, e, piece, sizeof piece); fwrite(piece, 1, (size_t) L, stdout); fflush(stdout); if (idout) fprintf(idout, "%d ", e);
+                if (g >= lim || pos + i + 2 >= C) stop = 1;
+                if (i == 0) { if (stop && !o->chat) break; if (gemma_eval(m, ch, T, pos, T, rows)) return 1; cyc++; prop += T - 1; }
+                nr = pos + i + 1 < 64 ? pos + i + 1 : 64; id = qwen_sample(&vm, rows + (size_t) i * V, &s, hist + pos + i + 1 - nr, nr);
+                if (stop || i + 1 >= T || id != ch[i + 1]) { gemma_keep(m, i); pos += i + 1; acc += i; hl[i]++; break; }
+            }
+        }
+        double t2 = now_sec(); printf("\n"); fflush(stdout);
+        fprintf(stderr, "[prompt %d tok, %.2f tok/s | reply %d tok, %.2f tok/s | rss %.0f MB]\n", n, n / (t1 - t0), g, g / (t2 - t1), rss_mb());
+        if (cyc && prop) fprintf(stderr, "[draft: %d of %d accepted, %.2f tokens per step, drafting %.0f%% of the time; steps by accepted count %d %d %d %d %d %d %d %d]\n", acc, prop, (double) g / cyc, 100 * tdr / (t2 - t1), hl[0], hl[1], hl[2], hl[3], hl[4], hl[5], hl[6], hl[7]);
+        gemma_stats(m, g); if (!o->chat) break;
+    }
+    gemma_free(m); return 0;
+}
+
+/* ---- Dory 2.0 ---- */
+static int dory_read(dory *m, const int *ids, int n, int pos, int draft, float *logits) {
+    int B = dory_batch(m);
+    for (int o = 0; o < n; o += B) {
+        int T = n - o < B ? n - o : B;
+        if (dory_eval(m, DORY_MAIN, ids + o, T, pos + o, pos + o + T, o + T == n ? 1 : 0, logits)) return -1;
+        if (draft && dory_eval(m, DORY_DRAFT, ids + o, T, pos + o, pos + o + T, 0, NULL)) return -1;
+    }
+    return 0;
+}
+/* DORY_IDS=<token ids>: evaluate (DORY_T per call) and write all logits to DORY_LOGITS.
+ * DORY_ROLL=1: evaluate wrong tokens after every call first, to test taking tokens back */
+static int dory_test(dory *m, const char *idf) {
+    char *t = read_file(idf); if (!t) return 1;
+    int *ids = (int *) malloc(sizeof(int) * 65536), n = 0; for (char *p = strtok(t, " \n"); p && n < 65536; p = strtok(NULL, " \n")) ids[n++] = atoi(p);
+    const char *of = getenv("DORY_LOGITS"), *ts = getenv("DORY_T"); FILE *f = of && *of ? fopen(of, "wb") : NULL; int T = ts ? atoi(ts) : dory_batch(m), V = dory_n_vocab(m), roll = getenv("DORY_ROLL") != NULL;
+    float *l = (float *) malloc(sizeof(float) * (size_t) V * (size_t) T); double t0 = now_sec();
+    for (int o = 0; o < n; o += T) {
+        int k = n - o < T ? n - o : T;
+        if (roll && o + 6 < n) { int w[6] = { ids[o], 100, 200, 300, 400, 500 }; if (dory_eval(m, DORY_DRAFT, w, 3, o, o, 0, NULL) || dory_eval(m, DORY_MAIN, w, 6, o, o, 0, NULL)) return 1; }
+        if (dory_eval(m, DORY_MAIN, ids + o, k, o, o + k, f ? k : 1, l)) return 1;
+        if (roll && dory_eval(m, DORY_DRAFT, ids + o, k, o, o + k, 0, NULL)) return 1;
+        if (f) fwrite(l, 4, (size_t) V * (size_t) k, f);
+    }
+    double dt = now_sec() - t0; fprintf(stderr, "evaluated %d tokens, %d per call: %.2f s, %.2f tok/s\n", n, T, dt, n / dt); dory_stats(m, n); if (f) fclose(f); return 0;
+}
+static int run_dory(const opts *o) {
+    if (att_start(o, MEDIA_NONE)) return 1;
+    dory *m = dory_load(o->model, o->ctx, o->threads, o->batch, o->loops, o->last_loop_kv); if (!m) { fprintf(stderr, "failed to load model\n"); return 1; }
+    const char *idf = getenv("DORY_IDS"); if (idf && *idf) return dory_test(m, idf);
+    const tokenizer *tok = dory_tokenizer(m); int V = dory_n_vocab(m), C = o->ctx, pos = 0, dpos = 0, first = 1, *hist = (int *) malloc(sizeof(int) * (size_t) (C + 32)), *ids = (int *) malloc(sizeof(int) * (size_t) (C + 32));
+    float *logits = (float *) malloc(sizeof(float) * (size_t) V), *rows = (float *) malloc(sizeof(float) * (size_t) V * 8);
+    sampler s = { o->temp, o->top_k, o->top_p, o->rep_pen, o->seed }; static qwen_model vm; vm.c.n_vocab = V;
+    const char *de = getenv("DORY_DRAFT"), *io = getenv("DORY_IDS_OUT"), *pe = getenv("DORY_PMIN"); FILE *idout = io && *io ? fopen(io, "w") : NULL;
+    int nd = o->no_mtp_spec || dory_loops(m) < 2 ? 0 : de && *de ? atoi(de) : 0; if (nd > 7) nd = 7;
+    float pmin = pe && *pe ? (float) atof(pe) : 0.0f;
+    for (;;) {
+        char *msg = NULL;
+        if (o->chat) {
+            printf("\n> "); fflush(stdout); msg = read_user_msg(); if (!msg || !strcmp(msg, "/exit") || !strcmp(msg, "/quit")) break;
+            if (!strcmp(msg, "/reset")) { pos = dpos = 0; first = 1; dory_reset(m); free(msg); continue; }
+            if (att_line(msg)) { free(msg); continue; }
+            if (!msg[0]) { free(msg); continue; }
+        }
+        char *u = att_join(msg ? msg : o->prompt, 0); size_t cap = strlen(u) + (att_pic ? strlen(att_pic) : 0) + (o->system ? strlen(o->system) : 0) + 512, k = 0; char *text = (char *) malloc(cap);
+        if (o->raw) snprintf(text, cap, "%s", u);
+        else {
+            if (first) k += (size_t) snprintf(text + k, cap - k, "<|im_start|>system\n%s<|im_end|>\n", o->system ? o->system : ""); else k += (size_t) snprintf(text + k, cap - k, "<|im_end|>\n");
+            snprintf(text + k, cap - k, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s", u, o->think ? "<think>\n" : "<think></think>");
+        }
+        int n = tok_encode((tokenizer *) tok, text, ids, C, 1); free(text); free(msg); free(u); first = 0;
+        if (o->dump_tokens) { printf("%d\n", n); for (int i = 0; i < n; i++) printf("%d%c", ids[i], i + 1 == n ? '\n' : ' '); return 0; }
+        if (n < 1 || pos + n + 2 > C) { fprintf(stderr, "[prompt does not fit the context of %d tokens]\n", C); if (o->chat) { pos = dpos = 0; first = 1; dory_reset(m); continue; } return 1; }
+        double t0 = now_sec(); if (dory_read(m, ids, n, pos, nd > 0, logits)) return 1;
+        memcpy(hist + pos, ids, sizeof(int) * (size_t) n); pos += n; dpos = pos; double t1 = now_sec(), tdr = 0; dory_stats(m, n);
+        int g = 0, lim = o->n_predict_set ? o->n_predict : o->chat ? 1024 : o->n_predict, stop = 0, cyc = 0, prop = 0, acc = 0, hl[8] = { 0 }; char piece[512];
+        int nr = pos < 64 ? pos : 64, id = qwen_sample(&vm, logits, &s, hist + pos - nr, nr);
+        while (!stop) {
+            int ch[8] = { id }, T = 1;
+            if (nd > 0 && pos + nd + 2 < C) {
+                double a = now_sec(); hist[pos] = id; int at = dpos, cnt = pos - dpos + 1;
+                for (int i = 0; i < nd; i++) {
+                    if (dory_eval(m, DORY_DRAFT, i ? ch + i : hist + at, i ? 1 : cnt, i ? pos + i : at, pos + 1, 1, logits)) return 1;
+                    dpos = pos + i + 1; int b = 0; for (int j = 1; j < V; j++) if (logits[j] > logits[b]) b = j;
+                    if (pmin > 0) { float z = 0, mx = logits[b]; for (int j = 0; j < V; j++) if (logits[j] > mx - 20.0f) z += expf(logits[j] - mx); if (1.0f / z < pmin) break; }
+                    ch[T++] = b;
+                }
+                tdr += now_sec() - a;
+            }
+            for (int i = 0; !stop; i++) {
+                int e = ch[i]; g++; hist[pos + i] = e; if (e == dory_eos(m)) { stop = 1; break; }
+                int L = tok_decode((tokenizer *) tok, e, piece, sizeof piece); fwrite(piece, 1, (size_t) L, stdout); fflush(stdout); if (idout) fprintf(idout, "%d ", e);
+                if (g >= lim || pos + i + 2 >= C) stop = 1;
+                if (i == 0) { if (stop && !o->chat) break; if (dory_eval(m, DORY_MAIN, ch, T, pos, T > 1 ? pos + 1 : pos + T, T, rows)) return 1; cyc++; prop += T - 1; }
+                nr = pos + i + 1 < 64 ? pos + i + 1 : 64; id = qwen_sample(&vm, rows + (size_t) i * V, &s, hist + pos + i + 1 - nr, nr);
+                if (stop || i + 1 >= T || id != ch[i + 1]) { pos += i + 1; if (dpos > pos) dpos = pos; acc += i; hl[i]++; break; }
+            }
+        }
+        double t2 = now_sec(); printf("\n"); fflush(stdout);
+        fprintf(stderr, "[%d loops | prompt %d tok, %.2f tok/s | reply %d tok, %.2f tok/s | rss %.0f MB]\n", dory_loops(m), n, n / (t1 - t0), g, g / (t2 - t1), rss_mb());
+        if (cyc && prop) fprintf(stderr, "[self-draft at 1 loop: %d of %d accepted, %.2f tokens per step, drafting %.0f%% of the time; steps by accepted count %d %d %d %d %d %d %d %d]\n", acc, prop, (double) g / cyc, 100 * tdr / (t2 - t1), hl[0], hl[1], hl[2], hl[3], hl[4], hl[5], hl[6], hl[7]);
+        dory_stats(m, g); if (!o->chat) break;
+    }
+    dory_free(m); return 0;
+}
+
 int main(int argc, char **argv) {
     opts o;
     memset(&o, 0, sizeof(o));
@@ -1227,6 +1593,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--prompt-file")) o.prompt_file = NEXT();
         else if (!strcmp(a, "--system")) o.system = NEXT();
         else if (!strcmp(a, "--engram")) o.engram = NEXT();
+        else if (!strcmp(a, "--image")) { const char *f = NEXT(); if (o.n_image < 16) o.image[o.n_image++] = f; }
+        else if (!strcmp(a, "--audio")) { const char *f = NEXT(); if (o.n_audio < 16) o.audio[o.n_audio++] = f; }
+        else if (!strcmp(a, "--image-tokens")) o.media.picture_tokens = atoi(NEXT());
+        else if (!strcmp(a, "--mmproj")) o.media.mmproj = NEXT();
+        else if (!strcmp(a, "--whisper")) o.media.whisper = NEXT();
+        else if (!strcmp(a, "--sounds")) o.media.sounds = NEXT();
+        else if (!strcmp(a, "--lang")) o.media.lang = NEXT();
+        else if (!strcmp(a, "--loops")) o.loops = atoi(NEXT());
+        else if (!strcmp(a, "--last-loop-kv")) o.last_loop_kv = 1;
         else if (!strcmp(a, "--dump-logits")) o.dump_logits = NEXT();
         else if (!strcmp(a, "--tf-logits")) o.tf_logits = NEXT();
         else if (!strcmp(a, "-n") || !strcmp(a, "--n-predict")) { o.n_predict = atoi(NEXT()); o.n_predict_set = 1; }
@@ -1285,6 +1660,13 @@ int main(int argc, char **argv) {
     if (!o.prompt) o.prompt = "Hello";
     if (o.seed == 0) o.seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
 
+    if (dory_is_model(o.model)) return run_dory(&o);
+    if (gemma_is_model(o.model)) return run_gemma(&o);
+    if (ink2_is_model(o.model)) {
+        int rc = run_ink2(&o);
+        free(prompt_buf);
+        return rc;
+    }
     if (q4_is_model(o.model)) {
         /* The Tier-1 rpcmem hot tier needs the same FastRPC library env
          * (LD_LIBRARY_PATH closure for libcdsprpc.so) as --npu. */

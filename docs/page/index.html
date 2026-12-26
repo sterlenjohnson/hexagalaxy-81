@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>fold8 engine explained</title>
-<meta name="claude:search" content="An illustrated explainer of fold8, a C inference engine that runs the Qwen4-35B-A3B language model on a Galaxy Z Fold 8 Ultra. A switchable chip map shows what the CPU, NPU, memory and flash do while reading a prompt or writing an answer, followed by long conversations, next-token guessing, speed history, time breakdown, accuracy checks, failed experiments, limits and commands. Cobalt and white engineering datasheet style. Also: on-device LLM, architecture overview.">
+<meta name="claude:search" content="An illustrated explainer of fold8, a C inference engine that runs Qwen4-35B-A3B, Inkling 2 Mini and Dory 2.0 4B on a Galaxy Z Fold 8 Ultra. It covers Dory at 1 to 4 loops, pictures and sound. A switchable chip map shows what the CPU, NPU, memory and flash do while reading a prompt or writing an answer, followed by long conversations, next-token guessing, speed history, time breakdown, accuracy checks, failed experiments, limits and commands. Cobalt and white engineering datasheet style. Also: on-device LLM, architecture overview.">
 <meta name="viewport" content="width=device-width">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
 <style>
@@ -48,9 +48,9 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 </style></head><body>
 <header class="band">
 <h1>fold8 runs a 35-billion-parameter model on a phone</h1>
-<p>It is a from-scratch C engine for the Galaxy Z Fold 8 Ultra, running in Termux without root. The model, Qwen4-35B-A3B, takes 21.3 GB on disk. The phone has about 11 GB of RAM.</p>
+<p>It is a from-scratch C engine for the Galaxy Z Fold 8 Ultra, running in Termux without root. It now also runs Inkling 2 Mini and Dory 2.0, reads pictures and listens to recordings. The largest model, Qwen4-35B-A3B, takes 21.3 GB on disk. The phone has about 11 GB of RAM.</p>
 <div class="figs">
-<div><b class="big">118–121</b><span>tokens per second reading a 929-token prompt</span></div>
+<div><b class="big">118–121</b><span>tokens per second reading a 929-token prompt (Qwen4)</span></div>
 <div><b class="big">20–25</b><span>tokens per second writing a 64-token answer on a cool phone</span></div>
 <div><b class="big">about 10</b><span>tokens per second over 1,500 tokens, once the phone is hot</span></div>
 </div>
@@ -96,6 +96,36 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 </tbody></table>
 <p class="note" style="margin-top:12px">Scored on the last 96 positions. The gap is too small to prove better answers. In one timed pair after a 3,786-token prompt, writing ran at 9.5 tokens per second against 8.1 when reading everything.</p></div>
 </div>
+</section>
+
+<section class="band">
+<h2>Three models, one engine</h2>
+<table class="stack"><thead><tr><th>Model</th><th>Size on disk</th><th>Writing speed</th><th>Pictures</th><th>Sound</th></tr></thead><tbody>
+<tr><td>Qwen4-35B-A3B</td><td>21.3 GB</td><td>20–25 tokens per second, cool phone, 64 tokens</td><td>Pictures: yes</td><td>Sound: as text</td></tr>
+<tr><td>Inkling 2 Mini</td><td>9.0 GB</td><td>8.1–8.3 tokens per second on a short answer, about 6 on longer ones</td><td>Pictures: yes</td><td>Sound: as text</td></tr>
+<tr><td>Dory 2.0 4B</td><td>2.7 GB</td><td>14–19 tokens per second at the recommended 2 loops, warm to cool phone</td><td>Pictures: no encoder exists</td><td>Sound: as text</td></tr>
+</tbody></table>
+<p style="margin-top:14px">llama.cpp managed 0.14 tokens per second with Inkling on this phone, because the model does not fit in free memory. Work on the two new models also helped the engine as a whole: storing weights eight rows at a time took Dory from 17.2 to 23.9 tokens per second at one loop, and skipping the units that are switched off took it to 26.4. The answers did not change.</p>
+</section>
+
+<section class="band zone">
+<h2>Dory’s second loop is worth it, the third and fourth are not</h2>
+<p>Dory can run its middle layers one to four times before each token. More loops mean more thinking and more waiting. Every loop count answered the same 40 short questions on arithmetic, facts, code and spelling.</p>
+<div class="two">
+<div><h3>Right answers out of 40</h3><div id="dq"></div></div>
+<div><h3>Writing, tokens per second</h3><div id="ds"></div></div>
+</div>
+<p class="note" style="margin-top:14px">Two loops is also what the model’s makers recommend, and it is what fold8 uses. Forty questions can show the step from one loop to two, but not small differences between two, three and four; harder questions might separate them. Speeds are the average of two 100-token answers per setting, each started with the phone at 44 °C. The two runs agreed closely except at one loop, where they gave 25.8 and 19.9.</p>
+</section>
+
+<section class="band">
+<h2>It can look at pictures and listen</h2>
+<dl>
+<div><dt>Pictures</dt><dd>Qwen4 and Inkling both named the colours and positions of five squares, and read a 1969 newspaper headline. Qwen4 also got the small date right; Inkling did not.</dd></div>
+<div><dt>Sound</dt><dd>None of the three models can hear by itself. A speech model writes a transcript and a second model labels other sounds, and the language model reads both. An 11-second speech clip came back word for word, and 10 of 12 test sounds got the right top label.</dd></div>
+<div><dt>One to three seconds per picture</dt><dd>llama.cpp needed 36 to 89 seconds for the same pictures on this phone. The results match it closely (similarity of at least 0.998 for every token).</dd></div>
+<div><dt>The CPU is the right chip for this</dt><dd>Its matrix unit does about a trillion multiply-adds per second. Reading the prompt afterwards takes longer than looking at the picture, so moving the picture step to the NPU or GPU would gain little.</dd></div>
+</dl>
 </section>
 
 <section class="band zone">
@@ -157,8 +187,10 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:
 <div><dt>Long conversations are lightly tested</dt><dd>The longest text checked so far is 5,200 tokens. Going past 2,048 needs the <code>-c</code> option, and chat mode still starts fresh when the window fills.</dd></div>
 <div><dt>Unsettled: how much faster the 25 December changes are</dt><dd>On short answers they make no measurable difference. On long prompts each comparison was timed only once, which cannot separate a small gain from phone temperature.</dd></div>
 <div><dt>Unsettled: looking up table rows in parallel</dt><dd>Meant to speed up reading. A 1,008-token prompt ran at 115 and 129 tokens per second with it, 100 and 115 without. Two runs each is too few to be sure.</dd></div>
-<div><dt>Unsettled: resuming against rereading</dt><dd>Resuming from a saved state matches never having stopped, bit for bit. But in the server test, rereading the whole conversation from scratch gave a differently worded answer. The cause has not been traced.</dd></div>
-<div><dt>To recheck: guessing with a temperature</dt><dd>It gave the same text as plain writing at two settings. The sampling code was rewritten after that test, which has not been run again.</dd></div>
+<div><dt>Unsettled: resuming against rereading</dt><dd>Resuming, or starting over after a reset, matches a fresh read bit for bit. Even so, the same question can come back worded differently: it happened in the server test and again between two builds. The cause is being traced.</dd></div>
+<div><dt>Guessing with a temperature: checked again</dt><dd>With exact expert selection, all seven sampled test answers matched plain writing. The faster selection used by default may swap close experts, so there the wording can differ.</dd></div>
+<div><dt>Being measured: long prompts on the new models</dt><dd>Inkling, Dory and Qwen4 are being tested on texts of up to 8,000 tokens, and 16,000 for Qwen4.</dd></div>
+<div><dt>Next: Gemma 4</dt><dd>Gemma 4 takes in sound itself, without a transcript. Support for it is being built and has not run yet.</dd></div>
 <div><dt>Short prompts gain little from the NPU</dt><dd>At 140 tokens the NPU path is about even with the CPU.</dd></div>
 <div><dt>To measure: stream mixing on all threads</dt><dd>This is now built in and on by default while reading. The 1.66 s shown above was measured before it.</dd></div>
 <div><dt>Next: run the experts on the NPU while reading</dt><dd>Another project reports 171–172 tokens per second this way on the same NPU generation, with a related model in a different format.</dd></div>
@@ -175,6 +207,7 @@ M=~/models/qwen4/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
 E=~/models/qwen4/Qwen4-35B-A3B-engram-IQ4_NL.gguf
 ./fold8 -m "$M" --engram "$E" --chat</code></pre>
 <button id="copy">Copy commands</button>
+<p style="margin-top:20px">To ask about a file, add <code>--image photo.jpg</code> or <code>--audio clip.mp3</code>, or type <code>/image photo.jpg</code> in a chat. For Dory, <code>--loops 1</code> to <code>--loops 4</code> sets the loop count.</p>
 <p style="margin-top:20px">To run the server with a longer window, replace <code>--chat</code> with <code>--serve -c 8192 --kv-type q8_0</code>. It listens on <code>127.0.0.1:8080</code>, so only apps on the phone can reach it.</p>
 <p style="margin-top:20px">Keep Termux in the foreground. In the background, Android moves it to slower cores and everything runs 2–4 times slower. To turn the NPU off, set <code>FOLD8_NPU_GDN=0</code>. If its library is missing, the engine falls back to the CPU by itself.</p>
 <p class="note">Figures come from the project’s own measurements, 19–26 December 2026.</p>
@@ -191,5 +224,7 @@ bars('tg',25,[['19 Dec, start','short run',2.4,'2.4'],['19 Dec, faster flash rea
 bars('st',3.15,[['Expert networks','',3.15,'3.15 s'],['Recurrent layers','includes NPU time',1.8,'1.80 s'],['Stream mixing','hyper-connections',1.66,'1.66 s'],['Full attention','10 layers',.98,'0.98 s'],['Everything else','',.27,'0.27 s']]);
 bars('ac',100,[['Summary, before','1,008-token prompt',56.7,'56.7%',1],['Summary, now','1,008-token prompt',82.6,'82.6%'],['Code, before','54-token prompt',88.7,'88.7%',1],['Code, now','54-token prompt',89.5,'89.5%'],['Explanation','33 tokens, unchanged',80.2,'80.2%'],['Prose','44 tokens, unchanged',68.1,'68.1%']]);
 bars('ck',48.15,[['Same question again','rereading everything',28.15,'28.2 s',1],['Same question again','from saved state',.01,'0.01 s'],['After an edited reply','rereading everything',48.15,'48.2 s',1],['After an edited reply','from saved state',2.38,'2.4 s']]);
+bars('dq',40,[['1 loop','',28,'28',1],['2 loops','default',35,'35'],['3 loops','',35,'35',1],['4 loops','',35,'35',1]]);
+bars('ds',22.9,[['1 loop','',22.9,'22.9',1],['2 loops','default',13.9,'13.9'],['3 loops','',10.6,'10.6',1],['4 loops','',8.7,'8.7',1]]);
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('cmd').textContent);$('copy').textContent='Copied'}catch(e){$('copy').textContent='Select the text to copy'}};
 }</script></body></html>

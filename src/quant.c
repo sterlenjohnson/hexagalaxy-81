@@ -15,6 +15,7 @@
  * order per element (IQ1: dl*(grid+delta); IQ2: (db*grid)*sign), verified
  * by tools/test_deq_exact.c on random packed data. FOLD8_DEQ_SCALAR=1
  * restores the scalar paths for A/B. */
+static void deq_more(uint32_t type, const uint8_t *p, float *y, uint64_t n);   /* quant_more.h */
 static float iq1s_lut_f32[2048][8];
 static float iq2xxs_lut_f32[256][8];
 static float iq2xs_lut_f32[512][8];
@@ -99,6 +100,7 @@ int q4_type_get(uint32_t type, q4_type_info *info) {
     case Q4_T_F32:     *info = (q4_type_info){1, 4, "F32"}; return 0;
     case Q4_T_F16:     *info = (q4_type_info){1, 2, "F16"}; return 0;
     case Q4_T_BF16:    *info = (q4_type_info){1, 2, "BF16"}; return 0;
+    case Q4_T_Q4_0:    *info = (q4_type_info){32, 18, "Q4_0"}; return 0;
     case Q4_T_Q8_0:    *info = (q4_type_info){32, 34, "Q8_0"}; return 0;
     case Q4_T_Q4_K:    *info = (q4_type_info){256, 144, "Q4_K"}; return 0;
     case Q4_T_Q5_K:    *info = (q4_type_info){256, 176, "Q5_K"}; return 0;
@@ -107,6 +109,10 @@ int q4_type_get(uint32_t type, q4_type_info *info) {
     case Q4_T_IQ1_S:   *info = (q4_type_info){256, 50, "IQ1_S"}; return 0;
     case Q4_T_IQ1_M:   *info = (q4_type_info){256, 56, "IQ1_M"}; return 0;
     case Q4_T_IQ4_NL:  *info = (q4_type_info){32, 18, "IQ4_NL"}; return 0;
+    case Q4_T_IQ4_XS:  *info = (q4_type_info){256, 136, "IQ4_XS"}; return 0;
+    case Q4_T_IQ2_S:   *info = (q4_type_info){256, 82, "IQ2_S"}; return 0;
+    case Q4_T_Q6_K:    *info = (q4_type_info){256, 210, "Q6_K"}; return 0;
+    case Q4_T_Q2_0:    *info = (q4_type_info){64, 18, "Q2_0"}; return 0;
     default: return -1;
     }
 }
@@ -604,7 +610,15 @@ void q4_dequant_row(uint32_t type, const void *src, float *dst, uint64_t n) {
         else deq_iq1_m((const uint8_t *)src, dst, n);
         break;
     case Q4_T_IQ4_NL:  deq_iq4_nl((const uint8_t *)src, dst, n); break;
-    default: break;
+    case Q4_T_Q4_0: {
+        const uint8_t *p = (const uint8_t *)src;
+        for (uint64_t b = 0; b < n / 32; b++, p += 18, dst += 32) {
+            const float d = fp16_to_f32(ld16(p));
+            for (int j = 0; j < 16; j++) { dst[j] = d * (float)((p[2 + j] & 15) - 8); dst[16 + j] = d * (float)((p[2 + j] >> 4) - 8); }
+        }
+        break;
+    }
+    default: deq_more(type, (const uint8_t *)src, dst, n); break;
     }
 }
 
@@ -2958,3 +2972,6 @@ void q4_dot_4row_iq2_xs_hl(const uint8_t *w0, const uint8_t *w1,
     out[2] = vgetq_lane_f32(sv23, 0) + vgetq_lane_f32(sv23, 2);
     out[3] = vgetq_lane_f32(sv23, 1) + vgetq_lane_f32(sv23, 3);
 }
+
+#include "quant_more.h"
+#include "xpack.h"

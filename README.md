@@ -1,5 +1,42 @@
 # fold8-engine
 
+A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra in Termux, without root.
+
+## Current state (2026-12-26)
+
+This section is current. Everything below it is the project's history: useful for how things
+were found out, but its defaults and speeds are often out of date.
+
+| Model | On disk | Writing, tok/s | Pictures | Sound |
+|---|---|---|---|---|
+| Qwen4-35B-A3B | 21.3 GB | 20-25 (cool, 64 tokens), about 10 over 1,500 tokens | yes | as text |
+| Gemma 4 E4B QAT | 4.2 GB | 16.4 plain / 29.1 code spec / 19.0 prose spec (warm ~55 C; up to 36 code cooler) | yes | yes, plus labels |
+| Gemma 4 12B QAT | 6.7 GB | about 4.0 (does not fit; part is read from flash in every pass) | yes | yes, plus labels |
+| Inkling 2 Mini | 9.0 GB | 6.0-7.0 with DSpark (warm ~55 C; 5-6 over 256 tokens) | yes | as text |
+| Dory 2.0 4B | 2.7 GB | 14-19 cool, 10.6-10.8 warm at 2 loops (prefill 25.2 tok/s warm at T=128) | no | as text |
+
+    make
+    ./fold8 -m MODEL.gguf --chat                     # /image FILE, /audio FILE, /reset, /exit
+    ./fold8 -m MODEL.gguf -p "..." --image a.jpg --audio b.mp3
+    ./fold8 -m QWEN4.gguf --engram ENGRAM.gguf --serve   # OpenAI, Anthropic, Ollama formats; Qwen4 only
+
+- **Pictures** need the model's `mmproj-*.gguf` next to it (or `--mmproj`). `--image-tokens` trades detail for time.
+- **Sound** needs `whisper-*.gguf` and `ast-*.gguf` in a `hearing` folder next to the model folders
+  (or `--whisper`, `--sounds`). Gemma 4 takes in the recording itself and only uses the sound labels.
+  WAV, MP3 and FLAC are read directly, other formats through ffmpeg.
+- **Gemma 4** uses the `mtp-*.gguf` draft model when it is next to the model. `--no-mtp-spec` turns it off.
+- **Dory** runs 2 loops by default (`--loops 1` to `4`). On 40 short questions 1 loop got 28 right, 2, 3 and 4 loops 35 each.
+- Encoders run on the CPU's matrix unit (SME, about 1000 GMAC/s). They are loaded before the
+  language model and closed again; both at once have used up the phone's memory.
+- Reading a Qwen4 prompt on the NPU and on the CPU rounds differently, so the wording can differ.
+  Each path repeats exactly. A copy of the program outside this folder cannot load the NPU library.
+
+Sources: `src/qwen4.c`, `src/gemma.c`, `src/ink2.c`, `src/dory.c` (models), `src/rt.h`, `src/pack8.h`,
+`src/xpack.h`, `src/cols.h` (shared math and weight layouts), `src/enc.h`, `src/vision.c`,
+`src/audio.c`, `src/gemma_enc.c`, `src/media.c` (pictures and sound), `src/server.c`.
+
+---
+
 A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra (`SM-F976U`,
 `canoe`, Hexagon v81), plus a working no-root FastRPC/HAL proof of execution on
 the Hexagon CDSP.
@@ -3621,3 +3658,48 @@ The recurrent state cannot be cut back, so a reply that came back trimmed or wit
 `FOLD8_CKPT_TEST=<n>`: logits and draft after a resume are bit-identical to going on without one (n = 1001, 1003, 2302), also after unrelated tokens ran in between. A different conversation still evicts the cache.
 
 Open: in the server test (`--kv-type q8_0`), a full prefill of the same conversation gave a differently worded answer than resuming did. The cause has not been traced.
+
+### Packed-8 int8 multi-token kernels, Q8_0/Q5_K packing, SME prefill, and runtime optimizations (2026-12-26)
+
+Shared runtime (`src/quant.h`, `src/pack8.h`, `src/xpack.h`, `src/rt.h`):
+- **`FOLD8_P8_I8` (default 1; `0` restores int16 hi/lo)**: added `int8` packed-8 kernels (`p8_run_i8`, `xp_run_q48_i8`, `xp_run_d_i8`) evaluating **1..8 tokens in a single pass over weights** (`vdotq`/`vusdotq` at `T=1`, pair-interleaved `vmmlaq`/`vusmmlaq` at `T=2..8`). `T=1` and `T=2..8` compute bit-identical `int32` dot products on the same quantized activations (`diff 0.0e+00` across all 8 formats in `tools/test_pack8`).
+- **8-row packing for `Q8_0` and `Q5_K`**: added `Q8_0` (`272 B/32 cols`, 1.00x size) in `xpack.h` and `Q5_K` (`1440 B/256 cols`, 1.02x size) in `pack8.h`. Converted `BF16`/`F32` -> `Q8_0` dense matrices in `rt_matf` also pack directly into 8-row layout.
+- **`FOLD8_RT_SME` (auto: `24` for `Q4_0`/`Q8_0`, `64` for K-quants; `0` disables)**: wired `src/sme.c` `f16` outer-product GEMM into `rt.h` using direct NEON unpack (`xp_q4_0_to_sme16`, `xp_q8_0_to_sme16`) for `Q4_0`/`Q8_0` and `p8_dequant8` + `sme_pack_w` for K-quants, with 32-row chunk alignment and parallel `sa_worker`.
+
+`tools/test_pack8` per-core GMAC/s (int8 / int16 hi/lo; `T1==T2..8 diff 0.0e+00` for all):
+
+| Format | size | err i16 / i8 | SME f16 err | T1 | T2 | T4 | T8 |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Q4_K | 1.03x | 8.7e-5 / 1.3e-2 | 2.9e-4 | 54.2 / 57.3 | 105.5 / 73.1 | 127.4 / 83.2 | 136.4 |
+| Q5_K | 1.02x | 8.3e-5 / 1.3e-2 | 3.0e-4 | 29.2 / 30.1 | 56.7 / 44.7 | 86.2 / 61.9 | 109.3 |
+| Q6_K | 1.00x | 9.7e-5 / 1.3e-2 | 2.9e-4 | 26.3 / 26.6 | 47.9 / 38.5 | 70.9 / 49.8 | 89.0 |
+| IQ4_XS | 1.01x | 9.5e-5 / 1.3e-2 | 2.7e-4 | 39.1 / 40.9 | 81.2 / 58.6 | 116.4 / 74.7 | 146.5 |
+| Q4_0 | 1.00x | 1.0e-4 / 7.1e-3 | 2.7e-4 | 56.6 / 55.1 | 104.1 / 66.1 | 122.2 / 71.9 | 135.1 |
+| Q8_0 | 1.00x | 9.6e-5 / 6.4e-3 | 2.9e-4 | 69.9 / 66.9 | 131.9 / 82.9 | 156.5 / 80.7 | 145.4 |
+| Q2_0 | 1.00x | 1.0e-4 / 6.3e-3 | — | 48.7 / 56.8 | 87.1 / 75.0 | 106.8 / 85.5 | 108.3 |
+| IQ4_NL | 1.00x | 1.0e-4 / 6.6e-3 | — | 43.3 / 42.7 | 81.1 / 57.3 | 109.0 / 67.8 | 114.6 |
+
+Per-model changes:
+- **Gemma 4 (`src/gemma.c`)**: cached RoPE `cos`/`sin` tables once per `gemma_eval`, lowered `vec()` threading thresholds (`T>=2` for `V_GELU`/`V_QKV`/`V_PLE`, `T>=4` others), parallelized final `m->cap` `vtanh_` softcap, stack buffer in `attn_whole` when `4*smax <= 4096`, and added `GEMMA_IO_THREADS` (default `2`; `2` beat `4` on 12B: `4.04` vs `3.77 tok/s`). Draft sweep confirmed default `nd=4, pmin=0.80` tied or beat `nd=5..7`.
+- **Dory 2.0 (`src/cols.h`, `src/dory.c`, `src/main.c`)**: lowered `COLS_CR` from `256` to `64` (48 chunks, single strip per chunk, L1D-resident), cached group scales across consecutive active columns, added 4-token merge-walk `cols_strip_mt` for `T>=2`, parallelized `cols_inputs` for `T>=4`, and added `DORY_PMIN`. Sweep confirmed `DORY_DRAFT=0` stays fastest on both code and prose (1-loop self-drafting spends 40-57% of wall time).
+- **Inkling 2 Mini & DSpark (`src/ink2.c`, `src/ink2_draft.h`)**: kept the target on packed-8 `int16 hi/lo` (`m->pk_i8_off = 1`) after observing MoE top-8 router tie-flips under target `int8`, while packing all 31 `Q8_0` matrices in `dspark-Inkling-2-Mini-Q8_0.gguf` with per-32 `int8` (`markov_w1` stays unpacked as a raw row table, `markov_w2` uses `a.hl` since `200058 % 8 != 0`). Set `m->pk = 2` on Inkling 2 with on-demand `hl`/`p8` quantization in `moe()` (`b8` only for `IQ1_M`), vectorized `m->cap` softcap, and NEON argmax/softmax in `ink2_draft_propose`.
+
+Logit fidelity gates (`tools/logit_cmp.py`, speculative output `SPEC==PLAIN: IDENTICAL` on all three):
+- **Gemma 4 E4B** (34 rows vs `P8_I8=0 SME=0`): `T=32` mean KL `0.00002`, `34/34` top pick, cosine `0.999980`; `T=1` mean KL `0.00220`, `34/34` top pick, cosine `0.999561`.
+- **Dory 2.0 4B** (43 rows vs `P8_I8=0 SME=0`): `T=32` mean KL `0.00337`, `43/43` top pick, cosine `0.999501`; `T=1` (`DORY_ROLL=1`) mean KL `0.00920`, `41/43` top pick, cosine `0.998669`.
+- **Inkling 2 Mini** (42 rows vs `PACK8=0`): `T=32` and `T=1` both mean KL `0.00046`, median `0.00000`, max `0.0096`, `42/42` top pick, cosine `0.999984`.
+
+Alternating solo A/B benchmarks (warm, ~55 C; Qwen4-35B-A3B smoke test passed at `11.47 tok/s` warm, 0 errors):
+
+| Model / test | Baseline | New default | Gain |
+|---|---:|---:|---:|
+| Gemma 4 E4B `PP128` | `47.58` tok/s | **`108.84`** tok/s | **2.29x (+128.8%)** |
+| Gemma 4 E4B code spec `-n 64` | `19.18` tok/s | **`29.13`** tok/s | **+51.9%** |
+| Gemma 4 E4B prose spec `-n 64` | `14.61` tok/s | **`18.98`** tok/s | **+29.9%** |
+| Gemma 4 E4B plain `-n 64` | `15.61` tok/s | **`16.44`** tok/s | **+5.3%** |
+| Dory 2.0 4B `PP128` | `18.23` tok/s | **`25.17`** tok/s | **+38.1%** |
+| Dory 2.0 4B code / prose prefill | `17.82 / 17.68` tok/s | **`23.15 / 22.88`** tok/s | **+29.9% / +29.4%** |
+| Dory 2.0 4B code / prose decode `-n 64` | `10.52 / 10.56` tok/s | `10.71 / 10.41` tok/s | ~parity |
+| Inkling 2 Mini `PP64` (vs `PACK8=0`) | `9.21` tok/s | **`11.83`** tok/s | **+28.4%** |
+| Inkling 2 Mini code / prose decode `-n 48` | `4.56 / 4.30` tok/s | **`5.98 / 6.43`** tok/s | **+31.1% / +49.5%** |
+| DSpark `block`+`head` (code / prose) | `27.43 / 32.34` ms/tok | **`15.96 / 16.50`** ms/tok | **1.72x / 1.96x** |

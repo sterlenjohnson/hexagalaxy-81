@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "qwen4.h"
+#include "media.h"
 #include "gguf.h"
 #include "tok.h"
 #include "pool.h"
@@ -3935,8 +3936,44 @@ float *qwen4_logits(qwen4_model *m) { return m ? m->logits : NULL; }
 
 /* ---------- Engram / PLE ---------- */
 
+/* Pictures (2026-12-26). Ids from MEDIA_ID on are rows of media_row(). A picture of w x h tokens
+ * takes one step in time and max(w, h) steps of the position counter; its tokens turn by row and
+ * column. The rotary pairs belong to time, row, column in turn (sections 11, 11, 10), and for
+ * text all three are equal. mm_pos is only made when a picture is first read. */
+typedef struct { int t, h, w, next; } mm_place;
+static mm_place *mm_pos;
+static void mm_note(qwen4_model *m, const int *tok, int T, int pos0) {
+    if (!mm_pos) {
+        int any = 0; for (int t = 0; t < T; t++) any |= tok[t] >= MEDIA_ID;
+        if (!any) return;
+        mm_pos = (mm_place *)xcalloc((size_t)m->c.n_ctx + 1, sizeof *mm_pos);
+        for (int p = 0; p < m->c.n_ctx; p++) mm_pos[p] = (mm_place){ p, p, p, p + 1 };
+    }
+    for (int t = 0; t < T; t++) {
+        int p = pos0 + t, b = p > 0 ? mm_pos[p - 1].next : 0; if (p >= m->c.n_ctx) return;
+        if (tok[t] < MEDIA_ID) { mm_pos[p] = (mm_place){ b, b, b, b + 1 }; continue; }
+        int w, h, i = media_place(tok[t] - MEDIA_ID, &w, &h); if (i > 0 && p > 0) b = mm_pos[p - 1].t;
+        /* inside the picture `next` already points past it */
+        mm_pos[p] = (mm_place){ b, b + i / w, b + i % w, b + (w > h ? w : h) };
+    }
+}
+static inline int ple_id(const qwen4_model *m, int tok) { return tok >= MEDIA_ID ? m->c.ple_image : tok; }
+static void embed_id(qwen4_model *m, int tok, float *x) {
+    const size_t E = (size_t)m->c.n_embd;
+    if (tok >= MEDIA_ID) { memcpy(x, media_row(tok - MEDIA_ID), E * sizeof(float)); return; }
+    q4_dequant_row(m->tok_embd->type, (const uint8_t *)m->tok_embd->data + (size_t)tok * q4_row_bytes(m->tok_embd->type, E), x, E);
+}
+
 static void rope_vec(qwen4_model *m, float *v, int pos) {
     int half = m->c.n_rot / 2;
+    if (mm_pos && mm_pos[pos].t != pos) {
+        const int q[3] = { mm_pos[pos].t, mm_pos[pos].h, mm_pos[pos].w };
+        for (int i = 0; i < half; i++) {
+            const size_t o = (size_t)q[i % 3] * half + i; float c = m->rope_cos[o], n = m->rope_sin[o], x0 = v[i], x1 = v[i + half];
+            v[i] = x0 * c - x1 * n; v[i + half] = x0 * n + x1 * c;
+        }
+        return;
+    }
     const float *cs = m->rope_cos + (size_t)pos * half;
     const float *sn = m->rope_sin + (size_t)pos * half;
     for (int i = 0; i < half; i++) {
@@ -3950,13 +3987,13 @@ static void ple_layer(qwen4_model *m, int tok) {
     q4_cfg *c = &m->c;
     /* n-gram hash rows, exactly as qwen4exp builds them */
     int ctxv[3];
-    ctxv[0] = tok;
+    ctxv[0] = ple_id(m, tok);
     int cut = 0;
     int prev[2] = { m->prev1, m->prev2 };
     for (int s = 1; s < c->ple_ngram; s++) {
         int t = prev[s - 1];
         cut = cut || t < 0 || t == c->ple_eos;
-        ctxv[s] = cut ? c->ple_eos : t;
+        ctxv[s] = cut ? c->ple_eos : ple_id(m, t);
     }
     for (int n = 2; n <= c->ple_ngram; n++) {
         uint64_t mixed = (uint64_t)(uint32_t)ctxv[0] * c->ple_mult[0];
@@ -6182,6 +6219,7 @@ float *qwen4_mtp_draft(qwen4_model *m, int tok, const float *h_in, int pos) {
     if (!m->mtp_ok || !h_in || !L->hc_attn_norm) return NULL;
     if (pos < 0 || pos >= c->n_ctx) return NULL;
 
+    if (mm_pos) mm_note(m, &tok, 1, pos);
     if (m->mtp_fill) { mtp_flush(m, pos); m->mtp_drafted = pos; }
 
     /* 1. token embedding -> enorm */
@@ -7041,11 +7079,9 @@ static void matmul(qwen4_model *m, uint32_t type, const void *w,
 static void embed_batch(qwen4_model *m, const int *tokens, int T) {
     q4_cfg *c = &m->c;
     q4_batch *B = &m->B;
-    size_t rb = q4_row_bytes(m->tok_embd->type, c->n_embd);
     for (int t = 0; t < T; t++) {
-        const uint8_t *src = (const uint8_t *)m->tok_embd->data + (size_t)tokens[t] * rb;
         float *x = B->x + (size_t)t * c->n_embd;
-        q4_dequant_row(m->tok_embd->type, src, x, (uint64_t)c->n_embd);
+        embed_id(m, tokens[t], x);
         for (int s = 0; s < c->hc; s++)
             memcpy(B->res + (size_t)t * c->hc_dim + (size_t)s * c->n_embd, x,
                    (size_t)c->n_embd * sizeof(float));
@@ -9474,13 +9510,13 @@ static void ple_layer_batch(qwen4_model *m, const int *tokens, int T,
             for (int t = 0; t < T; t++) {
                 int tok = tokens[t];
                 int ctxv[3];
-                ctxv[0] = tok;
+                ctxv[0] = ple_id(m, tok);
                 int cut = 0;
                 int prev[2] = { prev1, prev2 };
                 for (int s = 1; s < c->ple_ngram; s++) {
                     int pv = prev[s - 1];
                     cut = cut || pv < 0 || pv == c->ple_eos;
-                    ctxv[s] = cut ? c->ple_eos : pv;
+                    ctxv[s] = cut ? c->ple_eos : ple_id(m, pv);
                 }
                 uint64_t *rt = ple_rows_buf + (size_t)t * c->ple_n_heads;
                 for (int nn = 2; nn <= c->ple_ngram; nn++) {
@@ -9511,13 +9547,13 @@ static void ple_layer_batch(qwen4_model *m, const int *tokens, int T,
     for (int t = 0; t < T; t++) {
         int tok = tokens[t];
         int ctxv[3];
-        ctxv[0] = tok;
+        ctxv[0] = ple_id(m, tok);
         int cut = 0;
         int prev[2] = { prev1, prev2 };
         for (int s = 1; s < c->ple_ngram; s++) {
             int pv = prev[s - 1];
             cut = cut || pv < 0 || pv == c->ple_eos;
-            ctxv[s] = cut ? c->ple_eos : pv;
+            ctxv[s] = cut ? c->ple_eos : ple_id(m, pv);
         }
         float *pe = B->ple_emb + (size_t)t * ple_dim;
         for (int nn = 2; nn <= c->ple_ngram; nn++) {
@@ -9610,12 +9646,12 @@ static void ple_prefetch(qwen4_model *m, const int *tokens, int T) {
     q4_cfg *c = &m->c;
     int prev1 = m->prev1, prev2 = m->prev2;
     for (int t = 0; t < T; t++) {
-        int ctxv[3]; ctxv[0] = tokens[t];
+        int ctxv[3]; ctxv[0] = ple_id(m, tokens[t]);
         int cut = 0, prev[2] = { prev1, prev2 };
         for (int s = 1; s < c->ple_ngram && s < 3; s++) {
             int pv = prev[s - 1];
             cut = cut || pv < 0 || pv == c->ple_eos;
-            ctxv[s] = cut ? c->ple_eos : pv;
+            ctxv[s] = cut ? c->ple_eos : ple_id(m, pv);
         }
         for (int nn = 2; nn <= c->ple_ngram && nn <= 3; nn++) {
             uint64_t mixed = (uint64_t)(uint32_t)ctxv[0] * c->ple_mult[0];
@@ -9651,14 +9687,12 @@ static void mtp_fill_rows(qwen4_model *m, int n, const int *tok, const int *pos,
     static float *ein;   /* [MTPF_ROWS*hc][2*n_embd] */
     size_t d = (size_t)c->n_embd;
     if (!ein) { ein = (float *)malloc((size_t)MTPF_ROWS * c->hc * 2 * d * sizeof(float)); if (!ein) abort(); }
-    size_t erb = q4_row_bytes(m->tok_embd->type, d);
     float *keep = B->res;
     double t0 = pf_now();
     for (int o = 0; o < n; o += MTPF_ROWS) {
         int T = n - o < MTPF_ROWS ? n - o : MTPF_ROWS;
         for (int t = 0; t < T; t++) {
-            q4_dequant_row(m->tok_embd->type, (const uint8_t *)m->tok_embd->data + (size_t)tok[o + t] * erb,
-                           m->x, (uint64_t)d);
+            embed_id(m, tok[o + t], m->x);
             rmsnorm_f(m->x, (const float *)m->mtp_enorm->data, m->mtp_e_norm, c->n_embd, c->rms_eps);
             rmsnorm_f(h[o + t], (const float *)m->mtp_hnorm->data, m->mtp_h_norm, c->hc_dim, c->rms_eps);
             for (int s = 0; s < c->hc; s++) {
@@ -9786,6 +9820,7 @@ static void eval_batch_body(qwen4_model *m, const int *tokens, int T, int pos0,
         for (int il2 = 0; il2 < c->n_layer; il2++)
             if (m->L[il2].is_recr) ple_ck_off += ck_ssm + ck_conv;
     }
+    mm_note(m, tokens, T, pos0);
     if (c->ple_layer > 0) ple_prefetch(m, tokens, T);
     int pf = pf_on();
     double pt = pf ? pf_now() : 0;
@@ -10158,9 +10193,7 @@ double qwen4_spec_state_sum(const qwen4_model *m) {
 /* ---------- forward ---------- */
 
 static void embed_token(qwen4_model *m, int tok) {
-    size_t rb = q4_row_bytes(m->tok_embd->type, m->c.n_embd);
-    const uint8_t *src = (const uint8_t *)m->tok_embd->data + (size_t)tok * rb;
-    q4_dequant_row(m->tok_embd->type, src, m->x, (uint64_t)m->c.n_embd);
+    embed_id(m, tok, m->x);
     for (int s = 0; s < m->c.hc; s++)
         memcpy(m->res + (size_t)s * m->c.n_embd, m->x, (size_t)m->c.n_embd * sizeof(float));
 }
@@ -10215,6 +10248,7 @@ static float *qwen4_eval_seq(qwen4_model *m, const int *tokens, int T, int pos0)
         m->dbg_tel0_set = 1;
         if (getenv("FOLD8_EC_DUMP")) expert_cache_debug_dump(m->ecache, "decode-start");
     }
+    mm_note(m, tokens, T, pos0);
     if (c->ple_layer > 0 && T == 1) ple_prefetch(m, tokens, 1);
     for (int ti = 0; ti < T; ti++) {
         int tok = tokens[ti];

@@ -6,15 +6,20 @@
 enum {
     Q4_T_F32     = 0,
     Q4_T_F16     = 1,
+    Q4_T_Q4_0    = 2,
     Q4_T_Q8_0    = 8,
     Q4_T_Q4_K    = 12,
     Q4_T_Q5_K    = 13,
+    Q4_T_Q6_K    = 14,
     Q4_T_IQ2_XXS = 16,
     Q4_T_IQ2_XS  = 17,
     Q4_T_IQ1_S   = 19,
     Q4_T_IQ4_NL  = 20,
+    Q4_T_IQ2_S   = 22,
+    Q4_T_IQ4_XS  = 23,
     Q4_T_IQ1_M   = 29,
     Q4_T_BF16    = 30,
+    Q4_T_Q2_0    = 42,
 };
 
 typedef struct {
@@ -174,3 +179,40 @@ void q4_matvec(uint32_t type, const void *w, uint64_t n_in, uint64_t n_out,
 
 /* 4 F32 rows (stride ld) x nt<=3 tokens; out[t*4+r]; bit-identical to q4_dot_row(F32) */
 void q4_dot_f32_4r_mt(const float *w, uint64_t ld, const float *const *x, int nt, uint64_t n, float *out);
+
+/* Two rows x nt <= 4 tokens, int16 hi/lo activations (q4_quant_row_q8k_hl):
+ * out[2*t + r]. NULL when the type has no such kernel. n: multiple of 32
+ * for the block formats of quant_more.h, of 256 for the K / IQ1 / IQ2_X ones. */
+typedef void (*q4_hl_mt_fn)(const uint8_t *w0, const uint8_t *w1, const int8_t *const *xs,
+                            const float *const *dys, const float *const *bss,
+                            uint64_t n, int nt, float *out);
+q4_hl_mt_fn q4_hl_mt_for(uint32_t type);
+void q4_quant_row_q8_0(const float *x, uint8_t *out, uint64_t n);
+/* One row x one token on the planar int16 split (q4_hl_to_planar applied to
+ * q4_quant_row_q8k_hl output). NULL: use the two-row kernel. */
+typedef float (*q4_row1_fn)(const uint8_t *w, const int8_t *xp, const float *dy, const float *bs, uint64_t n);
+q4_row1_fn q4_row1_for(uint32_t type);
+void q4_hl_to_planar(int8_t *xhl, uint64_t n);
+
+/* Eight-row layouts (pack8.h: dense matrices, xpack.h: 1-4 bit expert formats).
+ * x: int16 activations split hi * 128 + lo per 8 elements; d: scale per 256 elements
+ * (the last block may be shorter); b8, b16, b32: sums of 8, 16, 32 elements. */
+typedef struct { const int8_t *x; const float *d; const int32_t *b16, *b32, *b8; } p8_act;
+typedef void (*p8_fn)(const uint8_t *w, const p8_act *a, int nt, int n, float *out);   /* out[nt][8] */
+typedef struct {
+    const int8_t *q;      /* [T][n] plain int8 (used when nt == 1) */
+    const int8_t *qp;     /* [(T+1)/2][2*n] pair-interleaved ([t0:8B|t1:8B]) (used when nt >= 2) */
+    const float *d;       /* [T][nb] scales (nb = n/32 for 32-elem formats, n/256 for K-quants) */
+    const int32_t *b16;   /* [T][n/16] sums of 16 elements (Q6_K) */
+    const int32_t *b32;   /* [T][n/32] sums of 32 elements (Q4_K, Q5_K, Q2_0) */
+    int d_stride;         /* floats per token in d (n/32 or n/256) */
+    int b16_stride;       /* int32 per token in b16 */
+    int b32_stride;       /* int32 per token in b32 */
+} p8_i8_batch;
+typedef void (*p8_i8_fn)(const uint8_t *w, const p8_i8_batch *a, int t0, int nt, int n, float *out); /* out[nt][8] */
+size_t xp_bytes(uint32_t type, int n);                                /* per 8 rows; 0 = no fast layout */
+void xp_pack(uint32_t type, const uint8_t *w, size_t rb, int n, uint8_t *o);   /* 8 rows, rb bytes apart */
+p8_fn xp_for(uint32_t type);
+p8_i8_fn xp_i8_for(uint32_t type);
+int xp_q4_0_to_sme16(const uint8_t *w, int nrows, int K, uint32_t *wp, float *sw);
+int xp_q8_0_to_sme16(const uint8_t *w, int nrows, int K, uint32_t *wp, float *sw);

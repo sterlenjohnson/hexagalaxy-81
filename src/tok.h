@@ -18,6 +18,9 @@ typedef struct {
     int byte_id[256];              /* single-byte token ids */
 
     int *sym_buf; int sym_cap;     /* reusable BPE buffer */
+    int tekken;                    /* o200k variant: no contraction suffix, single digits, named control tokens */
+    int gemma;                     /* plain UTF-8 pieces with U+2581 for a space, <0xNN> bytes */
+    int o200k;                     /* gpt-4o style pre-tokenizer, whole-word vocab hits first */
 } tokenizer;
 
 int tok_load(tokenizer *t, gguf_file *g);

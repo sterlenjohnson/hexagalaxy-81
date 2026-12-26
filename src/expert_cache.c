@@ -442,7 +442,14 @@ const expert_weights *expert_cache_lookup(expert_cache *c, int layer, int expert
     return lookup_impl(c, layer, expert, 0);
 }
 
+/* FOLD8_XTRACE=<file>: every (layer, expert) use as two bytes, for cache studies */
+static void xtrace(int layer, int expert) {
+    static FILE *f; static int on = -1;
+    if (on < 0) { const char *p = getenv("FOLD8_XTRACE"); f = p && *p ? fopen(p, "wb") : NULL; on = f != NULL; }
+    if (on) { unsigned char b[2] = { (unsigned char)layer, (unsigned char)expert }; fwrite(b, 1, 2, f); }
+}
 const expert_weights *expert_cache_lookup_pin(expert_cache *c, int layer, int expert) {
+    xtrace(layer, expert);
     return lookup_impl(c, layer, expert, 1);
 }
 

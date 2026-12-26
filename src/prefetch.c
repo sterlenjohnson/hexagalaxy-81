@@ -28,7 +28,8 @@ static ssize_t pread_bounce(int fd, void *dst, size_t len, off_t off) {
 }
 
 typedef struct {
-    uint64_t off; size_t cap; void *dst;
+    uint64_t off; size_t cap; void *dst; size_t delta;
+    pfq_conv conv; _Alignas(8) unsigned char arg[64];
     _Atomic int state;      /* 0 free, 1 queued, 2 running, 3 done, 4 error */
 } pfq_job;
 
@@ -45,26 +46,31 @@ struct pfq {
 };
 
 static void *pfq_thread(void *arg) {
-    pfq *q = (pfq *)arg;
+    pfq *q = (pfq *)arg; void *buf = NULL; size_t bufn = 0;
     for (;;) {
         pthread_mutex_lock(&q->mu);
         while (q->head == q->tail && !q->stop) pthread_cond_wait(&q->cv, &q->mu);
-        if (q->stop && q->head == q->tail) { pthread_mutex_unlock(&q->mu); return NULL; }
+        if (q->stop && q->head == q->tail) { pthread_mutex_unlock(&q->mu); free(buf); return NULL; }
         int j = q->queue[q->head % PFQ_MAX_JOBS];
         q->head++;
         pthread_mutex_unlock(&q->mu);
         pfq_job *jb = &q->job[j];
         atomic_store(&jb->state, 2);
         size_t got = 0;
-        int err = 0;
-        while (got < jb->cap) {
-            ssize_t r = pread(q->fd, (char *)jb->dst + got, jb->cap - got, (off_t)(jb->off + got));
+        int err = 0; void *dst = jb->dst;
+        if (jb->conv) {
+            if (bufn < jb->cap) { free(buf); bufn = 0; if (posix_memalign(&buf, 4096, jb->cap)) { buf = NULL; err = 1; } else bufn = jb->cap; }
+            dst = buf;
+        }
+        while (!err && got < jb->cap) {
+            ssize_t r = pread(q->fd, (char *)dst + got, jb->cap - got, (off_t)(jb->off + got));
             if (r < 0 && errno == EFAULT)
-                r = pread_bounce(q->fd, (char *)jb->dst + got, jb->cap - got, (off_t)(jb->off + got));
+                r = pread_bounce(q->fd, (char *)dst + got, jb->cap - got, (off_t)(jb->off + got));
             if (r < 0) { if (errno == EINTR) continue; err = 1; break; }
             if (r == 0) break;           /* EOF: tail of the file, padding only */
             got += (size_t)r;
         }
+        if (!err && jb->conv) { if (got > jb->delta) jb->conv(jb->arg, (char *)buf + jb->delta); else err = 1; }
         atomic_fetch_add(&q->bytes, got);
         atomic_fetch_add(&q->reads, 1);
         pthread_mutex_lock(&q->mu);
@@ -104,7 +110,7 @@ void pfq_close(pfq *q) {
     free(q);
 }
 
-int pfq_submit(pfq *q, uint64_t off, size_t len, void *dst) {
+static int submit(pfq *q, uint64_t off, size_t len, void *dst, pfq_conv conv, const void *arg, size_t arg_len) {
     uint64_t a = off & ~(uint64_t)4095;
     size_t cap = (size_t)(((off - a) + len + 4095) & ~(uint64_t)4095);
     pthread_mutex_lock(&q->mu);
@@ -113,7 +119,7 @@ int pfq_submit(pfq *q, uint64_t off, size_t len, void *dst) {
     for (int i = 0; i < PFQ_MAX_JOBS; i++)
         if (atomic_load(&q->job[i].state) == 0) { j = i; break; }
     if (j < 0) { pthread_mutex_unlock(&q->mu); return -1; }
-    q->job[j].off = a; q->job[j].cap = cap; q->job[j].dst = dst;
+    q->job[j].off = a; q->job[j].cap = cap; q->job[j].dst = dst; q->job[j].delta = (size_t)(off - a); q->job[j].conv = conv; if (conv) memcpy(q->job[j].arg, arg, arg_len);
     atomic_store(&q->job[j].state, 1);
     q->queue[q->tail % PFQ_MAX_JOBS] = j;
     q->tail++;
@@ -121,6 +127,9 @@ int pfq_submit(pfq *q, uint64_t off, size_t len, void *dst) {
     pthread_mutex_unlock(&q->mu);
     return j;
 }
+
+int pfq_submit(pfq *q, uint64_t off, size_t len, void *dst) { return submit(q, off, len, dst, NULL, NULL, 0); }
+int pfq_submit_conv(pfq *q, uint64_t off, size_t len, pfq_conv conv, const void *arg, size_t arg_len) { return arg_len > 64 ? -1 : submit(q, off, len, NULL, conv, arg, arg_len); }
 
 int pfq_poll(pfq *q, int t) {
     int s = atomic_load(&q->job[t].state);

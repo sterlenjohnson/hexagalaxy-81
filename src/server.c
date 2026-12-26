@@ -20,6 +20,7 @@
  *   - Self-contained JSON DOM parser + escaping builder (no external deps)
  */
 #include "server.h"
+#include "media.h"
 #include "tok.h"
 #include "qwen4.h"
 
@@ -45,7 +46,7 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-#define SRV_MAX_BODY (16u * 1024u * 1024u)
+#define SRV_MAX_BODY (64u * 1024u * 1024u)   /* pictures and sound arrive as base64 */
 #define SRV_MAX_HDR  (64u * 1024u)
 #define SRV_MAX_STOPS 16
 
@@ -717,6 +718,13 @@ static int read_http_req(int fd, http_req_t *req) {
 
 /* ---------- Qwen4 prompt formatter (matches GGUF native template) ---------- */
 
+/* one picture or sound of a message, base64 (or a data: URL). Addresses are not fetched. */
+static void sb_append_media(sb_t *s, const char *b64, int sound) {
+    const char *c = b64 && !strncmp(b64, "data:", 5) ? strchr(b64, ',') : NULL; char *t = NULL; unsigned char *d = NULL;
+    if (c) b64 = c + 1;
+    if (b64 && *b64 && (c || !strstr(b64, "://"))) { size_t n = media_base64(b64, strlen(b64), &d); if (n) t = sound ? media_sound("recording", d, n) : media_picture("picture", d, n); }
+    sb_append(s, t ? t : sound ? "[a sound recording that could not be read]\n" : "[a picture that could not be read]\n"); free(t); free(d);
+}
 static void sb_append_content_val(sb_t *s, const jval_t *c) {
     if (!c) return;
     if (c->type == J_STR) {
@@ -734,6 +742,12 @@ static void sb_append_content_val(sb_t *s, const jval_t *c) {
                 } else if (strcmp(tp, "tool_result") == 0) {
                     const jval_t *rc = j_get(it, "content");
                     sb_append_content_val(s, rc);
+                } else if (!strcmp(tp, "image_url") || !strcmp(tp, "input_image")) {
+                    const jval_t *u = j_get(it, "image_url"); sb_append_media(s, u && u->type == J_OBJ ? j_str(u, "url", "") : j_str(it, "image_url", ""), 0);
+                } else if (!strcmp(tp, "image") || !strcmp(tp, "audio")) {
+                    const jval_t *u = j_get(it, "source"); sb_append_media(s, u ? j_str(u, "data", "") : j_str(it, "data", ""), tp[0] == 'a');
+                } else if (!strcmp(tp, "input_audio")) {
+                    const jval_t *u = j_get(it, "input_audio"); sb_append_media(s, u ? j_str(u, "data", "") : "", 1);
                 }
             }
         }
@@ -855,14 +869,17 @@ static char *format_chat_prompt(const jval_t *sys_val, const jval_t *msgs,
                             sb_append(&s, "<|im_start|>tool\n");
                             sb_append_content_val(&s, j_get(b, "content"));
                             sb_append(&s, "\n<|im_end|>\n");
-                        } else if (strcmp(tp, "text") == 0) {
+                        } else if (!strcmp(tp, "text") || !strcmp(tp, "image") || !strcmp(tp, "image_url") || !strcmp(tp, "input_audio")) {
+                            const jval_t one = { .type = J_ARR, .items = (jval_t **)&content->items[k], .count = 1 };
                             sb_append(&s, "<|im_start|>user\n");
-                            sb_append(&s, j_str(b, "text", ""));
+                            sb_append_content_val(&s, &one);
                             sb_append(&s, "<|im_end|>\n");
                         }
                     }
                 } else {
                     sb_append(&s, "<|im_start|>user\n");
+                    const jval_t *im = j_get(m, "images");           /* Ollama */
+                    if (im && im->type == J_ARR) for (size_t k = 0; k < im->count; k++) if (im->items[k] && im->items[k]->type == J_STR) sb_append_media(&s, im->items[k]->str, 0);
                     sb_append_content_val(&s, content);
                     sb_append(&s, "<|im_end|>\n");
                 }
@@ -1271,7 +1288,7 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     int n_ctx = qwen4_n_ctx(m);
     int n_vocab = qwen4_n_vocab(m);
 
-    int np = tok_encode((tokenizer *)tok, prompt_text, st->prompt_ids, n_ctx + 16, 1);
+    int np = media_encode((tokenizer *)tok, prompt_text, st->prompt_ids, n_ctx + 16, 1);
     if (np <= 0) return -2;
     if (np >= n_ctx - 4) return -3; /* context length exceeded */
 
@@ -1754,7 +1771,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
 
     if (gp.stream) {
         if (send_stream_headers(fd, "text/event-stream") != 0) { free(prompt); gen_params_free(&gp); return; }
-        int in_tok = tok_encode((tokenizer *)qwen4_tokenizer(st->m), prompt, st->prompt_ids, qwen4_n_ctx(st->m) + 16, 1);
+        int in_tok = media_encode((tokenizer *)qwen4_tokenizer(st->m), prompt, st->prompt_ids, qwen4_n_ctx(st->m) + 16, 1);
         if (in_tok < 0) in_tok = 0;
         sb_t ms; sb_init(&ms);
         sb_printf(&ms, "{\"type\":\"message_start\",\"message\":{\"id\":\"%s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":", id);
@@ -1864,7 +1881,7 @@ static void handle_anthropic_count_tokens(srv_state_t *st, int fd, const jval_t 
     char *prompt = format_chat_prompt(j_get(req, "system"), j_get(req, "messages"),
                                       j_get(req, "tools"), think);
     int n_ctx = qwen4_n_ctx(st->m);
-    int n = tok_encode((tokenizer *)qwen4_tokenizer(st->m), prompt, st->prompt_ids, n_ctx + 16, 1);
+    int n = media_encode((tokenizer *)qwen4_tokenizer(st->m), prompt, st->prompt_ids, n_ctx + 16, 1);
     free(prompt);
     if (n < 0) n = 0;
     char buf[64];
@@ -2136,6 +2153,30 @@ static void handle_api_show(srv_state_t *st, int fd) {
 
 /* ---------- main server loop ---------- */
 
+/* OpenAI speech to text: a multipart form with "file" and optional "language", "response_format" */
+static const char *form_part(const http_req_t *r, const char *name, size_t *n) {
+    if (r->body_len < 4 || memcmp(r->body, "--", 2)) return NULL;
+    const char *b = r->body, *end = b + r->body_len, *e = memchr(b, '\r', r->body_len); if (!e) return NULL;
+    const size_t bl = (size_t)(e - b); char key[64]; snprintf(key, sizeof key, " name=\"%s\"", name);
+    for (const char *p = b; p && p + bl + 4 < end;) {
+        const char *hd = p + bl, *q = memmem(hd, (size_t)(end - hd), "\r\n\r\n", 4); if (!q) return NULL;
+        const char *d = q + 4, *nx = memmem(d, (size_t)(end - d), b, bl); if (!nx) return NULL;
+        if (memmem(hd, (size_t)(q - hd), key, strlen(key))) { *n = nx - d >= 2 ? (size_t)(nx - d) - 2 : 0; return d; }
+        p = nx;
+    }
+    return NULL;
+}
+static void handle_transcription(int fd, const http_req_t *r) {
+    size_t n = 0, ln = 0, fn = 0; const char *f = form_part(r, "file", &n), *l = form_part(r, "language", &ln), *rf = form_part(r, "response_format", &fn); char lang[8] = "";
+    if (!f || !n) { send_json_error(fd, 400, "Bad Request", "invalid_request_error", "Send a multipart form with a file"); return; }
+    if (l && ln < sizeof lang) memcpy(lang, l, ln);
+    char *t = media_transcript("recording", (const unsigned char *)f, n, lang[0] ? lang : NULL, 0);
+    if (!t) { send_json_error(fd, 500, "Internal Server Error", "server_error", "Transcription failed: no speech model or unreadable sound"); return; }
+    if (rf && fn == 4 && !memcmp(rf, "text", 4)) send_http(fd, 200, "OK", "text/plain; charset=utf-8", t, strlen(t));
+    else { sb_t s; sb_init(&s); sb_append(&s, "{\"text\":"); sb_json_cstr(&s, t); sb_append(&s, "}"); send_http(fd, 200, "OK", "application/json", s.data, s.len); sb_free(&s); }
+    free(t);
+}
+
 int fold8_serve(qwen4_model *m, const server_opts *o) {
     const char *host = (o->host && *o->host) ? o->host : "127.0.0.1";
     int port = o->port > 0 ? o->port : 8080;
@@ -2195,7 +2236,7 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
     fprintf(stderr,
         "fold8 server listening on http://%s:%d\n"
         "  model=%s ctx=%d kv=%s (%.1f MiB)\n"
-        "  OpenAI:    GET /v1/models | POST /v1/chat/completions | POST /v1/completions\n"
+        "  OpenAI:    GET /v1/models | POST /v1/chat/completions | POST /v1/completions | POST /v1/audio/transcriptions\n"
         "  Anthropic: POST /v1/messages | POST /v1/messages/count_tokens\n"
         "  Ollama:    GET /api/version | GET /api/tags | GET /api/ps | POST /api/show | POST /api/chat | POST /api/generate\n",
         host, port, o->model_name, n_ctx, qwen4_kv_type_name(m),
@@ -2243,6 +2284,8 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
             sb_free(&pb);
         } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/show") == 0) {
             handle_api_show(&st, cfd);
+        } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/audio/transcriptions") == 0) {
+            handle_transcription(cfd, &req);
         } else if (strcmp(req.method, "POST") == 0) {
             jval_t *json = j_parse(req.body, req.body_len);
             if (!json || json->type != J_OBJ) {
