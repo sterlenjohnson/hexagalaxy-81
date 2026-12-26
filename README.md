@@ -5,9 +5,9 @@ The repository is `hexagalaxy-81`; the engine and its binary are called `fold8`.
 
 ## Why this exists
 
-The initial idea came from hearing about a similar on-device inference experiment in an X post by
-Gemini Neo. I wanted to try building something similar from scratch for the Galaxy Z Fold 8 Ultra
-and explore local inference without root.
+I saw an X post about an engine that Gemini Neon made on the Fold 8. I wanted to try building
+something similar from scratch for the Galaxy Z Fold 8 Ultra and explore local inference without
+root.
 
 ## Current state (2026-12-26)
 
