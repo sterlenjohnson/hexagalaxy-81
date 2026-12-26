@@ -1140,35 +1140,38 @@ static void kq_dsc_build(qwen4_model *m) {
                 m->n_kq_dsc, (double) total / 1048576.0);
 }
 
-/* Explicit expert weight cache (FOLD8_EXPERT_CACHE_MB, default 2048 since
-   2026-12-21 - the measured optimum for the 21 GiB working set on an
-   11.35 GB phone; 0 disables). Computes the largest expert slice across
+/* Default expert cache size from the memory available after the dense weights
+   were pinned (pinned_mb of them; unpinned ones still need page cache).
+   With plenty the cache is 3 GiB: 3072 vs 2048 at ~6.5 GB available gave hit
+   rate 80.5 -> 90.6%, +5.3% sustained MTP decode (3 pairs, 2026-12-22). Every
+   MB short of that takes 1.5 MB off the cache, so the memory left over grows
+   as the phone gets fuller. Until 2026-12-26 it was 1:1 with a 2 GiB floor,
+   which left 0.94 GB on a phone that started with 5.0 GB available. */
+enum { Q4_EC_MB_MIN = 256, Q4_EC_MB_MAX = 3072 };
+static int q4_expert_cache_default_mb(long avail_mb, long pinned_mb) {
+    if (avail_mb <= 0) return 2048;   /* unknown */
+    long lack = Q4_EC_MB_MAX + 3400 - pinned_mb - avail_mb;
+    long mb = lack > 0 ? Q4_EC_MB_MAX - lack * 3 / 2 : Q4_EC_MB_MAX;
+    return mb < Q4_EC_MB_MIN ? Q4_EC_MB_MIN : (int)(mb / 256 * 256);
+}
+
+/* Explicit expert weight cache (FOLD8_EXPERT_CACHE_MB overrides the default
+   size above; 0 disables). Computes the largest expert slice across
    layers, checks it fits the budget, creates the cache and the async
    staging reader, and allocates the staging buffer. Any failure disables
    the cache cleanly; the engine then runs exactly as before. */
 static void npu_split_init(void);
 static long q4_dense_pinned_mb;   /* FOLD8_DENSE_PIN, set at load */
 static void q4_expert_cache_init(qwen4_model *m, const char *main_path) {
-    /* default size (2026-12-22): 3 GiB when the phone has the memory, else
-     * the old 2 GiB. 3072 vs 2048 at MemAvailable ~6.5 GB: hit rate 80.5 ->
-     * 90.6%, +5.3% sustained MTP decode (3 alternating pairs). The dense
-     * spine (~1.6 GB) must stay page-cached, so keep ~3.4 GB available
-     * beyond the cache. FOLD8_EXPERT_CACHE_MB overrides. */
-    int mb_def = 2048;
+    long avail_kb = -1;
     {
         FILE *mf = fopen("/proc/meminfo", "r");
-        char ln[128]; long avail_kb = -1;
+        char ln[128];
         while (mf && fgets(ln, sizeof ln, mf))
             if (sscanf(ln, "MemAvailable: %ld kB", &avail_kb) == 1) break;
         if (mf) fclose(mf);
-        if (avail_kb > 0) {
-            /* pinned dense weights no longer need page-cache headroom */
-            long cand = avail_kb / 1024 - 3400 + q4_dense_pinned_mb;
-            cand = cand / 256 * 256;
-            if (cand > 3072) cand = 3072;
-            if (cand > mb_def) mb_def = (int)cand;
-        }
     }
+    const int mb_def = q4_expert_cache_default_mb(avail_kb / 1024, q4_dense_pinned_mb);
     int mb = q4_env_int("FOLD8_EXPERT_CACHE_MB", mb_def);
     if (mb <= 0) return;
     size_t gate_max = 0, up_max = 0, down_max = 0;
@@ -1226,6 +1229,9 @@ static void q4_expert_cache_init(qwen4_model *m, const char *main_path) {
             m->expert_io ? (afio_is_direct(m->expert_io) ? "async_io O_DIRECT staging"
                                                          : "async_io buffered staging")
                          : "no async reader (mapped-slice fallback)");
+    if (mb == mb_def && mb < 2048)
+        fprintf(stderr, "expert cache: kept small, %ld MB of memory was available; closing other apps gives a larger, faster one\n",
+                avail_kb / 1024);
 }
 
 /* ---- Tier-1: NPU-visible rpcmem hot-expert tier (FOLD8_EC_T1_MB) ----

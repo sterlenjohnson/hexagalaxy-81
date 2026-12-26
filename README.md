@@ -33,6 +33,8 @@ You need the phone, Termux, `clang` and `make`. Model files are not part of this
 
 - **`--serve`** listens on `127.0.0.1:8080`. Web pages may call it only from `localhost`, `*.localhost`, `127.x.x.x` or
   `[::1]` (any port); other origins get a 403. Programs that send no `Origin` header are not affected.
+- **Memory**: Qwen4 sizes its expert cache (256 MB to 3 GB) from the memory still available after loading the main
+  weights. Closing other apps first gives a larger, faster cache. `FOLD8_EXPERT_CACHE_MB` sets the size by hand.
 - **Pictures** need the model's `mmproj-*.gguf` next to it (or `--mmproj`). `--image-tokens` trades detail for time.
 - **Sound** needs `whisper-*.gguf` and `ast-*.gguf` in a `hearing` folder next to the model folders
   (or `--whisper`, `--sounds`). Gemma 4 takes in the recording itself and only uses the sound labels.
