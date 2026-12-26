@@ -1,6 +1,7 @@
 # fold8-engine
 
 A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra in Termux, without root.
+The repository is `hexagalaxy-81`; the engine and its binary are called `fold8`.
 
 ## Why this exists
 
@@ -21,6 +22,10 @@ are linked below.
 | Inkling 2 Mini | 9.0 GB | 6.0-7.0 with DSpark (warm ~55 C; 5-6 over 256 tokens) | yes | as text |
 | Dory 2.0 4B | 2.7 GB | 14-19 cool, 10.6-10.8 warm at 2 loops (prefill 25.2 tok/s warm at T=128) | no | as text |
 
+## Build and run
+
+You need the phone, Termux, `clang` and `make`. Model files are not part of this repository.
+
     make
     ./fold8 -m MODEL.gguf --chat                     # /image FILE, /audio FILE, /reset, /exit
     ./fold8 -m MODEL.gguf -p "..." --image a.jpg --audio b.mp3
@@ -37,11 +42,32 @@ are linked below.
 - Reading a Qwen4 prompt on the NPU and on the CPU rounds differently, so the wording can differ.
   Each path repeats exactly. A copy of the program outside this folder cannot load the NPU library.
 
+`./fold8 --help` lists the command-line options.
+
+## GPU and NPU (optional)
+
+`make` builds only the Android program. The DSP libraries are built separately and need the
+Hexagon SDK (default `$HOME/hexsdk/6.7.0.0`, or set `HEXAGON_SDK_ROOT`).
+
+- **`--gpu`** uses the Adreno GPU through OpenCL. Run `tools/gpu/run_opencl_test.sh` once to copy
+  the vendor graphics libraries into `tools/gpu/out/icd`, then start `fold8` with
+  `OCL_ICD_VENDORS=$PWD/tools/gpu/out/icd LD_LIBRARY_PATH=$PWD/tools/gpu/out/icd`.
+- **`--npu`** needs `tools/htp/out/fastrpc_lib`, which `tools/htp/run_fastrpc_test.sh` builds.
+- **Qwen4** also tries to run its GDN blocks on the NPU by default (`FOLD8_NPU_GDN=0` turns this
+  off). `tools/htp/build_hmx_gdn.sh` builds that library. It also needs an `llvm-mc` with HMX
+  support and a copy of hexagon-qwen4 in `~/refs/hexagon-qwen4`. Without the library the engine
+  stays on the CPU.
+
+## Source layout
+
 Sources: `src/qwen4.c`, `src/gemma.c`, `src/ink2.c`, `src/dory.c` (models), `src/rt.h`, `src/pack8.h`,
 `src/xpack.h`, `src/cols.h` (shared math and weight layouts), `src/enc.h`, `src/vision.c`,
 `src/audio.c`, `src/gemma_enc.c`, `src/media.c` (pictures and sound), `src/server.c`.
 
 ## Documentation
+
+The dated logs and the limitations page record earlier states. Where their speeds or limits
+differ from the table above, the table is newer.
 
 - [Engine design, device notes, and TL;DR](docs/design.md)
 - [Validation and benchmarks](docs/validation-benchmarks.md)
@@ -51,3 +77,9 @@ Sources: `src/qwen4.c`, `src/gemma.c`, `src/ink2.c`, `src/dory.c` (models), `src
 - [Limitations and reproduction](docs/limitations-reproduce.md)
 - [Development log: 2026-12-23 to 2026-12-26](docs/development-2026-12-23-26.md)
 - [Hardware research](docs/quant-hardware.md) and [kernel hardware map](docs/kernel-hw-map.md)
+
+## Credits
+
+- The NPU GDN path wraps `afsozer/hexagon-qwen4` by
+  Alpaslan Fatih Sozer (MIT license).
+- Picture and sound files are decoded with Wuffs and miniaudio, in `src/third_party`.
