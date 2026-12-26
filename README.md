@@ -80,6 +80,11 @@ differ from the table above, the table is newer.
 
 ## Credits
 
-- The NPU GDN path wraps `afsozer/hexagon-qwen4` by
-  Alpaslan Fatih Sozer (MIT license).
+- The NPU GDN path wraps [`afsozer/hexagon-qwen4`](https://github.com/afsozer/hexagon-qwen4) by
+  Alpaslan Fatih Sozer (MIT license). `src/qwen4_dflash2.h` and parts of `tools/htp/ref_tests` are
+  copied from it.
+- The quantization codebooks come from llama.cpp / ggml (MIT license), which was also the reference
+  for the model code.
 - Picture and sound files are decoded with Wuffs and miniaudio, in `src/third_party`.
+
+License texts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
