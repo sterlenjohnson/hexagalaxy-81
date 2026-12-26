@@ -31,6 +31,8 @@ You need the phone, Termux, `clang` and `make`. Model files are not part of this
     ./fold8 -m MODEL.gguf -p "..." --image a.jpg --audio b.mp3
     ./fold8 -m QWEN4.gguf --engram ENGRAM.gguf --serve   # OpenAI, Anthropic, Ollama formats; Qwen4 only
 
+- **`--serve`** listens on `127.0.0.1:8080`. Web pages may call it only from `localhost`, `*.localhost`, `127.x.x.x` or
+  `[::1]` (any port); other origins get a 403. Programs that send no `Origin` header are not affected.
 - **Pictures** need the model's `mmproj-*.gguf` next to it (or `--mmproj`). `--image-tokens` trades detail for time.
 - **Sound** needs `whisper-*.gguf` and `ast-*.gguf` in a `hearing` folder next to the model folders
   (or `--whisper`, `--sounds`). Gemma 4 takes in the recording itself and only uses the sound labels.

@@ -501,6 +501,42 @@ static int send_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+/* Browser access is limited to pages served from this device. Programs outside a
+ * browser send no Origin header and are not affected. */
+static int origin_is_local(const char *o) {
+    if (!strncasecmp(o, "http://", 7)) o += 7;
+    else if (!strncasecmp(o, "https://", 8)) o += 8;
+    else return 0; /* also "null", which any site can produce with a sandboxed frame */
+    size_t n = *o == '[' ? strcspn(o, "]") + 1 : strcspn(o, ":");
+    char host[256];
+    if (n >= sizeof(host) || n > strlen(o)) return 0;
+    memcpy(host, o, n);
+    host[n] = '\0';
+    const char *port = o + n;
+    if (*port && (*port != ':' || !port[1] || port[1 + strspn(port + 1, "0123456789")])) return 0;
+    if (!strcmp(host, "[::1]") || !strcasecmp(host, "localhost")) return 1;
+    struct in_addr a;
+    if (inet_pton(AF_INET, host, &a) == 1) return (ntohl(a.s_addr) >> 24) == 127;
+    static const char tail[] = ".localhost"; /* browsers resolve these to loopback */
+    if (n < sizeof(tail) || strcasecmp(host + n - (sizeof(tail) - 1), tail)) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!isalnum((unsigned char)host[i]) && host[i] != '-' && host[i] != '.') return 0;
+    return 1;
+}
+
+/* Local origin of the request being answered, or "". The server handles one
+ * connection at a time. */
+static char g_cors_origin[320];
+
+static void sb_append_cors(sb_t *h) {
+    sb_append(h, "Vary: Origin\r\n");
+    if (g_cors_origin[0])
+        sb_printf(h,
+            "Access-Control-Allow-Origin: %s\r\n"
+            "Access-Control-Allow-Headers: *\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n", g_cors_origin);
+}
+
 static int send_http(int fd, int status, const char *reason, const char *ctype,
                      const char *body, size_t blen) {
     sb_t h;
@@ -509,11 +545,10 @@ static int send_http(int fd, int status, const char *reason, const char *ctype,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Connection: close\r\n\r\n",
+        "Connection: close\r\n",
         status, reason, ctype, blen);
+    sb_append_cors(&h);
+    sb_append(&h, "\r\n");
     int rc = send_all(fd, h.data, h.len);
     sb_free(&h);
     if (rc == 0 && blen > 0) rc = send_all(fd, body, blen);
@@ -542,11 +577,10 @@ static int send_stream_headers(int fd, const char *ctype) {
         "Content-Type: %s\r\n"
         "Cache-Control: no-cache\r\n"
         "Transfer-Encoding: chunked\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Connection: close\r\n\r\n",
+        "Connection: close\r\n",
         ctype);
+    sb_append_cors(&h);
+    sb_append(&h, "\r\n");
     int rc = send_all(fd, h.data, h.len);
     sb_free(&h);
     return rc;
@@ -590,6 +624,7 @@ static int send_sse_event(int fd, const char *ev, const char *json, size_t len) 
 typedef struct {
     char method[16];
     char path[512];
+    char origin[320]; /* Origin header, "" if absent */
     char *body;
     size_t body_len;
 } http_req_t;
@@ -652,6 +687,16 @@ static int read_http_req(int fd, http_req_t *req) {
     if (plen >= sizeof(req->path)) plen = sizeof(req->path) - 1;
     memcpy(req->path, ps, plen);
     req->path[plen] = '\0';
+
+    const char *og = find_header_ci(buf, hlen, "Origin");
+    if (og) {
+        size_t n = 0, max = (size_t)(buf + hlen - og);
+        while (n < max && og[n] != '\r' && og[n] != '\n') n++;
+        while (n > 0 && (og[n - 1] == ' ' || og[n - 1] == '\t')) n--;
+        /* empty or too long: keep a value that is not a local origin */
+        if (n == 0 || n >= sizeof(req->origin)) snprintf(req->origin, sizeof(req->origin), "null");
+        else memcpy(req->origin, og, n); /* zero-filled above */
+    }
 
     const char *te = find_header_ci(buf, hlen, "Transfer-Encoding");
     const char *cl = find_header_ci(buf, hlen, "Content-Length");
@@ -2261,7 +2306,14 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
             continue;
         }
 
-        if (strcmp(req.method, "OPTIONS") == 0) {
+        const int allowed = !req.origin[0] || origin_is_local(req.origin);
+        snprintf(g_cors_origin, sizeof(g_cors_origin), "%s", allowed ? req.origin : "");
+
+        if (!allowed) {
+            /* Leaving out the CORS headers would only hide the answer: a page can
+             * still send a text/plain POST that runs the model. */
+            send_json_error(cfd, 403, "Forbidden", "forbidden", "Only pages from this device (localhost) may use this server");
+        } else if (strcmp(req.method, "OPTIONS") == 0) {
             send_http(cfd, 204, "No Content", "text/plain", "", 0);
         } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/") == 0) {
             send_http(cfd, 200, "OK", "text/plain", "Ollama is running", 17);
