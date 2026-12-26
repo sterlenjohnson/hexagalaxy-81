@@ -2,6 +2,12 @@
 
 A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra in Termux, without root.
 
+## Why this exists
+
+The initial idea came from hearing about a similar on-device inference experiment in an X post by
+Gemini Neo. I wanted to try building something similar from scratch for the Galaxy Z Fold 8 Ultra
+and explore local inference without root.
+
 ## Current state (2026-12-26)
 
 This section is current. Detailed design notes, benchmarks, and the historical optimization log
