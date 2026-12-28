@@ -1,0 +1,8 @@
+dory a7e330641be6
+gemma-e4b b2a55f9b58fc
+gemma-long 4ea96b87a693
+inkling 47c59d4b2da3
+qwen4-cpu d2e635b9eec2
+qwen4-long 80a2c531a2d5
+qwen4-npu 80a2c531a2d5
+qwen4-plain d2e635b9eec2
