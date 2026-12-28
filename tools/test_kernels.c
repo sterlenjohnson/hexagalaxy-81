@@ -22,22 +22,23 @@ int main(int argc, char **argv) {
     float *C = (float *)malloc(sizeof(float) * (size_t)T * n);
     q8_0_gemm(w->data, n, k, A, T, C, pool);
     float *row = (float *)malloc(sizeof(float) * (size_t)k);
-    double maxdiff = 0.0;
+    double maxdiff = 0.0, worst = 0.0;
     int bad = 0, checked = 0;
     int step = n / 16; if (step < 1) step = 1;
     for (int r = 0; r < n; r += step) {
         q8_0_dequant_row(w->data, r, k, row);
         for (int t = 0; t < T; t++) {
-            double ref = 0.0;
-            for (int i = 0; i < k; i++) ref += (double)A[(size_t)t * k + i] * (double)row[i];
+            double ref = 0.0, l1 = 0.0;
+            for (int i = 0; i < k; i++) { double p = (double)A[(size_t)t * k + i] * (double)row[i]; ref += p; l1 += fabs(p); }
             double d = fabs(ref - (double)C[(size_t)t * n + r]);
             if (d > maxdiff) maxdiff = d;
             if (r < 2) printf("row %d t %d: gemm %.6f ref %.6f\n", r, t, C[(size_t)t * n + r], ref);
-            if (d > 0.02 * (fabs(ref) + 0.1)) bad++;
+            if (!(d <= 0.01 * l1)) bad++;   /* same measure and limit as test_sdot */
+            if (l1 > 0 && d / l1 > worst) worst = d / l1;
             checked++;
         }
     }
-    printf("checked %d values, maxdiff %.6f, bad %d\n", checked, maxdiff, bad);
+    printf("checked %d values, maxdiff %.6f, worst %.2e of L1, bad %d\n", checked, maxdiff, worst, bad);
     pool_destroy(pool);
     free(A); free(C); free(row);
     gguf_close(&g);

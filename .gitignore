@@ -46,6 +46,7 @@ __pycache__/
 
 # compiled probes, generated DSP code, and vendor libraries copied from the phone
 /tools/gpu/out/
+/tools/out/
 /tools/htp/out/
 
 # local run output and settings

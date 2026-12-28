@@ -205,7 +205,7 @@ static void gemm_pair_rows(gemm_job *j, int r0, int r1) {
     const int nb = j->nb, k = j->k, n = j->n;
 
     /* per-block weight scale vectors for the row pair: {w0, w0, w1, w1} */
-    float wsv[128 * 4];
+    float wsv[nb * 4];
     for (int b = 0; b < nb; b++) {
         uint16_t u0, u1;
         memcpy(&u0, wr0 + (size_t)b * Q8_0_BLOCK_BYTES, 2);

@@ -11,7 +11,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static float rnd(unsigned *s) { *s = *s * 1103515245u + 12345u; return ((*s >> 8) & 0xffff) / 32768.0f - 1.0f; }
 int main(int argc, char **argv) {
     int T = argc > 1 ? atoi(argv[1]) : 77, K = argc > 2 ? atoi(argv[2]) : 2048, N = argc > 3 ? atoi(argv[3]) : 200;
-    if (!sme_available()) { puts("no SME"); return 1; }
+    if (!sme_available()) { puts("no SME"); return 77; }
     unsigned s = 1;
     float *A = malloc((size_t)T * K * 4), *W = malloc((size_t)N * K * 4);
     for (size_t i = 0; i < (size_t)T * K; i++) A[i] = rnd(&s) * (i % 97 == 0 ? 300.0f : 3.0f);
@@ -38,5 +38,6 @@ int main(int argc, char **argv) {
     printf("T=%d K=%d N=%d: max abs err %.3g (mean |ref| %.3g, rel %.2g)  pack_a %.2f ms pack_w %.2f ms gemm %.2f ms = %.0f GMAC/s (gemm only), %.0f incl packs\n",
            T, K, N, me, mr, me / mr, tpa * 1e3, tpw * 1e3, tg * 1e3, (double)T * K * N / tg / 1e9,
            (double)T * K * N / (tg + tpw + tpa) / 1e9);
-    return 0;
+    if (!(me / mr < 0.01)) { puts("FAIL: relative error above 1%"); return 1; }
+    puts("PASS"); return 0;
 }
