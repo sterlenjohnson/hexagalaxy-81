@@ -45,7 +45,7 @@ static void q4_drop(void *ck) { qwen4_ckpt_free(ck); }
 void engine_qwen4(engine *e, qwen4_model *m, int spec) {
     static q4e q; const tokenizer *t = qwen4_tokenizer(m);
     q.m = m; q.row0 = malloc(sizeof(float) * (size_t)qwen4_n_vocab(m));
-    *e = (engine){ .m = &q, .fmt = { CHAT_QWEN, t }, .arch = "qwen4exp", .kv_type = qwen4_kv_type_name(m), .kv_bytes = qwen4_kv_bytes(m),
+    *e = (engine){ .m = &q, .fmt = { .kind = CHAT_QWEN, .tok = t }, .arch = "qwen4exp", .kv_type = qwen4_kv_type_name(m), .kv_bytes = qwen4_kv_bytes(m),
         .n_ctx = qwen4_n_ctx(m), .n_vocab = qwen4_n_vocab(m), .spec = spec && qwen4_spec_ok(m), .eos = { t->id_im_end, t->id_eot }, .n_eos = 2,
         .read = q4_read, .sample = q4_sample, .step = q4_step, .back = q4_back, .save = q4_save, .load = q4_load, .drop = q4_drop };
 }

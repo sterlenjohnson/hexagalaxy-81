@@ -458,6 +458,7 @@ typedef struct {
 typedef struct {
     int in_think;
     int in_tool;
+    int marks;               /* <think> may come anywhere in the reply */
     sb_t pend;
     emit_cb_t cb;
     void *cb_ctx;
@@ -476,8 +477,15 @@ static void sf_flush_safe(stream_filt_t *sf, int force) {
     }
     while (!sf->dead && !sf->in_tool && sf->pend.len > 0) {
         const char *tag = sf->in_think ? "</think>" : "<tool_call>";
-        size_t tlen = strlen(tag);
         const char *hit = strstr(sf->pend.data, tag);
+        size_t hold = partial_tag_len(sf->pend.data, sf->pend.len, tag);
+        if (sf->marks && !sf->in_think) {
+            const char *th = strstr(sf->pend.data, "<think>");
+            const size_t k = partial_tag_len(sf->pend.data, sf->pend.len, "<think>");
+            if (k > hold) hold = k;
+            if (th && (!hit || th < hit)) { hit = th; tag = "<think>"; }
+        }
+        size_t tlen = strlen(tag);
         if (hit) {
             size_t before = (size_t)(hit - sf->pend.data);
             if (before > 0) {
@@ -486,8 +494,8 @@ static void sf_flush_safe(stream_filt_t *sf, int force) {
                     return;
                 }
             }
-            if (sf->in_think) {
-                sf->in_think = 0;
+            if (sf->in_think || !strcmp(tag, "<think>")) {
+                sf->in_think = !sf->in_think;
                 size_t skip = before + tlen;
                 while (skip < sf->pend.len && (sf->pend.data[skip] == '\n' || sf->pend.data[skip] == '\r'))
                     skip++;
@@ -501,7 +509,6 @@ static void sf_flush_safe(stream_filt_t *sf, int force) {
                 return;
             }
         }
-        size_t hold = partial_tag_len(sf->pend.data, sf->pend.len, tag);
         size_t safe = sf->pend.len - hold;
         safe = complete_utf8_len(sf->pend.data, safe);
         if (safe == 0) break;
@@ -602,7 +609,10 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
 
     stream_filt_t sf;
     memset(&sf, 0, sizeof(sf));
-    sf.in_think = (!gp->raw && gp->think) ? 1 : 0;
+    if (gp->raw) e->fmt.in_think = 0;
+    e->fmt.mode = 0;
+    sf.in_think = e->fmt.in_think;
+    sf.marks = e->fmt.kind == CHAT_GEMMA || e->fmt.kind == CHAT_INKLING;
     sf.cb = cb;
     sf.cb_ctx = cb_ctx;
     sb_init(&sf.pend);
@@ -720,7 +730,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
             return;
         }
         parsed_out_t po;
-        parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+        parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
         if (!gr.client_gone && po.n_tcs > 0) {
             sb_t s; sb_init(&s);
             sb_printf(&s, "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":", id, (long long)created);
@@ -778,7 +788,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
         sb_free(&gr.raw_out); gen_params_free(&gp); return;
     }
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     const char *fr = po.n_tcs > 0 ? "tool_calls" : (gr.hit_length ? "length" : "stop");
 
     sb_t b; sb_init(&b);
@@ -977,7 +987,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
             return;
         }
         parsed_out_t po;
-        parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+        parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
         if (!gr.client_gone) {
             anth_close_block(&ctx);
             for (size_t i = 0; i < po.n_tcs; i++) {
@@ -1019,7 +1029,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
     if (rc != 0) { send_json_error(fd, 500, "Internal Server Error", "api_error", "Generation failed"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
 
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     const char *sr = po.n_tcs > 0 ? "tool_use" : (gr.hit_length ? "max_tokens" : (gr.hit_stop_seq ? "stop_sequence" : "end_turn"));
 
     sb_t b; sb_init(&b);
@@ -1139,7 +1149,7 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
         free(prompt);
         if (rc == 0 && !gr.client_gone) {
             parsed_out_t po;
-            parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+            parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
             srv_iso_now(ts, sizeof(ts));
             sb_t s; sb_init(&s);
             sb_append(&s, "{\"model\":");
@@ -1176,7 +1186,7 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
     if (rc != 0) { send_json_error(fd, 500, "Internal Server Error", "server_error", "Generation failed"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
 
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     srv_iso_now(ts, sizeof(ts));
     sb_t s; sb_init(&s);
     sb_append(&s, "{\"model\":");
@@ -1269,7 +1279,7 @@ static void handle_ollama_generate(srv_state_t *st, int fd, const jval_t *req) {
     if (rc == -3) { send_json_error(fd, 400, "Bad Request", "invalid_request_error", "Prompt exceeds context length"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
     if (rc != 0) { send_json_error(fd, 500, "Internal Server Error", "server_error", "Generation failed"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, (!gp.raw && gp.think), &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     srv_iso_now(ts, sizeof(ts));
     int64_t pe_ns = (int64_t)(gr.prefill_s * 1e9);
     int64_t ev_ns = (int64_t)(gr.decode_s * 1e9);
