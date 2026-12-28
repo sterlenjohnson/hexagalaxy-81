@@ -47,6 +47,9 @@ Reading short texts: 0.0067. The 100 questions give the same 95 right answers as
 | 2 | 32.3 | 42.1 | +30% |
 | 3 | 37.2 | 46.8 | +26% |
 
+Pair 3 ran with pinned dense weights and the default batch size of that build; the arms differed only in
+the attention.
+
 The phase aimed at 90 tok/s for 4K prompts on a cool phone. That was not measured: the phone stayed warm
 (44-47 C at the start of every run). At these clocks the CPU is about half way there; the rest has to come
 from the NPU.

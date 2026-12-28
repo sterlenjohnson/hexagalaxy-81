@@ -15,14 +15,16 @@ available memory falls under 700 MB, before Android kills Termux.
 ## A change becomes a default when
 
 - the md5s are unchanged, or every row of `quality.sh` stays at KL 0.02 or less;
-- `ab.sh` names it the winner: at least three pairs, ahead in each, 5% or more on average.
+- `ab.sh` names it the winner: ahead in every pair, by 15% on average over three pairs or by 5% over five.
+  (Three pairs and 5% were not enough: two arms that ran the same code by mistake gave +8.6% in 3 of 3.)
 
 `regress.sh` and `quality.sh` use `FOLD8_ROUTE_SWAP=-1`. The default cache swap depends on when
 flash reads finish, so its text can differ between runs. The Gemma cases fix the draft length for a
 similar reason: with little free memory Gemma drafts up to 7 tokens instead of 4, and the other batch
 sizes can flip a near-tie word. Drafting 4 tokens gives the same text as no drafting; 7 does not always.
 
-Run nothing else during `ab.sh`, on the NPU either.
+Run nothing else during `ab.sh`, on the NPU either. Give it `MUST=<regex>` so it stops when arm B does not
+really run the code under test.
 
 ## Recorded on 2026-12-28 (Qwen4 defaults before SME attention, exact routing)
 
