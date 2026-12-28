@@ -1,0 +1,30 @@
+```python
+import heapq
+from collections import defaultdict
+
+
+class Graph:
+    """Weighted directed graph with shortest paths."""
+
+    def __init__(self):
+        self.edges = defaultdict(list)
+
+    def add_edge(self, src, dst, weight):
+        if weight < 0:
+            raise ValueError("negative weights are not supported")
+        self.edges[src].append((dst, weight))
+
+    def dijkstra(self, start):
+        dist = {start: 0}
+        queue = [(0, start)]
+        while queue:
+            d, node = heapq.heappop(queue)
+            if d > dist.get(node, float("inf")):
+                continue
+            for nxt, w in self.edges[node]:
+                nd = d + w
+                if nd < dist.get(nxt, float("inf")):
+                    dist[nxt] = nd
+                    heapq.heappush(queue, (nd, nxt))
+        return dist
+```

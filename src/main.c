@@ -778,8 +778,16 @@ static int run_qwen4(const opts *o) {
         /* FOLD8_TF_FROM=<n>: prefill ref[0..n] in one go, then step; the
          * first row written is n (for positions deep in a long context) */
         int from = q4_env_int_main("FOLD8_TF_FROM", 0);
+        /* FOLD8_TF_LEN=<n>: use the first n tokens. FOLD8_TF_STRIDE=<n>: with
+         * TF_PREFILL, write every n-th row only. The ids go to <file>.ids */
+        int tl = q4_env_int_main("FOLD8_TF_LEN", 0), stride = tf_prefill ? q4_env_int_main("FOLD8_TF_STRIDE", 1) : 1;
+        if (tl > 0 && tl < len) len = tl;
+        if (stride < 1) stride = 1;
         if (from < 0 || from >= len) from = 0;
-        for (int i = from; i < len; i++) {
+        char idp[1024]; snprintf(idp, sizeof idp, "%s.ids", o->tf_logits);
+        FILE *fi = fopen(idp, "w");
+        if (fi) { for (int i = 0; i < len; i++) fprintf(fi, "%d ", ids[i]); fclose(fi); }
+        for (int i = from; i < len; i += stride) {
             if (tf_prefill) qwen4_reset(m);
             float *lg = tf_prefill || (from > 0 && i == from) ? qwen4_eval(m, ids, i + 1, 0) : qwen4_eval(m, ids + i, 1, i);
             if (!lg) { fprintf(stderr, "tf: eval failed at %d\n", i); break; }

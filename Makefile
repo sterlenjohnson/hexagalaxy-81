@@ -24,7 +24,47 @@ $(TP): %.o: %.c
 fold8: $(SRC) $(HDR) src/sme.o $(TP)
 	$(CC) $(CFLAGS) -o $@ $(SRC) src/sme.o $(TP) $(LDFLAGS)
 
+# ---- tests -------------------------------------------------------------
+# make test        needs no model file and no GPU
+# make test-model  needs MODEL (a GGUF with TENSOR in Q8_0), the Adreno GPU, and
+#                  ggml's reference decoders (GGML_BASE); parts without them are left out
+TDIR = tools/out/test
+TCFLAGS = -O3 -march=armv8.2-a+fp16+dotprod+i8mm+bf16 -fno-math-errno -fno-trapping-math -pthread -Isrc -Wall -Wno-unused-function -Wno-implicit-const-int-float-conversion
+TLIB = $(addprefix $(TDIR)/lib/,pool.o qmat.o gguf.o async_io.o expert_cache.o kv_cache.o telemetry.o vk.o) src/sme.o
+TESTS_MODEL = test_kernels test_formats test_vk
+TESTS = $(filter-out $(TESTS_MODEL),$(patsubst tools/%.c,%,$(wildcard tools/test_*.c)))
+# these include src/quant.c to reach its static functions
+TESTS_OWNQ = test_bf16_dot test_deq_exact test_iq1_int8 test_km_unpack test_prefill_fused
+MODEL ?= $(HOME)/models/qwen4/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
+TENSOR ?= blk.0.hc_attn_down_inject.weight
+GGML_BASE ?= $(HOME)/llama-qwen4/build/ggml/src/libggml-base.a
+
+$(TDIR)/lib/%.o: src/%.c $(HDR)
+	@mkdir -p $(@D)
+	$(CC) $(TCFLAGS) -c -o $@ $<
+
+$(addprefix $(TDIR)/,$(TESTS_OWNQ)): $(TDIR)/%: tools/%.c src/quant.c $(TLIB)
+	$(CC) $(TCFLAGS) -o $@ $< $(TLIB) -lm -ldl
+
+$(TDIR)/test_formats: tools/test_formats.c $(TDIR)/lib/quant.o
+	$(CC) $(TCFLAGS) -o $@ $^ $(GGML_BASE) -lm -ldl -lc++_shared -fopenmp -static-openmp
+
+$(TDIR)/%: tools/%.c $(TDIR)/lib/quant.o $(TLIB)
+	$(CC) $(TCFLAGS) -o $@ $< $(TDIR)/lib/quant.o $(TLIB) -lm -ldl
+
+$(TDIR)/random.bin:
+	@mkdir -p $(@D)
+	head -c 25165824 /dev/urandom > $@
+
+test: $(addprefix $(TDIR)/,$(TESTS)) $(TDIR)/random.bin
+	@ARGS_test_async_io=$(TDIR)/random.bin sh tools/run_tests.sh $(TDIR) $(TESTS)
+
+TM = $(if $(wildcard $(MODEL)),test_kernels) $(if $(wildcard $(GGML_BASE)),test_formats) test_vk
+test-model: $(addprefix $(TDIR)/,$(TM))
+	@ARGS_test_kernels="$(MODEL) $(TENSOR)" sh tools/run_tests.sh $(TDIR) $(TM)
+
 clean:
 	rm -f fold8 src/sme.o $(TP)
+	rm -rf $(TDIR)
 
-.PHONY: all clean
+.PHONY: all clean test test-model

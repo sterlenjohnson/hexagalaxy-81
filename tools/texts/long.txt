@@ -1,0 +1,60 @@
+# Engine design and device notes
+
+A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra (`SM-F976U`,
+`canoe`, Hexagon v81), plus a working no-root FastRPC/HAL proof of execution on
+the Hexagon CDSP.
+
+The engine runs on the ARM64 CPU today, with optional Adreno GPU (`--gpu`) and
+Hexagon NPU (`--npu`) offload. All three compute engines can run in a single
+inference: CPU orchestrates and handles the types neither accelerator supports
+(IQ2_XXS/IQ2_XS experts, norms, glue), the GPU runs attention/SSM/router/output
+head, and the NPU runs IQ1_S routed-expert dots via FastRPC. The offloads are
+correct but, as measured below, the NPU and the GPU expert cache are each
+slower than the CPU for these small per-token dots because of dispatch
+overhead; the GPU attention/head offload is the one that clearly helps.
+
+Nothing from QNN is used in the engine. No llama.cpp source/library is linked
+into `fold8`; llama.cpp is used only as an external reference implementation for
+tokenizer/logit validation and as documentation for the FastRPC/HTP interface.
+
+Research docs: `docs/quant-hardware.md` (chip research, measured EL0 ISA
+reachability, native-format findings) and `docs/kernel-hw-map.md` (every
+tensor kernel mapped to the hardware that can run it faster). Probes:
+`tools/isa/`, `tools/gpu/gpu_ext_probe.c`, `tools/gpu/fp16_probe.c`.
+Kernel-fast-path status (2026-12-17): BF16 `bfdot` PLE dots **default ON**
+(9x kernel, logits-gated); vectorized IQ1_S/IQ2 dequant **default ON**
+(bit-identical, prefill +41% / decode +19% same-session); int8-SDOT expert
+path implemented at 14.45x kernel, **gated off** (`FOLD8_IQ1_INT8=1`)
+pending a clean model-level re-gate; GPU fp16 rewrite **closed** (driver
+promotes half to float: 0.99x rate ratio); Q8_0 SDOT matvecs (`qmat`
+`vdotq` path, hc_inject/ssm_beta) **default ON** (`FOLD8_Q8_SDOT=0` to
+restore; logits cos 0.99998 vs f32, top-10 and n=16 text identical);
+Q4_K/Q5_K x Q8_K int8-SDOT dots (`FOLD8_KQ8_SDOT=1`, head 1.8 -> 30 GMAC/s,
+17 GB/s effective, decode 2.3-2.5x) **gated off** pending fidelity: cosine
+0.99912 misses the 0.9999 gate although top-10/text pass - int16 hi/lo
+activations are the documented next step. Pool worker spin is futex-based
+**default ON** (`FOLD8_POOL_FUTEX=0` restores yield-spin; decode +14%).
+
+---
+
+## TL;DR
+
+- **Working artifact:** `~/fold8-engine/fold8`, built with Termux clang for
+  ARM64 (`-O3 -march=armv8.2-a+fp16+dotprod+i8mm`), warning-free.
+- **Qwen4 real model:** loads and runs the real two-file model:
+  - main: `~/models/qwen4/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf` (`9,752,076,384` bytes)
+  - Engram sidecar: `~/models/qwen4/Qwen4-35B-A3B-engram-IQ4_NL.gguf` (`11,520,258,240` bytes)
+- **Real-model validation:** greedy/chat output is coherent and logits match the
+  llama.cpp reference closely (`cosine = 0.997487`, same top-1 token, 5/5 top-5,
+  9/10 top-10 on the compared sequence).
+- **Measured CPU performance (real two-file model):**
+  - Current shipped default (`-t 4`, pp 8 / tg 4, expert cache 512 MB,
+    Q8-SDOT on): decode ~`0.44 tok/s` (~2.3 s/fwd), RSS ~`2095 MB`
+  - With `FOLD8_KQ8_SDOT=1` (Q4_K/Q5_K int8-SDOT, fidelity caveat above):
+    decode `0.93-1.20 tok/s`, ~`1.0 s/fwd`, MoE/UFS now 89% of the forward
+  - `-t 6` measured best in the thread sweep (decode `0.65` vs `0.50` at
+    `-t 4`, same session) - pending a confirmation repeat before the
+    default thread count changes
+  - Prefill wall time is noise-dominated in this harness (same config
+    8.9-14.0 s across a session); decode and per-site tables are the
+    verdict criteria. See the Step 5 section 

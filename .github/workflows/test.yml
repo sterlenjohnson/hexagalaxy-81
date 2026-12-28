@@ -1,0 +1,20 @@
+# Kernel tests on an ARM Linux runner. They need no model file; test_sme is skipped where
+# the CPU has no SME. The engine itself is Android-only and is not built here.
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  kernels:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: grep -m1 Features /proc/cpuinfo
+      - run: sudo apt-get update -q && sudo apt-get install -yq clang-19 lld-19 libvulkan-dev
+      - run: make -k -j4 test CC=clang-19
+      - if: failure()
+        run: tail -n 40 tools/out/test/*.log
