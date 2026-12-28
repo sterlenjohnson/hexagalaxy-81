@@ -25,6 +25,8 @@ are linked below.
 ## Build and run
 
 You need the phone, Termux, `clang` and `make`. Model files are not part of this repository.
+If you have another Galaxy Z Fold 8 Ultra or another ARM64 Android phone, please
+[add your results and share your performance](CONTRIBUTING.md#share-your-performance).
 
     make
     ./fold8 -m MODEL.gguf --chat                     # /image FILE, /audio FILE, /reset, /exit
