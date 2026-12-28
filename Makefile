@@ -2,7 +2,7 @@ CC = clang
 CFLAGS ?= -O3 -march=armv8.2-a+fp16+dotprod+i8mm+bf16 -flto=thin -fno-math-errno -fno-trapping-math -funroll-loops -pthread -Isrc -Wall -Wextra
 LDFLAGS ?= -flto=thin -pthread -lm -ldl
 
-SRC = src/gguf.c src/pool.c src/tok.c src/qmat.c src/quant.c src/model.c src/qwen4.c src/gpu.c src/npu.c src/npu_mb.c src/gx.c src/npu_gdn.c src/npu_mm.c src/main.c src/server.c \
+SRC = src/gguf.c src/pool.c src/tok.c src/qmat.c src/quant.c src/model.c src/qwen4.c src/gpu.c src/npu.c src/npu_mb.c src/gx.c src/npu_gdn.c src/npu_mm.c src/main.c src/server.c src/engine.c src/chat.c src/json.c \
       src/expert_cache.c src/async_io.c src/telemetry.c src/prefetch.c src/gq3.c src/ink2.c src/dory.c src/gemma.c \
       src/media.c src/vision.c src/audio.c src/gemma_enc.c
 TP = src/third_party/wuffs/wuffs-image.o src/third_party/wuffs/wuffs-v0.4-impl.o src/third_party/miniaudio/miniaudio.o

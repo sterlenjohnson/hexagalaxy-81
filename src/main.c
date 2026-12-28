@@ -686,6 +686,27 @@ static int64_t model_files_bytes(const char *path, const char *extra) {
     return t;
 }
 
+/* the parts of a file name such as Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf that give the
+ * number of parameters (quant 0) or the quantization (quant 1) */
+static void name_part(const char *file, int quant, char *out, size_t cap) {
+    char b[512]; snprintf(b, sizeof b, "%s", file); out[0] = 0;
+    for (char *sv = NULL, *w = strtok_r(b, "-", &sv); w; w = strtok_r(NULL, "-", &sv)) {
+        char *dot = strstr(w, ".gguf"); if (dot) *dot = 0;
+        const size_t l = strlen(w); if (l < 2) continue;
+        const char *d = w + (w[0] == 'I' || (w[0] == 'B' && w[1] == 'F'));
+        const int hit = quant ? (*d == 'Q' || *d == 'F') && d[1] >= '0' && d[1] <= '9' : w[l - 1] == 'B' && w[l - 2] >= '0' && w[l - 2] <= '9';
+        if (hit) { const size_t n = strlen(out); snprintf(out + n, cap - n, "%s%s", n ? "-" : "", w); }
+    }
+}
+static int serve(engine *e, const opts *o) {
+    const char *sl = strrchr(o->model, '/'), *file = sl ? sl + 1 : o->model; char size[32], quant[32];
+    name_part(file, 0, size, sizeof size); name_part(file, 1, quant, sizeof quant);
+    const server_opts so = { .host = o->host ? o->host : "127.0.0.1", .port = o->port > 0 ? o->port : 8080, .model_name = o->model_name && *o->model_name ? o->model_name : file,
+        .model_bytes = model_files_bytes(o->model, o->engram), .model_size = size, .model_quant = quant, .think = o->think,
+        .default_temp = o->temp, .default_top_k = o->top_k, .default_top_p = o->top_p, .default_rep_pen = o->rep_pen, .default_max_tokens = o->n_predict_set ? o->n_predict : 1024 };
+    return fold8_serve(e, &so);
+}
+
 static int run_qwen4(const opts *o) {
     if (att_start(o, MEDIA_QWEN)) return 1;
     double tl = now_sec();
@@ -725,26 +746,8 @@ static int run_qwen4(const opts *o) {
 
     if (media_check(2048)) { qwen4_free(m); return 1; }
     if (o->serve) {
-        const char *mname = o->model_name;
-        if (!mname || !*mname) {
-            const char *sl = strrchr(o->model, '/');
-            mname = sl ? sl + 1 : o->model;
-        }
-        server_opts so;
-        memset(&so, 0, sizeof(so));
-        so.host = o->host ? o->host : "127.0.0.1";
-        so.port = o->port > 0 ? o->port : 8080;
-        so.model_name = mname;
-        so.model_path = o->model;
-        so.model_bytes = model_files_bytes(o->model, o->engram);
-        so.think = o->think;
-        so.no_mtp_spec = o->no_mtp_spec;
-        so.default_temp = o->temp;
-        so.default_top_k = o->top_k;
-        so.default_top_p = o->top_p;
-        so.default_rep_pen = o->rep_pen;
-        so.default_max_tokens = o->n_predict_set ? o->n_predict : 1024;
-        int rc = fold8_serve(m, &so);
+        engine e; engine_qwen4(&e, m, !o->no_mtp_spec);
+        int rc = serve(&e, o);
         qwen4_free(m);
         return rc;
     }
