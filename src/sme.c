@@ -11,9 +11,15 @@
 #define HWCAP2_SME (1UL << 23)
 #endif
 
+/* kept out of line: inlined, the compiler may read the vector length before
+ * testing the hwcap, which is an illegal instruction on a CPU without SME */
+static __attribute__((noinline)) int sme_words(void) {
+    __asm__ volatile("");
+    return (int)svcntsw();
+}
 int sme_available(void) {
     static int v = -1;
-    if (v < 0) v = (getauxval(AT_HWCAP2) & HWCAP2_SME) && svcntsw() == SME_TB;
+    if (v < 0) v = (getauxval(AT_HWCAP2) & HWCAP2_SME) ? sme_words() == SME_TB : 0;
     return v;
 }
 
