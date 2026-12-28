@@ -156,6 +156,7 @@ struct qwen4_model {
     int n_threads, n_full;
     q4_batch B;                    /* batched-prefill workspace */
     int batch_cap, batch_ok;
+    struct { uint8_t *p; size_t n; } big[48]; int n_big;   /* prefill workspace, see batch_release */
     gpu_head *gpu;              /* optional Adreno output-head offload */
     gpu_tensor *g_ple_key, *g_ple_value;
     int gpu_failed;
@@ -3002,6 +3003,24 @@ static void *xcalloc(size_t n, size_t s) {
     return p;
 }
 
+/* prefill workspace: ~480 KB per token once touched. batch_release() returns
+ * the pages after a long prefill (all but the first rows, which decode and
+ * MTP use), so 2048-token batches do not cost memory while writing. */
+#define BATCH_KEEP (512u << 10)
+static void *batch_alloc(qwen4_model *m, size_t n, size_t s) {
+    void *p = xcalloc(n, s);
+    if (n * s > BATCH_KEEP + 65536 && m->n_big < (int)(sizeof(m->big) / sizeof(m->big[0]))) {
+        m->big[m->n_big].p = (uint8_t *)p; m->big[m->n_big++].n = n * s;
+    }
+    return p;
+}
+static void batch_release(qwen4_model *m) {
+    for (int i = 0; i < m->n_big; i++) {
+        uintptr_t a = ((uintptr_t)m->big[i].p + BATCH_KEEP + 16383) & ~(uintptr_t)16383;
+        uintptr_t e = ((uintptr_t)m->big[i].p + m->big[i].n) & ~(uintptr_t)16383;
+        if (e > a) madvise((void *)a, e - a, MADV_DONTNEED);
+    }
+}
 static void qs_init(qwen4_model *m);
 static int alloc_state(qwen4_model *m) {
     q4_cfg *c = &m->c;
@@ -3129,43 +3148,43 @@ static int alloc_state(qwen4_model *m) {
     int cap = m->batch_cap;
     B->cap = cap;
     B->wrow_stride = c->hc_dim;
-    B->res = (float *)xcalloc((size_t)cap * c->hc_dim, 4);
-    B->xn = (float *)xcalloc((size_t)cap * c->hc_dim, 4);
-    B->mixed = (float *)xcalloc((size_t)cap * c->n_embd, 4);
-    B->block = (float *)xcalloc((size_t)cap * c->n_embd, 4);
-    B->inject = (float *)xcalloc((size_t)cap * c->hc, 4);
-    B->hc_gate = (float *)xcalloc((size_t)cap * c->hc_dim, 4);
-    B->lo_inject = (float *)xcalloc((size_t)cap * (c->hc_lr + c->hc), 4);
-    B->lo = (float *)xcalloc((size_t)cap * c->hc_lr, 4);
-    B->x = (float *)xcalloc((size_t)cap * c->n_embd, 4);
-    B->qfull = (float *)xcalloc((size_t)cap * c->n_head * c->head_dim * 2, 4);
-    B->qbuf = (float *)xcalloc((size_t)cap * c->n_head * c->head_dim, 4);
-    B->qgate = (float *)xcalloc((size_t)cap * c->n_head * c->head_dim, 4);
-    B->kbuf = (float *)xcalloc((size_t)cap * c->n_head_kv * c->head_dim, 4);
-    B->vbuf = (float *)xcalloc((size_t)cap * c->n_head_kv * c->head_dim, 4);
-    B->att_out = (float *)xcalloc((size_t)cap * c->n_head * c->head_dim, 4);
-    B->scores = (float *)xcalloc((size_t)m->n_threads * c->n_ctx, 4);
-    B->qkvz = (float *)xcalloc((size_t)cap * (2 * c->ssm_inner + 2 * c->ssm_dt_rank * c->ssm_state_dim), 4);
-    B->conv_out = (float *)xcalloc((size_t)cap * 2 * c->ssm_inner, 4);
-    B->ba = (float *)xcalloc((size_t)cap * 2 * c->ssm_dt_rank, 4);
-    B->ssm_final = (float *)xcalloc((size_t)cap * c->ssm_inner, 4);
-    B->ple_emb = (float *)xcalloc((size_t)cap * c->ple_n_heads * c->ple_head_dim, 4);
-    B->ple_key = (float *)xcalloc((size_t)cap * c->hc_dim, 4);
-    B->ple_val = (float *)xcalloc((size_t)cap * c->n_embd, 4);
-    B->router = (float *)xcalloc((size_t)cap * c->n_expert, 4);
-    B->moe_out = (float *)xcalloc((size_t)cap * c->n_embd, 4);
+    B->res = (float *)batch_alloc(m, (size_t)cap * c->hc_dim, 4);
+    B->xn = (float *)batch_alloc(m, (size_t)cap * c->hc_dim, 4);
+    B->mixed = (float *)batch_alloc(m, (size_t)cap * c->n_embd, 4);
+    B->block = (float *)batch_alloc(m, (size_t)cap * c->n_embd, 4);
+    B->inject = (float *)batch_alloc(m, (size_t)cap * c->hc, 4);
+    B->hc_gate = (float *)batch_alloc(m, (size_t)cap * c->hc_dim, 4);
+    B->lo_inject = (float *)batch_alloc(m, (size_t)cap * (c->hc_lr + c->hc), 4);
+    B->lo = (float *)batch_alloc(m, (size_t)cap * c->hc_lr, 4);
+    B->x = (float *)batch_alloc(m, (size_t)cap * c->n_embd, 4);
+    B->qfull = (float *)batch_alloc(m, (size_t)cap * c->n_head * c->head_dim * 2, 4);
+    B->qbuf = (float *)batch_alloc(m, (size_t)cap * c->n_head * c->head_dim, 4);
+    B->qgate = (float *)batch_alloc(m, (size_t)cap * c->n_head * c->head_dim, 4);
+    B->kbuf = (float *)batch_alloc(m, (size_t)cap * c->n_head_kv * c->head_dim, 4);
+    B->vbuf = (float *)batch_alloc(m, (size_t)cap * c->n_head_kv * c->head_dim, 4);
+    B->att_out = (float *)batch_alloc(m, (size_t)cap * c->n_head * c->head_dim, 4);
+    B->scores = (float *)batch_alloc(m, (size_t)m->n_threads * c->n_ctx, 4);
+    B->qkvz = (float *)batch_alloc(m, (size_t)cap * (2 * c->ssm_inner + 2 * c->ssm_dt_rank * c->ssm_state_dim), 4);
+    B->conv_out = (float *)batch_alloc(m, (size_t)cap * 2 * c->ssm_inner, 4);
+    B->ba = (float *)batch_alloc(m, (size_t)cap * 2 * c->ssm_dt_rank, 4);
+    B->ssm_final = (float *)batch_alloc(m, (size_t)cap * c->ssm_inner, 4);
+    B->ple_emb = (float *)batch_alloc(m, (size_t)cap * c->ple_n_heads * c->ple_head_dim, 4);
+    B->ple_key = (float *)batch_alloc(m, (size_t)cap * c->hc_dim, 4);
+    B->ple_val = (float *)batch_alloc(m, (size_t)cap * c->n_embd, 4);
+    B->router = (float *)batch_alloc(m, (size_t)cap * c->n_expert, 4);
+    B->moe_out = (float *)batch_alloc(m, (size_t)cap * c->n_embd, 4);
     B->egcap = cap * c->n_expert_used;
-    B->eg_gate = (float *)xcalloc((size_t)B->egcap * c->n_ff_exp, 4);
-    B->eg_up = (float *)xcalloc((size_t)B->egcap * c->n_ff_exp, 4);
-    B->eg_hidden = (float *)xcalloc((size_t)B->egcap * c->n_ff_exp, 4);
-    B->eg_down = (float *)xcalloc((size_t)B->egcap * c->n_embd, 4);
-    B->sel = (int *)xcalloc((size_t)B->egcap, sizeof(int));
-    B->wsel = (float *)xcalloc((size_t)B->egcap, 4);
-    B->eg_tok = (int *)xcalloc((size_t)B->egcap, sizeof(int));
-    B->eg_sid = (int *)xcalloc((size_t)B->egcap, sizeof(int));
-    B->eg_pos = (int *)xcalloc((size_t)B->egcap, sizeof(int));
-    B->wrow = (float *)xcalloc((size_t)m->n_threads * B->wrow_stride, 4);
-    B->wblk = (float *)xcalloc((size_t)m->n_threads * 8 * B->wrow_stride, 4); /* MM_RB */
+    B->eg_gate = (float *)batch_alloc(m, (size_t)B->egcap * c->n_ff_exp, 4);
+    B->eg_up = (float *)batch_alloc(m, (size_t)B->egcap * c->n_ff_exp, 4);
+    B->eg_hidden = (float *)batch_alloc(m, (size_t)B->egcap * c->n_ff_exp, 4);
+    B->eg_down = (float *)batch_alloc(m, (size_t)B->egcap * c->n_embd, 4);
+    B->sel = (int *)batch_alloc(m, (size_t)B->egcap, sizeof(int));
+    B->wsel = (float *)batch_alloc(m, (size_t)B->egcap, 4);
+    B->eg_tok = (int *)batch_alloc(m, (size_t)B->egcap, sizeof(int));
+    B->eg_sid = (int *)batch_alloc(m, (size_t)B->egcap, sizeof(int));
+    B->eg_pos = (int *)batch_alloc(m, (size_t)B->egcap, sizeof(int));
+    B->wrow = (float *)batch_alloc(m, (size_t)m->n_threads * B->wrow_stride, 4);
+    B->wblk = (float *)batch_alloc(m, (size_t)m->n_threads * 8 * B->wrow_stride, 4); /* MM_RB */
     return 0;
 }
 
@@ -3349,6 +3368,7 @@ qwen4_model *qwen4_load(const char *main_path, const char *sidecar_path,
     /* 1024 since 2026-12-22: an 867-token prompt in one batch instead of
      * 512 + 355 gives more tokens per expert (better SME tile use, one
      * dequant pass per expert): 75 -> 84 tok/s, 2 alternating pairs */
+    /* 2048 unpacks experts half as often but was not reliably faster (docs/long-prompts.md) */
     m->batch_cap = q4_env_int("FOLD8_Q4_PREFILL_B", 1024);
     if (m->batch_cap < 1) m->batch_cap = 1;
     if (m->batch_cap > m->c.n_ctx) m->batch_cap = m->c.n_ctx;
@@ -6436,7 +6456,8 @@ static int mm_blk_on(void) {
 static double pf_sec[32], pf_macs[32];
 static long pf_calls[32];
 enum { PFS_EMBED, PFS_PLE, PFS_HC, PFS_GDN, PFS_QSA, PFS_MOE, PFS_MOE_ROUTED, PFS_HEAD,
-       PFS_MOE_LOAD, PFS_MOE_GU, PFS_MOE_DOWN, PFS_GDN_IN, PFS_GDN_PRE, PFS_GDN_REC, PFS_GDN_OUT, PFS_N };
+       PFS_MOE_LOAD, PFS_MOE_GU, PFS_MOE_DOWN, PFS_GDN_IN, PFS_GDN_PRE, PFS_GDN_REC, PFS_GDN_OUT,
+       PFS_QSA_IN, PFS_QSA_PREP, PFS_QSA_SEL, PFS_QSA_ATT, PFS_QSA_OUT, PFS_N };
 static double pf_stage[PFS_N];
 /* prefill expert-load stats (FOLD8_PF_PROF): hot/cold experts, slots,
  * bytes read, time blocked in the cold waits, layers */
@@ -6458,7 +6479,11 @@ static double pfo_route, pfo_gather, pfo_xq, pfo_issue, pfo_hq, pfo_pack, pfo_ac
 static const char *pf_stage_name[PFS_N] = { "embed", "ple", "hc mix/combine", "linear-attn (gdn)",
     "full-attn (qsa)", "moe total", "  routed experts", "head",
     "    expert load", "    gate+up", "    down",
-    "  gdn in-proj", "  gdn conv/norm", "  gdn recurrence", "  gdn out-proj" };
+    "  gdn in-proj", "  gdn conv/norm", "  gdn recurrence", "  gdn out-proj",
+    "  qsa in-proj", "  qsa norm/rope/kv", "  qsa index", "  qsa attention", "  qsa out-proj" };
+static double pf_now(void);
+static double pf_t0;
+#define PF_LAP(stage) do { if (pf_on()) { double n_ = pf_now(); if ((stage) >= 0) pf_stage[(stage) >= 0 ? (stage) : 0] += n_ - pf_t0; pf_t0 = n_; } } while (0)
 static double pf_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void pf_report(void) {
     double st = 0;
@@ -7943,6 +7968,7 @@ static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
                             const float *x, float *out) {
     q4_cfg *c = &m->c;
     q4_batch *B = &m->B;
+    PF_LAP(-1);
     {
         uint32_t ty[3] = { L->attn_q->type, L->attn_k->type, L->attn_v->type };
         const void *wp[3] = { L->attn_q->data, L->attn_k->data, L->attn_v->data };
@@ -7951,6 +7977,7 @@ static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
         float *cs[3] = { B->qfull, B->kbuf, B->vbuf };
         matmul_n(m, 3, ty, wp, no, cs, c->n_embd, x, T);
     }
+    PF_LAP(PFS_QSA_IN);
     for (int t = 0; t < T; t++) {
         int pos = pos0 + t;
         float *qf = B->qfull + (size_t)t * c->n_head * c->head_dim * 2;
@@ -7965,6 +7992,7 @@ static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
         }
         kv_store_row(m, L, t, pos);
     }
+    PF_LAP(PFS_QSA_PREP);
     const int Tall = T;
     if (m->idx_on) {
         int ps[QS_SUB];
@@ -7973,6 +8001,7 @@ static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
             for (int t = 0; t < n; t++) ps[t] = pos0 + o + t;
             qs_store_keys(m, L, ps, n, x + (size_t)o * c->n_embd);
         }
+        PF_LAP(PFS_QSA_SEL);
         /* rows from qs_first_sparse on drop blocks; the ones before are dense */
         int T0 = qs_first_sparse(m) - pos0;
         T0 = T0 < 0 ? 0 : T0 > T ? T : T0;
@@ -7986,6 +8015,8 @@ static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
     attn_batch_job j = { m, L, T, pos0, B->qbuf, B->qgate, B->att_out, B->scores };
     int tasks = T * c->n_head;
     if (T == 0) {
+    } else if (sa_on(m, T)) {
+        sa_attention(m, L, pos0, T, NULL, B->qbuf, B->qgate, B->att_out);
     } else if (attn_split_ok(c, T) ||
         (attn_grp_min_t() > 0 && T >= attn_grp_min_t() && (c->head_dim % 16) == 0 &&
          c->n_head / c->n_head_kv <= 16 && c->head_dim <= 256)) {
@@ -8023,8 +8054,10 @@ static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
         }
     } else if (m->pool && pool_size(m->pool) > 1) pool_run(m->pool, attn_batch_worker, &j, tasks);
     else attn_batch_worker(&j, 0, 1, tasks);
+    PF_LAP(PFS_QSA_ATT);
     matmul(m, L->attn_output->type, L->attn_output->data,
            (uint64_t)c->n_head * c->head_dim, c->n_embd, B->att_out, NULL, Tall, out);
+    PF_LAP(PFS_QSA_OUT);
 }
 
 /* batched causal conv over channels: each channel walks all T tokens with
@@ -10380,15 +10413,17 @@ float *qwen4_eval(qwen4_model *m, const int *tokens, int T, int pos0) {
     if (!m->batch_ok || m->batch_cap <= 1 || T <= 1)
         return qwen4_eval_seq(m, tokens, T, pos0);
     int off = 0;
+    const int lim = m->batch_cap;
     while (off < T) {
         int B = T - off;
-        if (B > m->batch_cap) B = m->batch_cap;
+        if (B > lim) B = lim;
         if (B == 1)
             qwen4_eval_seq(m, tokens + off, 1, pos0 + off);
         else
             eval_batch(m, tokens + off, B, pos0 + off, off + B == T, NULL);
         off += B;
     }
+    if (T >= 256) batch_release(m);
     return m->logits;
 }
 

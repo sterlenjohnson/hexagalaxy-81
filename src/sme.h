@@ -38,4 +38,26 @@ void sme_pack_w_f32(const float *w, int nrows, int K, float *wp);
 void sme_gemm_panel_f32(const float *ap, int T, int K, const float *wp, int nrows,
                         float *C, size_t ldc, size_t r0);
 
+/* ---- attention for prefill: 32 query rows (4 tokens x 8 heads of one kv head)
+ * against panels of 32 keys, with a running softmax over chunks of panels ---- */
+#define SA_ROWS 32
+#define SA_PAN 32          /* keys per panel */
+#define SA_CHUNK 16        /* panels per sme_attn_chunk call at most */
+#define SA_HD 256          /* largest head size; hd must be a multiple of 32 */
+#define SA_PANEL_ELEMS(hd) ((size_t)SA_PAN * (hd))   /* halves per packed K or V panel */
+typedef struct {
+    float mx[SA_ROWS], sum[SA_ROWS], sa[SA_ROWS];    /* running max, sum of exp(score - mx), query scales */
+    float acc[SA_ROWS * SA_HD];                      /* [row][hd] sum of exp(score - mx) * V */
+    uint16_t q[SA_ROWS * SA_HD];
+} sme_attn_state __attribute__((aligned(64)));
+/* rows[i] = NULL: no such key. ks gets the key scales. */
+void sme_attn_pack_k(const float *const rows[SA_PAN], int hd, uint16_t *kp, float *ks);
+/* vscale: one power of two for all panels (max |V| * vscale < 2^15) */
+void sme_attn_pack_v(const float *const rows[SA_PAN], int hd, float vscale, uint16_t *vp);
+void sme_attn_begin(sme_attn_state *s, const float *const q[SA_ROWS], int hd);
+/* panels pan[0..np) of the arrays kp / ks / vp; mask[i*32 + k] bit t: token t (rows 8t..8t+7)
+ * attends to key k of panel pan[i]. scale multiplies the scores, vinv = 1 / vscale. */
+void sme_attn_chunk(sme_attn_state *s, int hd, const uint16_t *kp, const float *ks, const uint16_t *vp,
+                    const int *pan, int np, const uint8_t *mask, float scale, float vinv);
+
 #endif
