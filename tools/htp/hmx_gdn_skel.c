@@ -13,7 +13,14 @@
  * .sf, vabs .sf) as zero (README 2026-12-19); remap them onto qf32 before the
  * reference source sees the intrinsics. */
 #include "ref_tests/v81_hvx_compat.h"
+/* hook the thread pool: its unused JOB_DMA_PROBE runs mm_job() of npu_mm.h; the
+ * macros rename the definition (int tid) and redirect the call (tid) */
+static void mm_job(int tid);
+#define exec_dma_probe(a) F8_FN_##a)
+#define F8_FN_int ref_dma_probe(int
+#define F8_FN_tid mm_job(tid
 #include QWEN4_SKEL_C
+#include "npu_mm.h"
 
 static int g_dbg_stop = 99;
 static uint32_t g_dn_bypass = 0;   /* 1: conv DMA reads DDR directly (mailbox worker) */
@@ -212,6 +219,7 @@ extern int qurt_timer_sleep(unsigned long long us) __attribute__((weak));
  * mailbox u32[64] (rpcmem). All offsets are arena offsets.
  *   [0] req seq (CPU)  [3] stop
  *   [4] B  [5] layer block (S | conv_s | conv_w)  [6] meta  [7] qkv16  [8] z16  [9] y16
+ *   [10] job kind: 0 = GDN (above), 1 = matmul (mm_serve in npu_mm.h)
  *   [16] done seq (DSP) [17] jobs  [18] dsp us of last job  [19] ok
  * The host cleans what it wrote (qkv/z/meta, state on load) before posting
  * and invalidates Y / the state before reading. Here: meta is invalidated,
@@ -249,10 +257,12 @@ static int serve_gdn(remote_arg *pra) {
         idle = 0;
         last = r;
         uint32_t B = mb[4], lo = mb[5], mo = mb[6], qo = mb[7], zo = mb[8], yo = mb[9];
-        int ok = B >= 1 && B <= 128 && lo + LY_SZ <= asz && mo + sizeof(hmx_dn_meta_t) <= asz &&
+        const uint32_t kind = mb[10];
+        int ok = kind == 0 && B >= 1 && B <= 128 && lo + LY_SZ <= asz && mo + sizeof(hmx_dn_meta_t) <= asz &&
                  qo + B * 8192u * 2u <= asz && zo + B * 4096u * 2u <= asz && yo + B * 4096u * 2u <= asz;
         q4_npu_resp_t resp = {0};
-        if (ok) {
+        if (kind == 1) { uint32_t us = 0; ok = mm_serve(ar, asz, mb, &us); resp.reserved = us; }
+        else if (ok) {
             dc_range(ar + mo, sizeof(hmx_dn_meta_t), 1);
             for (uint32_t i = 0; i < sizeof g_cur_dn / 4; i++) ((volatile uint32_t *)&g_cur_dn)[i] = 0;
             g_cur_dn.op = 21; g_cur_dn.seq = r; g_cur_dn.batch = B; g_cur_dn.base_va = base;
@@ -290,6 +300,19 @@ int hmxgdn_skel_handle_invoke(remote_handle64 _h, uint32_t _sc, remote_arg *_pra
     if (REMOTE_SCALARS_METHOD(_sc) == 9) {
         if (REMOTE_SCALARS_INBUFS(_sc) < 2) return -1;
         return serve_gdn(_pra);
+    }
+    if (REMOTE_SCALARS_METHOD(_sc) == 10) {   /* unpack probe, tools/htp/npu_mm_host.c */
+        if (REMOTE_SCALARS_INBUFS(_sc) != 2 || REMOTE_SCALARS_OUTBUFS(_sc) < 1 || !qurt_sysclock_get_hw_ticks) return -1;
+        return mm_probe_cmd(_pra, (int)REMOTE_SCALARS_OUTBUFS(_sc));
+    }
+    if (REMOTE_SCALARS_METHOD(_sc) == 12) {   /* can this library run matmul jobs? */
+        if (REMOTE_SCALARS_OUTBUFS(_sc) != 1 || _pra[0].buf.nLen < 4) return -1;
+        *(uint32_t *)_pra[0].buf.pv = MM_VERSION;
+        return 0;
+    }
+    if (REMOTE_SCALARS_METHOD(_sc) == 11) {   /* one dense multiply, tools/htp/npu_mm_host.c */
+        if (REMOTE_SCALARS_INBUFS(_sc) != 3 || REMOTE_SCALARS_OUTBUFS(_sc) != 2 || !qurt_sysclock_get_hw_ticks) return -1;
+        return mm_test_cmd(_pra);
     }
     if (REMOTE_SCALARS_METHOD(_sc) == 8) {
         /* engine path: in0 cmd (offsets relative to their own buffers),
