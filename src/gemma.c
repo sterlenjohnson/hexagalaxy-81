@@ -309,6 +309,7 @@ int gemma_eval(gemma *m, const int *ids, int T, int pos, int rows, float *out) {
 }
 void gemma_keep(gemma *m, int r) { if (r >= 0 && r < m->hrows) memcpy(m->hk, m->hs + (size_t)r * m->E, sizeof(float) * (size_t)m->E); }
 int gemma_can_draft(const gemma *m) { return m->a.on; }
+size_t gemma_kv_bytes(const gemma *m) { size_t b = 0; for (int l = 0; l < m->nown; l++) b += 4 * (size_t)m->L[l].KV * (size_t)m->L[l].cap * (size_t)m->L[l].D; return b; }
 int gemma_from_flash(const gemma *m) { return m->S.n; }
 int gemma_opens_thought(const gemma *m) { return m->thought; }
 /* every guess is made at the same position, from the token, the last state and the target's KV */

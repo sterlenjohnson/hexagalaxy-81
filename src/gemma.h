@@ -18,6 +18,7 @@ void   gemma_keep(gemma *m, int r);
 int    gemma_draft(gemma *m, int id, int pos, int n, float pmin, int *out);
 int    gemma_can_draft(const gemma *m);
 int    gemma_from_flash(const gemma *m);      /* number of layers read from flash in every pass */
+size_t gemma_kv_bytes(const gemma *m);
 int    gemma_opens_thought(const gemma *m);   /* replies without thinking start with an empty thought */
 int    gemma_n_vocab(const gemma *m);
 int    gemma_n_embd(const gemma *m);

@@ -251,6 +251,21 @@ def test_client_leaves():
     assert time.time() - t < 60
 
 
+def test_same_as_command_line():
+    """the server's reply is the one the command line prints"""
+    q = "Explain in three sentences why the sky is blue."
+    a = oai(msgs(q), n=60)[0]
+    stop()
+    env = dict(os.environ, FOLD8_HOT_EXPERTS="0")
+    env.setdefault("FOLD8_ROUTE_SWAP", "-1")
+    cmd = [os.environ.get("FOLD8_BIN", "./fold8")] + args + ["--temp", "0", "-n", "60", "-p", q]
+    if "-c" not in args:
+        cmd += ["-c", "4096"]
+    b = subprocess.run(["bash", "tools/memguard.sh"] + cmd, capture_output=True, text=True, env=env, timeout=600).stdout
+    start()
+    assert a.strip() == b.strip(), f"\nserver: {a!r}\nprogram: {b!r}"
+
+
 if __name__ == "__main__":
     open(LOG, "w").close()
     tests = [(k[5:], f) for k, f in list(globals().items()) if k.startswith("test_") and only in k]

@@ -1325,6 +1325,59 @@ static int run_qwen4(const opts *o) {
     return 0;
 }
 
+/* ---- one chat loop for the models of engine.h; Qwen4 has its own ---- */
+static int run_engine(engine *e, const opts *o, const char *ids_out) {
+    if (o->serve) return serve(e, o);
+    const int C = e->n_ctx, ink = e->fmt.kind == CHAT_INKLING; const char *io = getenv(ids_out); FILE *idout = io && *io ? fopen(io, "w") : NULL;
+    int pos = 0, first = 1, left = -1, *hist = (int *) malloc(sizeof(int) * (size_t) (C + 32)), *ids = (int *) malloc(sizeof(int) * (size_t) (C + 32));      /* left: token of the last reply that is not evaluated */
+    sampler s = { o->temp, o->top_k, o->top_p, o->rep_pen, o->seed };
+    for (;;) {
+        char *msg = NULL;
+        if (o->chat) {
+            printf("\n> "); fflush(stdout); msg = read_user_msg(); if (!msg || !strcmp(msg, "/exit") || !strcmp(msg, "/quit")) break;
+            if (!strcmp(msg, "/reset")) { pos = 0; first = 1; left = -1; free(msg); continue; }
+            if (att_line(msg)) { free(msg); continue; }
+            if (!msg[0]) { free(msg); continue; }
+        }
+        char *u = att_join(msg ? msg : o->prompt, !ink), *text; int n = 0;
+        if (o->raw) { text = (char *) malloc(strlen(u) + 8); sprintf(text, "%s%s", e->fmt.kind == CHAT_GEMMA ? "<bos>" : "", u); }
+        else text = chat_turn(&e->fmt, first, o->system, att_pic, u, o->think);
+        if (left >= 0) ids[n++] = left;
+        const int k = media_encode((tokenizer *) e->fmt.tok, text, ids + n, C - n, 1); n = k < 1 ? k : n + k; free(text); free(msg); free(u); free(att_pic); att_pic = NULL; first = 0; left = -1;
+        if (o->dump_tokens) { printf("%d\n", n); for (int i = 0; i < n; i++) printf("%d%c", ids[i], i + 1 == n ? '\n' : ' '); return 0; }
+        if (n < 1 || pos + n + 2 > C) { fprintf(stderr, "[prompt does not fit the context of %d tokens]\n", C); if (o->chat) { pos = 0; first = 1; continue; } return 1; }
+        double t0 = now_sec(); if (e->read(e, ids, n, pos)) return 1;
+        memcpy(hist + pos, ids, sizeof(int) * (size_t) n); pos += n; double t1 = now_sec(); if (e->stats) e->stats(e, n);
+        int g = 0, lim = o->n_predict_set ? o->n_predict : o->chat ? 1024 : o->n_predict, at = pos, fresh = 1, stop = 0; char piece[512];
+        hist[pos] = e->sample(e, &s, hist, pos);
+        for (;;) {
+            for (int i = 0; i < fresh && !stop; i++) {
+                const int id = hist[at + i]; g++;
+                if (engine_stops(e, id)) { stop = 1; break; }
+                const char *w = e->fmt.tok->tokens[id];
+                if (ink && !strcmp(w, "<|content_thinking|>")) printf("[thinking] "); else if (ink && !strcmp(w, "<|end_message|>")) printf("\n");
+                else if (!ink || strncmp(w, "<|", 2)) { int L = tok_decode((tokenizer *) e->fmt.tok, id, piece, sizeof piece); fwrite(piece, 1, (size_t) L, stdout); }
+                fflush(stdout); if (idout) fprintf(idout, "%d ", id);
+                if (g >= lim || at + i + 2 >= C) { stop = 1; if (at + i >= pos) left = id; }
+            }
+            if (stop) break;
+            const int p = at + fresh - 1; fresh = e->step(e, &s, hist, p, lim - g, &pos); if (fresh < 1) return 1;
+            at = p + 1;
+        }
+        double t2 = now_sec(); printf("\n"); fflush(stdout); int tok = 0;
+        fprintf(stderr, "[prompt %d tok, %.2f tok/s | reply %d tok, %.2f tok/s | rss %.0f MB]\n", n, n / (t1 - t0), g, g / (t2 - t1), rss_mb());
+        for (int i = 0; i < ENGINE_STEP; i++) tok += i * e->accepted[i];
+        if (e->steps && e->guessed) {
+            fprintf(stderr, "[draft: %d of %d accepted, %.2f tokens per step, drafting %.0f%% of the time; steps by accepted count", tok, e->guessed, (double) g / e->steps, 100 * e->draft_s / (t2 - t1));
+            for (int i = 0; i < ENGINE_STEP; i++) fprintf(stderr, " %d", e->accepted[i]);
+            fprintf(stderr, "]\n");
+        }
+        if (e->stats) e->stats(e, g);
+        if (!o->chat) break;
+    }
+    free(hist); free(ids); return 0;
+}
+
 /* ---- Inkling 2 Mini ---- */
 static int ink2_read(ink2 *m, const int *ids, int n, int pos, float *logits) {
     int B = ink2_batch(m);
@@ -1465,58 +1518,14 @@ static int gemma_test(gemma *m, const char *idf) {
 }
 static int run_gemma(const opts *o) {
     if (att_start(o, MEDIA_GEMMA)) return 1;
-    const char *de = getenv("GEMMA_DRAFT"), *io = getenv("GEMMA_IDS_OUT"), *pe = getenv("GEMMA_PMIN"); int nd = o->no_mtp_spec ? 0 : de && *de ? atoi(de) : 7; if (nd > 7) nd = 7;
-    float pmin = pe && *pe ? (float) atof(pe) : 0.8f; char dp[1024] = "";
+    const char *de = getenv("GEMMA_DRAFT"); const int nd = o->no_mtp_spec ? 0 : de && *de ? atoi(de) : 7; char dp[1024] = "";
     if (nd > 0) { const char *sl = strrchr(o->model, '/'); char pat[1024]; glob_t G; snprintf(pat, sizeof pat, "%.*smtp-*.gguf", sl ? (int) (sl - o->model + 1) : 0, o->model); if (!glob(pat, 0, NULL, &G)) { snprintf(dp, sizeof dp, "%s", G.gl_pathv[0]); globfree(&G); } }
-    const int pic = o->chat ? 1120 : media_largest();
+    const int pic = o->chat || o->serve ? 1120 : media_largest();
     gemma *m = gemma_load(o->model, dp, o->ctx, o->threads, pic > o->batch ? pic : o->batch); if (!m) { fprintf(stderr, "failed to load model\n"); return 1; }
     const char *idf = getenv("GEMMA_IDS"); if (idf && *idf) return gemma_test(m, idf);
-    if (!gemma_can_draft(m)) nd = 0;
-    if (gemma_from_flash(m)) { if (!pe) pmin = 0.4f; } else if (!de && nd > 4) nd = 4;      /* a pass that reads flash costs the same for eight tokens */
     if (media_check(gemma_n_embd(m))) return 1;
-    const tokenizer *tok = gemma_tokenizer(m); int V = gemma_n_vocab(m), C = o->ctx, B = gemma_batch(m), pos = 0, first = 1, *hist = (int *) malloc(sizeof(int) * (size_t) (C + 32)), *ids = (int *) malloc(sizeof(int) * (size_t) (C + 32));
-    float *rows = (float *) malloc(sizeof(float) * (size_t) V * 8); FILE *idout = io && *io ? fopen(io, "w") : NULL;
-    sampler s = { o->temp, o->top_k, o->top_p, o->rep_pen, o->seed }; static qwen_model vm; vm.c.n_vocab = V;
-    for (;;) {
-        char *msg = NULL;
-        if (o->chat) {
-            printf("\n> "); fflush(stdout); msg = read_user_msg(); if (!msg || !strcmp(msg, "/exit") || !strcmp(msg, "/quit")) break;
-            if (!strcmp(msg, "/reset")) { pos = 0; first = 1; free(msg); continue; }
-            if (att_line(msg)) { free(msg); continue; }
-            if (!msg[0]) { free(msg); continue; }
-        }
-        char *u = att_join(msg ? msg : o->prompt, 1); size_t cap = strlen(u) + (o->system ? strlen(o->system) : 0) + 512, k = 0; char *text = (char *) malloc(cap);
-        if (o->raw) snprintf(text, cap, "<bos>%s", u);
-        else {
-            if (first) { k += (size_t) snprintf(text + k, cap - k, "<bos>"); if (o->think || o->system) k += (size_t) snprintf(text + k, cap - k, "<|turn>system\n%s%s<turn|>\n", o->think ? "<|think|>\n" : "", o->system ? o->system : ""); }
-            else k += (size_t) snprintf(text + k, cap - k, "<turn|>\n");
-            snprintf(text + k, cap - k, "<|turn>user\n%s<turn|>\n<|turn>model\n%s", u, !o->think && gemma_opens_thought(m) ? "<|channel>thought\n<channel|>" : "");
-        }
-        int n = media_encode((tokenizer *) tok, text, ids, C, 1); free(text); free(msg); free(u); first = 0;
-        if (o->dump_tokens) { printf("%d\n", n); for (int i = 0; i < n; i++) printf("%d%c", ids[i], i + 1 == n ? '\n' : ' '); return 0; }
-        if (n < 1 || pos + n + 2 > C) { fprintf(stderr, "[prompt does not fit the context of %d tokens]\n", C); if (o->chat) { pos = 0; first = 1; continue; } return 1; }
-        double t0 = now_sec(); for (int i = 0, T; i < n; i += T) { T = n - i < B ? n - i : B; if (i + T < n && ids[i + T] >= MEDIA_ID) { int w, h, k = media_place(ids[i + T] - MEDIA_ID, &w, &h); if (h > 1 && k > 0 && k < T) T -= k; } if (gemma_eval(m, ids + i, T, pos + i, i + T == n, rows)) return 1; }
-        memcpy(hist + pos, ids, sizeof(int) * (size_t) n); pos += n; double t1 = now_sec(), tdr = 0; gemma_stats(m, n);
-        int g = 0, lim = o->n_predict_set ? o->n_predict : o->chat ? 1024 : o->n_predict, stop = 0, cyc = 0, prop = 0, acc = 0, hl[8] = { 0 }; char piece[512];
-        int nr = pos < 64 ? pos : 64, id = qwen_sample(&vm, rows, &s, hist + pos - nr, nr);
-        while (!stop) {
-            int ch[8] = { id }, T = 1;
-            if (nd > 0 && pos + nd + 2 < C) { double a = now_sec(); T += gemma_draft(m, id, pos, nd, pmin, ch + 1); tdr += now_sec() - a; }
-            for (int i = 0; !stop; i++) {
-                int e = ch[i]; g++; hist[pos + i] = e; if (e == 1 || e == 106) { stop = 1; break; }              /* <eos>, <turn|> */
-                int L = tok_decode((tokenizer *) tok, e, piece, sizeof piece); fwrite(piece, 1, (size_t) L, stdout); fflush(stdout); if (idout) fprintf(idout, "%d ", e);
-                if (g >= lim || pos + i + 2 >= C) stop = 1;
-                if (i == 0) { if (stop && !o->chat) break; if (gemma_eval(m, ch, T, pos, T, rows)) return 1; cyc++; prop += T - 1; }
-                nr = pos + i + 1 < 64 ? pos + i + 1 : 64; id = qwen_sample(&vm, rows + (size_t) i * V, &s, hist + pos + i + 1 - nr, nr);
-                if (stop || i + 1 >= T || id != ch[i + 1]) { gemma_keep(m, i); pos += i + 1; acc += i; hl[i]++; break; }
-            }
-        }
-        double t2 = now_sec(); printf("\n"); fflush(stdout);
-        fprintf(stderr, "[prompt %d tok, %.2f tok/s | reply %d tok, %.2f tok/s | rss %.0f MB]\n", n, n / (t1 - t0), g, g / (t2 - t1), rss_mb());
-        if (cyc && prop) fprintf(stderr, "[draft: %d of %d accepted, %.2f tokens per step, drafting %.0f%% of the time; steps by accepted count %d %d %d %d %d %d %d %d]\n", acc, prop, (double) g / cyc, 100 * tdr / (t2 - t1), hl[0], hl[1], hl[2], hl[3], hl[4], hl[5], hl[6], hl[7]);
-        gemma_stats(m, g); if (!o->chat) break;
-    }
-    gemma_free(m); return 0;
+    engine e; engine_gemma(&e, m, o->ctx, nd > 0); const int rc = run_engine(&e, o, "GEMMA_IDS_OUT");
+    gemma_free(m); return rc;
 }
 
 /* ---- Dory 2.0 ---- */

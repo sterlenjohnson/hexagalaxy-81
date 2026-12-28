@@ -560,7 +560,10 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     const int n_ctx = e->n_ctx;
     int *hist = st->cached_ids;
 
-    int np = srv_encode(st, prompt_text);
+    int np;
+    if (gp->raw && e->fmt.kind == CHAT_GEMMA && strncmp(prompt_text, "<bos>", 5)) {
+        sb_t b; sb_init(&b); sb_printf(&b, "<bos>%s", prompt_text); np = srv_encode(st, b.data); sb_free(&b);
+    } else np = srv_encode(st, prompt_text);
     if (np <= 0) return -2;
     if (np >= n_ctx - 4) return -3; /* context length exceeded */
 
@@ -1238,16 +1241,16 @@ static void handle_ollama_generate(srv_state_t *st, int fd, const jval_t *req) {
 
     const char *model = j_str(req, "model", st->o->model_name);
     const char *pstr = j_str(req, "prompt", "");
-    const char *sys = j_str(req, "system", NULL);
     char *prompt = NULL;
     if (gp.raw) {
         prompt = strdup(pstr);
     } else {
-        sb_t s; sb_init(&s);
-        sb_printf(&s, "<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n", gp.think ? "high" : "off");
-        if (sys && *sys) sb_printf(&s, "<|im_start|>system\n%s<|im_end|>\n", sys);
-        sb_printf(&s, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>%s", pstr, gp.think ? "" : "</think>");
-        prompt = s.data;
+        /* the same as a chat with one message */
+        jval_t role = { .type = J_STR, .str = "user", .slen = 4 }, text = { .type = J_STR, .str = (char *)pstr, .slen = strlen(pstr) };
+        char *keys[] = { "role", "content", "images" }; jval_t *vals[] = { &role, &text, j_get(req, "images") };
+        jval_t msg = { .type = J_OBJ, .keys = keys, .items = vals, .count = vals[2] ? 3 : 2 }, *one[] = { &msg };
+        const jval_t msgs = { .type = J_ARR, .items = one, .count = 1 }, *sv = j_get(req, "system");
+        prompt = chat_prompt(&st->e->fmt, sv && sv->type == J_STR && sv->slen ? sv : NULL, &msgs, NULL, gp.think);
     }
 
     gen_res_t gr;

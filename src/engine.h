@@ -30,8 +30,11 @@ struct engine {
     int (*save)(engine *e, void **ck, int pos);
     int (*load)(engine *e, void *ck);
     void (*drop)(void *ck);
+    void (*stats)(engine *e, int tokens); /* prints what the model measured; may be NULL */
+    int steps, guessed, accepted[ENGINE_STEP]; double draft_s;      /* since the last sample() */
 };
 static inline int engine_stops(const engine *e, int id) { for (int i = 0; i < e->n_eos; i++) if (e->eos[i] == id) return 1; return 0; }
 
-struct qwen4_model;
+struct qwen4_model; struct gemma; struct dory; struct ink2;
 void engine_qwen4(engine *e, struct qwen4_model *m, int spec);
+void engine_gemma(engine *e, struct gemma *m, int n_ctx, int spec);

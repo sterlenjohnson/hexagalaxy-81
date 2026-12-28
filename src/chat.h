@@ -12,6 +12,9 @@ typedef struct {
 } chat_fmt;
 /* prompt text up to where the reply starts; free() it */
 char *chat_prompt(chat_fmt *f, const jval_t *sys, const jval_t *msgs, const jval_t *tools, int think);
+/* text of one turn of a chat on the command line (Gemma, Dory, Inkling): closes the last reply unless
+ * this is the first turn, adds the message with its pictures and opens the next reply; free() it */
+char *chat_turn(const chat_fmt *f, int first, const char *system, const char *pics, const char *msg, int think);
 /* text of one token of a reply, returns its length. The marks of every model are written as
  * <think> </think> <tool_call> </tool_call> */
 int chat_piece(chat_fmt *f, int id, char *out, int cap);

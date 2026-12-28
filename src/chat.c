@@ -458,6 +458,23 @@ char *chat_prompt(chat_fmt *f, const jval_t *sys, const jval_t *msgs, const jval
     return s.data;
 }
 
+char *chat_turn(const chat_fmt *f, int first, const char *system, const char *pics, const char *msg, int think) {
+    sb_t s; sb_init(&s); const char *sys = system ? system : ""; if (!pics) pics = "";
+    if (f->kind == CHAT_GEMMA) {
+        if (!first) sb_append(&s, "<turn|>\n");
+        else { sb_append(&s, "<bos>"); if (think || system) { put(&s, "<|turn>system\n", think ? "<|think|>\n" : "", sys); sb_append(&s, "<turn|>\n"); } }
+        put(&s, "<|turn>user\n", pics, msg); put(&s, "<turn|>\n<|turn>model\n", !think && f->empty_thought ? "<|channel>thought\n<channel|>" : "", "");
+    } else if (f->kind == CHAT_DORY) {
+        if (first) put(&s, "<|im_start|>system\n", sys, "<|im_end|>\n"); else sb_append(&s, "<|im_end|>\n");
+        put(&s, "<|im_start|>user\n", msg, "<|im_end|>\n<|im_start|>assistant\n"); sb_append(&s, think ? "<think>\n" : "<think></think>");
+    } else {
+        if (first && *sys) put(&s, "<|message_system|><|content_text|>", sys, "<|end_message|>");
+        if (first) put(&s, "<|message_system|><|content_text|>Thinking effort level: ", think ? "0.9" : "0", "<|end_message|>");
+        put(&s, pics, "<|message_user|><|content_text|>", msg); put(&s, "<|end_message|>", think ? "" : "<|message_model|><|content_text|>", "");
+    }
+    return s.data;
+}
+
 /* ---------- replies: every model's marks become <think> </think> <tool_call> </tool_call> ---------- */
 enum { M_TEXT, M_HEAD, M_THINK, M_TOOL };
 int chat_piece(chat_fmt *f, int id, char *out, int cap) {
