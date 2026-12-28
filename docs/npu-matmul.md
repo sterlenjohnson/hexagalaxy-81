@@ -1,6 +1,7 @@
 # Matrix multiply on the NPU (Hexagon v81, HMX FP16)
 
-Used for reading prompts. Code: `tools/htp/npu_mm.h` (NPU side, included by `hmx_gdn_skel.c`),
+Used by default for reading Qwen4 prompts, from 16 tokens on. Without the library, with
+`FOLD8_DENSE_PIN=0` or after an NPU failure the CPU does the work. Code: `tools/htp/npu_mm.h` (NPU side, included by `hmx_gdn_skel.c`),
 `tools/htp/npu_mm_host.c` (test), `tools/htp/build_npu_mm.sh` (build and run the test).
 
 The NPU reads the GGUF weights as they are, unpacks them to FP16 with its vector unit (HVX) and
@@ -107,3 +108,30 @@ up to 1.6e-3 off; with it the same gate gave far 0.0232, over the limit. `mm_sig
 | experts on the CPU | 155-161 tok/s | 95-111 tok/s |
 | experts on the NPU | 205-221 tok/s | 165-179 tok/s |
 | gain | +33% (3 of 3) | +70% (3 of 3) |
+
+## Default since 2026-12-28
+
+| Prompt | Before (main) | Now | Gain, paired |
+|---|---|---|---|
+| 1K | 128-145 tok/s | 267-278 tok/s | +101% (3 of 3) |
+| 4K | 70-79 tok/s | 224-235 tok/s | +207% (3 of 3) |
+
+Runs started at 44 C with all 8 cores allowed. Writing right after the prompt was 17-20% faster, because reading
+heats the phone less. Twenty server requests in a row (33 to 1,260 tokens) kept about 160 tok/s on a hot phone.
+The 100 questions give the same 95 right answers.
+
+- **Batches of 2,048 tokens** are used when the NPU works and at least 1.8 GB is free: each expert is unpacked half as
+  often (4K: 221 to 266 tok/s in single runs). The result is the same as with 1,024.
+- **Shortest prompt**: the NPU was faster at every size tried, 29 (+18-32%), 41 (+30-43%) and 96 tokens (+43-52%).
+- Per-token loops on the CPU (embeddings, expert sums) now use all threads.
+
+| Switch | Meaning |
+|---|---|
+| `FOLD8_NPU_MM=0` | only the GDN blocks on the NPU, as before |
+| `FOLD8_NPU_MM_MINT=16` | fewest tokens per batch |
+| `FOLD8_NPU_MOE=0`, `FOLD8_NPU_HC=0` | experts or hyper-connections back to the CPU |
+| `FOLD8_NPU_CHECK=1` | the CPU repeats every step, errors are printed at the end (slow) |
+| `FOLD8_NPU_FAIL_AT=n` | GDN job n fails, to test the takeover by the CPU |
+
+What is left at 4K (14.7 s): GDN recurrence 2.6 s and hyper-connections 2.3 s on the NPU, experts 2.5 s, attention
+scores 1.6 s on the CPU.

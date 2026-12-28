@@ -14,6 +14,7 @@ int npu_mm_init(void);
 
 /* C [T][M] = A [T][K] * W [M][K]^T, W in GGUF layout, rows of A picked by idx if given.
  * 1 = done, 0 = not possible here (C undefined): use the CPU */
+int npu_mm_ready(void);       /* initialised, and the DSP still answers */
 int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
                const float *A, const int *idx, int T, float *C);
 

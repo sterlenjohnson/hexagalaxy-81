@@ -4,7 +4,9 @@
 |---|---|---|
 | `make test` | 24 kernel tests; also run on every pull request | nothing |
 | `make test-model` | kernels on real weights | Qwen4 files, `libggml` |
-| `tools/regress.sh [case...]` | greedy output md5s of Qwen4, Dory, Gemma and Inkling against `tools/regress.txt`; speculative output equals plain | the models |
+| `tools/htp/build_npu_mm.sh MODEL [reps] [seconds]` | builds the NPU library; every weight type against `src/quant.c`, sigmoid, stress run | Hexagon SDK, Qwen4 |
+| `FOLD8_NPU_CHECK=1` | the CPU repeats every NPU expert and hyper-connection step of a run | Qwen4 |
+| `bash tools/regress.sh [case...]` | greedy output md5s of Qwen4, Dory, Gemma and Inkling against `tools/regress.txt`; speculative output equals plain | the models |
 | `tools/quality.sh TAG [ENV=..]` | KL, NLL and top choice against the all-f32 reference (`--ref` builds it once) | Qwen4, 1 GB disk |
 | `tools/ask.py TAG [ENV=..] -- ARGS` | 100 short questions | a model |
 | `tools/ab.sh` | paired speed comparison with cooldown | the models |

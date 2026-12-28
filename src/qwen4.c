@@ -3372,7 +3372,8 @@ qwen4_model *qwen4_load(const char *main_path, const char *sidecar_path,
      * 512 + 355 gives more tokens per expert (better SME tile use, one
      * dequant pass per expert): 75 -> 84 tok/s, 2 alternating pairs */
     /* 2048 unpacks experts half as often but was not reliably faster (docs/long-prompts.md) */
-    m->batch_cap = q4_env_int("FOLD8_Q4_PREFILL_B", 1024);
+    /* with the NPU it is (4K: 221 -> 266 tok/s): prefill_lim() */
+    m->batch_cap = q4_env_int("FOLD8_Q4_PREFILL_B", 2048);
     if (m->batch_cap < 1) m->batch_cap = 1;
     if (m->batch_cap > m->c.n_ctx) m->batch_cap = m->c.n_ctx;
     /* The batched path does not use the GPU or NPU offloads, so keep the
@@ -4431,6 +4432,12 @@ static int gdn_npu_on(void) {
     if (v < 0) v = q4_env_flag("FOLD8_NPU_GDN", 1);
     return v;
 }
+/* The rest of a prompt batch on the NPU too, from this many tokens on (0 = FOLD8_NPU_MM=0: no) */
+static int npu_mm_mint(void) {
+    static int v = -1;
+    if (v < 0) v = q4_env_flag("FOLD8_NPU_MM", 1) ? q4_env_int("FOLD8_NPU_MM_MINT", 16) : 0;
+    return v;
+}
 static int gdn_npu_mint(void) {
     static int v = -1;
     if (v < 0) { v = q4_env_int("FOLD8_NPU_GDN_MINT", 16); if (v < 1) v = 1; }
@@ -4462,7 +4469,7 @@ static int gdn_npu_setup(qwen4_model *m) {
     double su0 = su_t.tv_sec + su_t.tv_nsec * 1e-9;
     int n = 0;
     for (int il = 0; il < c->n_layer; il++) n += m->L[il].is_recr;
-    const int mm = q4_env_flag("FOLD8_NPU_MM", 0);   /* 1: dense prefill matmuls on the NPU (src/npu_mm.c) */
+    const int mm = npu_mm_mint() > 0;   /* src/npu_mm.c */
     if (npu_gdn_init(n, mm ? npu_mm_arena() : 0)) { fprintf(stderr, "npu gdn: DSP unavailable, staying on the CPU\n"); return 0; }
     for (int il = 0; il < c->n_layer; il++) {
         q4_layer *L = &m->L[il];
@@ -7054,8 +7061,7 @@ static void npu_check_row(int what, const float *npu, const float *cpu, int n) {
 
 static int matmul_npu(qwen4_model *m, uint32_t type, const void *w, uint64_t n_in, uint64_t n_out,
                       const float *A, const int *idx, int T, float *C) {
-    static int mint = -1;
-    if (mint < 0) mint = q4_env_flag("FOLD8_NPU_MM", 0) ? q4_env_int("FOLD8_NPU_MM_MINT", 64) : 0;
+    const int mint = npu_mm_mint();
     if (!mint || T < mint || q4_in_verify || npu_checking || n_in * n_out < 512u << 10 || n_in > 8192 || n_out > 12288) return 0;
     if (!gdn_npu_on() || !gdn_npu_setup(m)) return 0;
     return npu_mm_run(m->pool, type, w, (int)n_in, (int)n_out, A, idx, T, C);
@@ -7292,12 +7298,13 @@ static void hc_t2_fused_worker(void *arg, int tid, int nt, int n) {
     }
 }
 
-/* FOLD8_NPU_MM=1: the NPU does the whole step (FOLD8_NPU_HC=0: only its matrices). The residual update of the
+/* The NPU does the whole step (FOLD8_NPU_HC=0: only its matrices). The residual update of the
  * step before is then left pending (B->hc_pend) and done together with the norm, token by token */
 static int hc_npu_on(qwen4_model *m, int T) {
-    static int mint = -1;
+    static int on = -1;
     const q4_cfg *c = &m->c;
-    if (mint < 0) mint = q4_env_flag("FOLD8_NPU_MM", 0) && q4_env_flag("FOLD8_NPU_HC", 1) ? q4_env_int("FOLD8_NPU_MM_MINT", 64) : 0;
+    if (on < 0) on = q4_env_flag("FOLD8_NPU_HC", 1);
+    const int mint = on ? npu_mm_mint() : 0;
     return mint && T >= mint && !q4_in_verify && !npu_checking && c->hc == 4 && c->n_embd == 2048 && c->hc_lr == 256 &&
            !q4_res_dump_f() && !q4_env_trace() && gdn_npu_on() && gdn_npu_setup(m);
 }
@@ -9195,8 +9202,9 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
                        .gate = B->eg_gate, .up = B->eg_up, .hid = B->eg_hidden, .down = B->eg_down,
                        .scratch = B->wrow, .scratch_stride = B->wrow_stride };
         {
-            static int mint = -1;    /* FOLD8_NPU_MM=1 runs the experts on the NPU too, FOLD8_NPU_MOE=0 leaves them out */
-            if (mint < 0) mint = q4_env_flag("FOLD8_NPU_MM", 0) && q4_env_flag("FOLD8_NPU_MOE", 1) ? q4_env_int("FOLD8_NPU_MM_MINT", 64) : 0;
+            static int on = -1;    /* FOLD8_NPU_MOE=0: the experts stay on the CPU */
+            if (on < 0) on = q4_env_flag("FOLD8_NPU_MOE", 1);
+            const int mint = on ? npu_mm_mint() : 0;
             if (mint && T >= mint && !q4_in_verify && c->n_embd == 2048 && c->n_ff_exp == 512 && gdn_npu_on() && gdn_npu_setup(m)) mj.npu_T = T;
         }
         static int8_t *moe_hl_buf; static size_t moe_hl_cap;
@@ -10575,6 +10583,18 @@ static float *qwen4_eval_seq(qwen4_model *m, const int *tokens, int T, int pos0)
     return m->logits;
 }
 
+/* tokens per batch: 2048 when the NPU computes and there is memory for it (~0.5 GB more until the prompt is read) */
+static int prefill_lim(qwen4_model *m, int T) {
+    static int set = -1;
+    if (set < 0) set = getenv("FOLD8_Q4_PREFILL_B") != NULL;
+    if (set || m->batch_cap <= 1024 || T <= 1024) return m->batch_cap;
+    long kb = 0;
+    FILE *f = fopen("/proc/meminfo", "r"); char l[128];
+    while (f && fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld", &kb) == 1) break;
+    if (f) fclose(f);
+    return npu_mm_mint() > 0 && gdn_npu_on() && gdn_npu_setup(m) && npu_mm_ready() && kb / 1024 >= 1800 ? m->batch_cap : 1024;
+}
+
 /* Batched prefill for T > 1, chunked to the workspace capacity; T == 1
    decode and any disabled configuration keep the sequential path. */
 float *qwen4_eval(qwen4_model *m, const int *tokens, int T, int pos0) {
@@ -10582,7 +10602,7 @@ float *qwen4_eval(qwen4_model *m, const int *tokens, int T, int pos0) {
     if (!m->batch_ok || m->batch_cap <= 1 || T <= 1)
         return qwen4_eval_seq(m, tokens, T, pos0);
     int off = 0;
-    const int lim = m->batch_cap;
+    const int lim = prefill_lim(m, T);
     while (off < T) {
         int B = T - off;
         if (B > lim) B = lim;

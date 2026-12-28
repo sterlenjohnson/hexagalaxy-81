@@ -67,6 +67,8 @@ int npu_mm_init(void) {
     return 0;
 }
 
+int npu_mm_ready(void) { return up && npu_gdn_ready(); }
+
 typedef struct {
     const float *A; const int *idx; float *C;
     int K, M;
