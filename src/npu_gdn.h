@@ -15,8 +15,9 @@
 
 typedef struct npu_gdn_layer npu_gdn_layer;
 
-/* open the skel and allocate staging for n_layers recurrent layers; 0 = ok */
-int npu_gdn_init(int n_layers);
+/* open the skel and allocate staging for n_layers recurrent layers plus
+ * `extra` bytes for npu_mm; 0 = ok */
+int npu_gdn_init(int n_layers, size_t extra);
 int npu_gdn_ready(void);
 void npu_gdn_shutdown(void);
 
@@ -52,3 +53,14 @@ void npu_gdn_cache_flush(const void *p, size_t n);
 /* run B tokens for layer L from the staged inputs; 0 = ok (y valid) */
 int npu_gdn_run(npu_gdn_layer *L, int B);
 double npu_gdn_last_us(void);
+
+
+/* ---- for npu_mm.c: other jobs for the same worker ----
+ * extra: the arena part reserved at init and its arena offset; NULL if there is
+ * none or the library / mode cannot run matmul jobs */
+void *npu_gdn_extra(uint32_t *off);
+/* map a dma-buf into the DSP; the caller has cleaned the host cache */
+int npu_gdn_map(const void *va, int fd, size_t size, uint32_t *dsp_va);
+/* one job at a time: post mailbox words [4..], then wait; 0 = ok */
+void npu_gdn_post(const uint32_t *words, int n);
+int npu_gdn_wait(double *dsp_us);

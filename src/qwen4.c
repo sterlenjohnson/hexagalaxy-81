@@ -10,6 +10,7 @@
 #include "npu.h"
 #include "npu_mb.h"
 #include "npu_gdn.h"
+#include "npu_mm.h"
 #include "gx.h"
 #include "expert_cache.h"
 #include "async_io.h"
@@ -3244,15 +3245,16 @@ static int guess_sidecar(const char *main_path, char *out, size_t outsz) {
 #include <errno.h>
 struct q4_dma_heap_alloc { uint64_t len; uint32_t fd; uint32_t fd_flags; uint64_t heap_flags; };
 #define Q4_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct q4_dma_heap_alloc)
-static unsigned char *q4_dma_alloc(int hfd, size_t n) {
+static unsigned char *q4_dma_alloc(int hfd, size_t n) {   /* the fd stays open for the NPU */
     struct q4_dma_heap_alloc ad = { .len = n, .fd_flags = O_RDWR | O_CLOEXEC };
     if (ioctl(hfd, Q4_DMA_HEAP_IOCTL_ALLOC, &ad)) {
         fprintf(stderr, "dense pin: dma-heap alloc %zu MB: %s\n", n >> 20, strerror(errno));
         return NULL;
     }
     void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, (int) ad.fd, 0);
-    close((int) ad.fd);
-    return p == MAP_FAILED ? NULL : (unsigned char *) p;
+    if (p == MAP_FAILED) { close((int) ad.fd); return NULL; }
+    npu_mm_region(p, (int) ad.fd, n);
+    return (unsigned char *) p;
 }
 static void q4_dense_pin(qwen4_model *m, const char *main_path) {
     /* default on since 2026-12-23: short-prompt pp 27 -> 55 tok/s, decode
@@ -4459,7 +4461,8 @@ static int gdn_npu_setup(qwen4_model *m) {
     double su0 = su_t.tv_sec + su_t.tv_nsec * 1e-9;
     int n = 0;
     for (int il = 0; il < c->n_layer; il++) n += m->L[il].is_recr;
-    if (npu_gdn_init(n)) { fprintf(stderr, "npu gdn: DSP unavailable, staying on the CPU\n"); return 0; }
+    const int mm = q4_env_flag("FOLD8_NPU_MM", 0);   /* 1: dense prefill matmuls on the NPU (src/npu_mm.c) */
+    if (npu_gdn_init(n, mm ? npu_mm_arena() : 0)) { fprintf(stderr, "npu gdn: DSP unavailable, staying on the CPU\n"); return 0; }
     for (int il = 0; il < c->n_layer; il++) {
         q4_layer *L = &m->L[il];
         if (!L->is_recr) continue;
@@ -4472,6 +4475,7 @@ static int gdn_npu_setup(qwen4_model *m) {
     }
     fprintf(stderr, "npu gdn: DSP GDN prefill on for %d layers (T >= %d), setup %.0f ms\n", n, gdn_npu_mint(),
             ((clock_gettime(CLOCK_MONOTONIC, &su_t), su_t.tv_sec + su_t.tv_nsec * 1e-9) - su0) * 1e3);
+    if (mm) npu_mm_init();
     st = 1;
     return 1;
 }
@@ -7023,6 +7027,16 @@ static int matmul_sme(qwen4_model *m, uint32_t type, const void *w,
     return matmul_sme_x(m, type, w, n_in, n_out, A, idx, T, C, 0);
 }
 
+/* FOLD8_NPU_MM=1: large dense matrices on the NPU, from FOLD8_NPU_MM_MINT tokens */
+static int matmul_npu(qwen4_model *m, uint32_t type, const void *w, uint64_t n_in, uint64_t n_out,
+                      const float *A, const int *idx, int T, float *C) {
+    static int mint = -1;
+    if (mint < 0) mint = q4_env_flag("FOLD8_NPU_MM", 0) ? q4_env_int("FOLD8_NPU_MM_MINT", 64) : 0;
+    if (!mint || T < mint || q4_in_verify || n_in * n_out < 512u << 10 || n_in > 8192 || n_out > 12288) return 0;
+    if (!gdn_npu_on() || !gdn_npu_setup(m)) return 0;
+    return npu_mm_run(m->pool, type, w, (int)n_in, (int)n_out, A, idx, T, C);
+}
+
 static void matmul(qwen4_model *m, uint32_t type, const void *w,
                    uint64_t n_in, uint64_t n_out,
                    const float *A, const int *idx, int T, float *C) {
@@ -7077,7 +7091,8 @@ static void matmul(qwen4_model *m, uint32_t type, const void *w,
         struct timespec h0, h1;
         int hprof = pf_on() && type < 32;
         if (hprof) clock_gettime(CLOCK_MONOTONIC, &h0);
-        if (matmul_sme(m, type, w, n_in, n_out, A, idx, T, C) ||
+        if (matmul_npu(m, type, w, n_in, n_out, A, idx, T, C) ||
+            matmul_sme(m, type, w, n_in, n_out, A, idx, T, C) ||
             matmul_int16(m, type, w, n_in, n_out, A, idx, T, C)) {
             if (hprof) {
                 clock_gettime(CLOCK_MONOTONIC, &h1);
