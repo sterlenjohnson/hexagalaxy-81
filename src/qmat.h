@@ -1,5 +1,6 @@
 #pragma once
 #include "pool.h"
+#include <stddef.h>
 #include <stdint.h>
 
 /* Q8_0: 34-byte blocks = fp16 scale + 32 int8 values */
