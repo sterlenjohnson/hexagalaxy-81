@@ -4,19 +4,20 @@
 #
 #   write  four texts x 128 positions, one decode step per position
 #   read   the same texts, a fresh batched prefill for every 8th position from 16 on
-#   deep   a 1200-token prefill, then 40 decode steps (does reading leave a good state?)
+#   deep   a 1200-token prefill, then 24 decode steps (does reading leave a good state?)
+#   far    106 steps after 3780 tokens (sparse attention)
 #
 # Limit for a new default: KL at most 0.02 in every row. (The defaults of 2026-12-28 score write
 # 0.0226, read 0.0062, deep 0.0095: "write" is already over and must not get worse.) Exact routing unless the arm sets
-# FOLD8_ROUTE_SWAP itself. PARTS="write read deep" selects parts. KEEP=1 keeps the dumps.
+# FOLD8_ROUTE_SWAP itself. PARTS="write read deep far" selects parts. KEEP=1 keeps the dumps.
 cd "$(dirname "$0")/.." || exit 1
 B=${FOLD8_BIN:-./fold8}; O=tools/out/quality; D=${MODELS:-$HOME/models}/qwen4; mkdir -p "$O"
 M=$D/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf; E=$D/Qwen4-35B-A3B-engram-IQ4_NL.gguf
-F32=(FOLD8_Q8_SDOT=0 FOLD8_KQ8_SDOT=0 FOLD8_IQ1_INT8=0 FOLD8_BF16_DOT=0 FOLD8_ATTN_SPLIT=0 FOLD8_SME=0 FOLD8_NPU_GDN=0)
-ec=${EC:-$(awk '/MemAvailable/{m=int($2/1024)-2400; print m<512?512:m>2048?2048:m}' /proc/meminfo)}   # speed only
+F32=(FOLD8_Q8_SDOT=0 FOLD8_KQ8_SDOT=0 FOLD8_IQ1_INT8=0 FOLD8_BF16_DOT=0 FOLD8_ATTN_SPLIT=0 FOLD8_SME=0 FOLD8_SME_ATTN=0 FOLD8_NPU_GDN=0)
+ec=${EC:-$(awk '/MemAvailable/{m=int($2/1024)-2400; if (m < 512) m = 512; if (m > 2048) m = 2048; print m}' /proc/meminfo)}   # speed only
 BASE=(FOLD8_HOT_EXPERTS=0 FOLD8_ROUTE_SWAP=-1 FOLD8_EXPERT_CACHE_MB="$ec" FOLD8_DENSE_PIN="${PIN:-0}")
-PARTS=${PARTS:-write read deep}; TEXTS="prose code chat world"
-[ $# -ge 1 ] || { sed -n 2,13p "$0"; exit 1; }
+PARTS=${PARTS:-write read deep far}; TEXTS="prose code chat world"
+[ $# -ge 1 ] || { sed -n 2,14p "$0"; exit 1; }
 tag=$1; shift; arm=("$@")
 [ "$tag" = --ref ] && { tag=ref; arm=("${F32[@]}"); }
 
@@ -25,8 +26,8 @@ dump() {
     local f=$1 t=$2 i a; shift 2
     for ((i = 0; i < 40; i++)); do a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo); [ "$a" -ge "${NEED:-2300}" ] && break; sleep 3; done
     [ "$a" -ge "${NEED:-2300}" ] || { echo "not enough memory: $a MB"; exit 2; }
-    env "${BASE[@]}" "${arm[@]}" "$@" bash tools/memguard.sh timeout 1500 "$B" -m "$M" --engram "$E" --raw \
-        --prompt-file "tools/texts/$t.txt" -n 1 -c 2048 --tf-logits "$f" 2> "$O/$tag.err" > /dev/null ||
+    env "${BASE[@]}" "${arm[@]}" "$@" bash tools/memguard.sh timeout 2400 "$B" -m "$M" --engram "$E" --raw \
+        --prompt-file "tools/texts/$t.txt" -n 1 -c "$ctx" --tf-logits "$f" 2> "$O/$tag.err" > /dev/null ||
         { echo "$tag $t failed:"; tail -3 "$O/$tag.err"; exit 1; }
 }
 # score PART "METRIC ARGS" FILE...
@@ -42,10 +43,12 @@ score() {
     done
 }
 for p in $PARTS; do
+    ctx=2048
     case $p in
     write) args=""; ts=$TEXTS; ev=(FOLD8_TF_LEN=129) ;;
     read)  args="--from 16 --stride 8"; ts=$TEXTS; ev=(FOLD8_TF_LEN=129 FOLD8_TF_PREFILL=1 FOLD8_TF_FROM=16 FOLD8_TF_STRIDE=8) ;;
     deep)  args="--from 1200"; ts=long; ev=(FOLD8_TF_LEN=1241 FOLD8_TF_FROM=1200) ;;
+    far)   args="--from 3780"; ts=far; ctx=4096; ev=(FOLD8_TF_LEN=3887 FOLD8_TF_FROM=3780) ;;
     *) echo "unknown part $p"; exit 1 ;;
     esac
     for t in $ts; do

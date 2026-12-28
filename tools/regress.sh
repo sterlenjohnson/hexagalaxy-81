@@ -43,8 +43,10 @@ run qwen4-plain 2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 10
 run qwen4-long  2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
 run qwen4-npu   2300 "$Q4" "${SMALL[@]}" -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
 run dory        3300 "$DO" -- -c 1024 -n 48 -p "$CODE"
-run gemma-e4b   4300 "$G4" -- -c 1024 -n 48 -p "$CODE"
-run gemma-long  4300 "$G4" -- -c 2048 -n 24 -p "$LONG"
+# free memory picks the draft length, and batches of another size can flip a near-tie word: fix both
+GD=(GEMMA_DRAFT=4 GEMMA_PMIN=0.8)
+run gemma-e4b   4300 "$G4" "${GD[@]}" -- -c 1024 -n 48 -p "$CODE"
+run gemma-long  4300 "$G4" "${GD[@]}" -- -c 2048 -n 24 -p "$LONG"
 run inkling     4300 "$I2" -- -c 1024 -n 48 -p "$CODE"
 # speculation must not change the text
 if [ -s "$OUT/qwen4-cpu.txt" ] && [ -s "$OUT/qwen4-plain.txt" ] && [ ${#WANT[@]} -eq 0 ]; then

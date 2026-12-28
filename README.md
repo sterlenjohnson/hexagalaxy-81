@@ -76,6 +76,7 @@ differ from the table above, the table is newer.
 - [Engine design, device notes, and TL;DR](docs/design.md)
 - [Validation and benchmarks](docs/validation-benchmarks.md)
 - [Testing](docs/testing.md)
+- [Long prompts](docs/long-prompts.md)
 - [Optimization log: 2026-12-17 to 2026-12-19](docs/optimization-2026-12-17-19.md)
 - [Optimization log: 2026-12-20 to 2026-12-22](docs/optimization-2026-12-20-22.md)
 - [Hexagon NPU and FastRPC](docs/hexagon.md)

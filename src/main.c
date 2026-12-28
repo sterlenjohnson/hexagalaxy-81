@@ -783,7 +783,7 @@ static int run_qwen4(const opts *o) {
         int tl = q4_env_int_main("FOLD8_TF_LEN", 0), stride = tf_prefill ? q4_env_int_main("FOLD8_TF_STRIDE", 1) : 1;
         if (tl > 0 && tl < len) len = tl;
         if (stride < 1) stride = 1;
-        if (from < 0 || from >= len) from = 0;
+        if (from < 0 || from >= len) { fprintf(stderr, "FOLD8_TF_FROM=%d: the text has %d tokens\n", from, len); return 1; }
         char idp[1024]; snprintf(idp, sizeof idp, "%s.ids", o->tf_logits);
         FILE *fi = fopen(idp, "w");
         if (fi) { for (int i = 0; i < len; i++) fprintf(fi, "%d ", ids[i]); fclose(fi); }

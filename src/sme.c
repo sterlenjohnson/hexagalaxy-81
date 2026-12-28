@@ -5,6 +5,7 @@
 #include <arm_sme.h>
 #include <math.h>
 #include <string.h>
+#include <string.h>
 #include <sys/auxv.h>
 
 #ifndef HWCAP2_SME
@@ -226,5 +227,160 @@ void sme_gemm_panel_f32(const float *ap, int T, int K, const float *wp, int nrow
         if (nrows > SME_TB) SME_STORE_TILE_F32(1, 0, 1);
         SME_STORE_TILE_F32(2, 1, 0);
         if (nrows > SME_TB) SME_STORE_TILE_F32(3, 1, 1);
+    }
+}
+
+/* ---- prefill attention (see sme.h) ---- */
+#define SA_NEG (-1e30f)
+
+void sme_attn_pack_k(const float *const rows[SA_PAN], int hd, uint16_t *kp, float *ks) {
+    float sc[SA_PAN];
+    for (int i = 0; i < SA_PAN; i++) {
+        ks[i] = 0; sc[i] = 0;
+        if (rows[i]) sc[i] = pow2_scale(rows[i], hd, &ks[i]);
+    }
+    for (int g = 0; g < 2; g++) pack16(rows + g * 16, sc + g * 16, hd, (uint32_t *)kp + (size_t)g * (hd / 2) * 16);
+}
+
+/* vp[hd/32][16 key pairs][32 dims][2]: the two keys of a pair interleaved */
+void sme_attn_pack_v(const float *const rows[SA_PAN], int hd, float vscale, uint16_t *vp) {
+    static const float zero[SA_HD];
+    for (int k = 0; k < SA_PAN; k += 2) {
+        const float *a = rows[k] ? rows[k] : zero, *b = rows[k + 1] ? rows[k + 1] : zero;
+        for (int d = 0; d < hd; d += 8) {
+            float16x8_t x = vcombine_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(a + d), vscale)),
+                                         vcvt_f16_f32(vmulq_n_f32(vld1q_f32(a + d + 4), vscale)));
+            float16x8_t y = vcombine_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(b + d), vscale)),
+                                         vcvt_f16_f32(vmulq_n_f32(vld1q_f32(b + d + 4), vscale)));
+            uint16_t *o = vp + ((size_t)(d / 32) * (SA_PAN / 2) + k / 2) * 64 + (d % 32) * 2;
+            vst1q_u16(o, vreinterpretq_u16_f16(vzip1q_f16(x, y)));
+            vst1q_u16(o + 8, vreinterpretq_u16_f16(vzip2q_f16(x, y)));
+        }
+    }
+}
+
+void sme_attn_begin(sme_attn_state *s, const float *const q[SA_ROWS], int hd) {
+    float sc[SA_ROWS];
+    for (int i = 0; i < SA_ROWS; i++) {
+        s->sa[i] = 0; sc[i] = 0; s->mx[i] = SA_NEG; s->sum[i] = 0;
+        if (q[i]) sc[i] = pow2_scale(q[i], hd, &s->sa[i]);
+    }
+    for (int g = 0; g < 2; g++) pack16(q + g * 16, sc + g * 16, hd, (uint32_t *)s->q + (size_t)g * (hd / 2) * 16);
+    memset(s->acc, 0, sizeof(s->acc));
+}
+
+/* exp for x <= 0, same polynomial as vexpf4 in qwen4.c */
+static inline svfloat32_t sa_exp(svfloat32_t x) __arm_streaming {
+    const svbool_t p = svptrue_b32();
+    x = svmax_n_f32_x(p, x, -87.3f);
+    svfloat32_t n = svrintn_f32_x(p, svmul_n_f32_x(p, x, 1.44269504088896341f));
+    svfloat32_t r = svmls_n_f32_x(p, x, n, 0.693359375f);
+    r = svmls_n_f32_x(p, r, n, -2.12194440e-4f);
+    svfloat32_t y = svdup_f32(1.0f / 720.0f);
+    y = svmla_f32_x(p, svdup_f32(1.0f / 120.0f), y, r);
+    y = svmla_f32_x(p, svdup_f32(1.0f / 24.0f), y, r);
+    y = svmla_f32_x(p, svdup_f32(1.0f / 6.0f), y, r);
+    y = svmla_f32_x(p, svdup_f32(0.5f), y, r);
+    y = svmla_f32_x(p, svdup_f32(1.0f), y, r);
+    y = svmla_f32_x(p, svdup_f32(1.0f), y, r);
+    return svscale_f32_x(p, y, svcvt_s32_f32_x(p, n));
+}
+
+__arm_locally_streaming __arm_new("za")
+void sme_attn_chunk(sme_attn_state *s, int hd, const uint16_t *kp, const float *ks, const uint16_t *vp,
+                    const int *pan, int np, const uint8_t *mask, float scale, float vinv) {
+    float S[SA_CHUNK * SA_PAN * SA_ROWS] __attribute__((aligned(64)));
+    float16_t P[SA_CHUNK * SA_PAN * SA_ROWS] __attribute__((aligned(64)));   /* [pair][32 rows][2] */
+    const svbool_t p = svptrue_b32(), ph = svptrue_b16();
+    const size_t kh = (size_t)hd / 2, pe = SA_PANEL_ELEMS(hd);
+    const float16_t *q0 = (const float16_t *)s->q, *q1 = q0 + kh * 32;
+    const svfloat32_t sa0 = svmul_n_f32_x(p, svld1_f32(p, s->sa), scale), sa1 = svmul_n_f32_x(p, svld1_f32(p, s->sa + 16), scale);
+    const svfloat32_t neg = svdup_f32(SA_NEG);
+    const svbool_t lo = svwhilelt_b32(0, 8), hi = svnot_b_z(p, lo), none = svpfalse_b();
+    svfloat32_t m0 = svld1_f32(p, s->mx), m1 = svld1_f32(p, s->mx + 16);
+    const svfloat32_t o0 = m0, o1 = m1;
+
+    /* scores */
+    for (int i = 0; i < np; i++) {
+        const float16_t *k0 = (const float16_t *)kp + (size_t)pan[i] * pe, *k1 = k0 + kh * 32;
+        const float *sk = ks + (size_t)pan[i] * SA_PAN;
+        svzero_za();
+        for (size_t j = 0; j < kh; j++) {
+            svfloat16_t a0 = svld1_f16(ph, q0 + j * 32), a1 = svld1_f16(ph, q1 + j * 32);
+            svfloat16_t b0 = svld1_f16(ph, k0 + j * 32), b1 = svld1_f16(ph, k1 + j * 32);
+            svmopa_za32_f16_m(0, ph, ph, a0, b0);
+            svmopa_za32_f16_m(1, ph, ph, a0, b1);
+            svmopa_za32_f16_m(2, ph, ph, a1, b0);
+            svmopa_za32_f16_m(3, ph, ph, a1, b1);
+        }
+#define SA_KEY(TA, TB, K0)                                                                       \
+        for (int k = 0; k < 16; k++) {                                                           \
+            int mk = mask[i * SA_PAN + (K0) + k];                                                \
+            float *d = S + ((size_t)i * SA_PAN + (K0) + k) * SA_ROWS;                            \
+            svbool_t c0 = (mk & 3) == 3 ? p : (mk & 1) ? lo : (mk & 2) ? hi : none;              \
+            svbool_t c1 = (mk >> 2) == 3 ? p : (mk & 4) ? lo : (mk & 8) ? hi : none;             \
+            svfloat32_t v0 = svread_ver_za32_f32_m(neg, p, TA, k);                               \
+            svfloat32_t v1 = svread_ver_za32_f32_m(neg, p, TB, k);                               \
+            v0 = svsel_f32(c0, svmul_n_f32_x(p, svmul_f32_x(p, v0, sa0), sk[(K0) + k]), neg);    \
+            v1 = svsel_f32(c1, svmul_n_f32_x(p, svmul_f32_x(p, v1, sa1), sk[(K0) + k]), neg);    \
+            m0 = svmax_f32_x(p, m0, v0); m1 = svmax_f32_x(p, m1, v1);                            \
+            svst1_f32(p, d, v0); svst1_f32(p, d + 16, v1);                                       \
+        }
+        SA_KEY(0, 2, 0)
+        SA_KEY(1, 3, 16)
+#undef SA_KEY
+    }
+    svst1_f32(p, s->mx, m0); svst1_f32(p, s->mx + 16, m1);
+
+    /* weights relative to the new maximum; what is already summed is rescaled */
+    const svfloat32_t f0 = sa_exp(svsub_f32_x(p, o0, m0)), f1 = sa_exp(svsub_f32_x(p, o1, m1));
+    svfloat32_t l0 = svmul_f32_x(p, svld1_f32(p, s->sum), f0), l1 = svmul_f32_x(p, svld1_f32(p, s->sum + 16), f1);
+    const svfloat32_t cut = svdup_f32(SA_NEG * 0.5f), z = svdup_f32(0);
+#define SA_W(X, M) svsel_f32(svcmpgt_f32(p, X, cut), sa_exp(svsub_f32_x(p, X, M)), z)
+    for (int k = 0; k < np * SA_PAN; k += 2) {
+        const float *d = S + (size_t)k * SA_ROWS;
+        svfloat32_t a = svld1_f32(p, d), b = svld1_f32(p, d + 32);
+        svfloat32_t ea = SA_W(a, m0), eb = SA_W(b, m0);
+        l0 = svadd_f32_x(p, l0, svadd_f32_x(p, ea, eb));
+        svst1_f16(ph, P + (size_t)k * SA_ROWS,
+                  svcvtnt_f16_f32_m(svcvt_f16_f32_x(p, svmul_n_f32_x(p, ea, 8192.0f)), p, svmul_n_f32_x(p, eb, 8192.0f)));
+        a = svld1_f32(p, d + 16); b = svld1_f32(p, d + 48);
+        ea = SA_W(a, m1); eb = SA_W(b, m1);
+        l1 = svadd_f32_x(p, l1, svadd_f32_x(p, ea, eb));
+        svst1_f16(ph, P + (size_t)k * SA_ROWS + 32,
+                  svcvtnt_f16_f32_m(svcvt_f16_f32_x(p, svmul_n_f32_x(p, ea, 8192.0f)), p, svmul_n_f32_x(p, eb, 8192.0f)));
+    }
+#undef SA_W
+    svst1_f32(p, s->sum, l0); svst1_f32(p, s->sum + 16, l1);
+    float f[SA_ROWS];
+    svst1_f32(p, f, f0); svst1_f32(p, f + 16, f1);
+
+    /* weighted values, 32 dimensions at a time */
+    const float back = vinv / 8192.0f;
+    for (int g = 0; g < hd / 32; g++) {
+        svzero_za();
+        for (int i = 0; i < np; i++) {
+            const float16_t *v = (const float16_t *)vp + (size_t)pan[i] * pe + (size_t)g * (SA_PAN / 2) * 64;
+            const float16_t *w = P + (size_t)i * SA_PAN * SA_ROWS;
+            for (int k = 0; k < SA_PAN / 2; k++) {
+                svfloat16_t a0 = svld1_f16(ph, w + (size_t)k * 64), a1 = svld1_f16(ph, w + (size_t)k * 64 + 32);
+                svfloat16_t b0 = svld1_f16(ph, v + (size_t)k * 64), b1 = svld1_f16(ph, v + (size_t)k * 64 + 32);
+                svmopa_za32_f16_m(0, ph, ph, a0, b0);
+                svmopa_za32_f16_m(1, ph, ph, a0, b1);
+                svmopa_za32_f16_m(2, ph, ph, a1, b0);
+                svmopa_za32_f16_m(3, ph, ph, a1, b1);
+            }
+        }
+#define SA_OUT(TA, TB, R0)                                                                       \
+        for (int r = 0; r < 16; r++) {                                                           \
+            float *o = s->acc + (size_t)((R0) + r) * hd + g * 32;                                \
+            svfloat32_t x0 = svmul_n_f32_x(p, svread_hor_za32_f32_m(z, p, TA, r), back);         \
+            svfloat32_t x1 = svmul_n_f32_x(p, svread_hor_za32_f32_m(z, p, TB, r), back);         \
+            svst1_f32(p, o, svmla_n_f32_x(p, x0, svld1_f32(p, o), f[(R0) + r]));                 \
+            svst1_f32(p, o + 16, svmla_n_f32_x(p, x1, svld1_f32(p, o + 16), f[(R0) + r]));       \
+        }
+        SA_OUT(0, 1, 0)
+        SA_OUT(2, 3, 16)
+#undef SA_OUT
     }
 }

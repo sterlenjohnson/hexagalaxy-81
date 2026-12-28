@@ -228,6 +228,18 @@ void npu_gdn_store(npu_gdn_layer *L, float *S, float *conv) {
     }
 }
 
+static uint8_t *g_saved;
+void npu_gdn_save(npu_gdn_layer *L) {
+    if (!g_saved && !(g_saved = malloc(LY_CW))) return;
+    flush_range(L->blk, LY_CW);   /* drop host lines: the DSP wrote the block */
+    memcpy(g_saved, L->blk, LY_CW);
+}
+void npu_gdn_undo(npu_gdn_layer *L) {
+    if (!g_saved) abort();
+    memcpy(L->blk, g_saved, LY_CW);
+    flush_range(L->blk, LY_CW);
+}
+
 void npu_gdn_bufs(npu_gdn_io *io) {
     dn_meta *mt = (dn_meta *)(G.st + ST_META);
     io->qkv16 = (uint16_t *)(G.st + ST_QKV);
@@ -239,6 +251,11 @@ void npu_gdn_bufs(npu_gdn_io *io) {
 
 int npu_gdn_run(npu_gdn_layer *L, int B) {
     if (!G.up || !L || B < 1 || B > NPU_GDN_MAXB) return -1;
+    {   /* FOLD8_NPU_FAIL_AT=<n>: test the CPU takeover, job n fails with a half-written state */
+        static long at = -1, n;
+        if (at < 0) { const char *e = getenv("FOLD8_NPU_FAIL_AT"); at = e ? atol(e) : 0; }
+        if (at > 0 && ++n == at) { memset(L->blk, 0x5a, LY_CW / 2); return -1; }
+    }
     dn_meta *mt = (dn_meta *)(G.st + ST_META);
     memcpy(mt->la_norm, L->norm_w, sizeof mt->la_norm);
     if (G.mbox) {

@@ -2,7 +2,7 @@
 # ab.sh: paired speed test of two arms, alternating AB BA AB..., with cooldown and memory gate.
 #
 #   tools/ab.sh -t TAG -p PROMPT_FILE -n TOKENS -c CTX [-r PAIRS=3] [-m MODEL] A_ENV -- B_ENV [-- EXTRA_ARGS]
-#   A_BIN / B_BIN choose the binaries (default ./fold8; keep them inside the repo).
+#   A_BIN / B_BIN choose the binaries (default ./fold8); copies are used.
 #   COOL=45000    start at or below this sys-therm-0 value (milli-C) ...
 #   COOL_MAX=240  ... or after this many seconds; both runs of a pair must start within 2 C
 #   NEED=4300     MB that must be free;  MEM_MIN as in memguard.sh
@@ -18,6 +18,8 @@ shift $((OPTIND - 1)); a=(); b=(); x=(); k=0
 for v in "$@"; do if [ "$v" = -- ]; then k=$((k + 1)); elif [ $k = 0 ]; then a+=("$v"); elif [ $k = 1 ]; then b+=("$v"); else x+=("$v"); fi; done
 [[ $M == *Qwen4* ]] && x+=(--engram "$D/Qwen4-35B-A3B-engram-IQ4_NL.gguf")
 O=tools/out/ab; mkdir -p $O; L=$O/$T.log
+cp "${A_BIN:-./fold8}" $O/$T.A.bin && cp "${B_BIN:-./fold8}" $O/$T.B.bin || exit 1   # rebuilding meanwhile is safe
+trap 'rm -f $O/$T.?.bin' EXIT
 zone() { for z in /sys/class/thermal/thermal_zone*; do [ "$(cat $z/type 2>/dev/null)" = "$1" ] && { echo $z/temp; return; }; done; }
 S=$(zone sys-therm-0); skin() { cat "$S"; }
 mem() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
@@ -26,12 +28,13 @@ say() { echo "$*" | tee -a $L; }
 # one ARM(A|B): sets PP TG ST CS OK
 one() {
     local bin ev i m
-    if [ $1 = A ]; then bin=${A_BIN:-./fold8}; ev=("${a[@]}"); else bin=${B_BIN:-./fold8}; ev=("${b[@]}"); fi
+    if [ $1 = A ]; then bin=$O/$T.A.bin; ev=("${a[@]}"); else bin=$O/$T.B.bin; ev=("${b[@]}"); fi
     for ((i = 0; i < ${COOL_MAX:-240}; i += 5)); do [ "$(skin)" -le "${COOL:-45000}" ] && break; sleep 5; done
     for ((m = 0; m < 120; m += 5)); do [ "$(mem)" -ge "${NEED:-4300}" ] && break; sleep 5; done
     ST=$(skin); CS=$(cpus); OK=1; m=$(mem)
     [ "$m" -ge "${NEED:-4300}" ] || { say "$1 not enough memory: $m MB"; OK=0; return; }
-    env FOLD8_HOT_EXPERTS=0 FOLD8_ROUTE_SWAP=-1 "${ev[@]}" bash tools/memguard.sh timeout 900 "$bin" -m "$M" --prompt-file "$P" -n "$N" -c "$C" --temp 0 "${x[@]}" > $O/$T.$1.txt 2> $O/$T.$1.err || OK=0
+    env FOLD8_HOT_EXPERTS=0 FOLD8_ROUTE_SWAP=-1 "${ev[@]}" bash tools/memguard.sh timeout 900 "$bin" -m "$M" --prompt-file "$P" -n "$N" -c "$C" --temp 0 "${x[@]}" > $O/$T.$1.txt 2> $O/$T.$1.err; rc=$?
+    [ $rc = 0 ] || { OK=0; cp $O/$T.$1.err "$O/$T.$1.failed.$(date +%H%M%S)"; say "$1 exit code $rc: $(grep -v "^memguard\|^$" $O/$T.$1.err | tail -1 | cut -c1-160)"; }
     PP=$(awk '/^prefill/{for(i=1;i<=NF;i++) if($i=="tok/s") print $(i-1)}' $O/$T.$1.err | tail -1)
     TG=$(awk '/^decode/{for(i=1;i<=NF;i++) if($i=="tok/s") print $(i-1)}' $O/$T.$1.err | tail -1)
     [ -n "$PP" ] || OK=0

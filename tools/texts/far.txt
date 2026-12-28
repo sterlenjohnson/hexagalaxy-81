@@ -1,0 +1,217 @@
+# Engine design and device notes
+
+A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra (`SM-F976U`,
+`canoe`, Hexagon v81), plus a working no-root FastRPC/HAL proof of execution on
+the Hexagon CDSP.
+
+The engine runs on the ARM64 CPU today, with optional Adreno GPU (`--gpu`) and
+Hexagon NPU (`--npu`) offload. All three compute engines can run in a single
+inference: CPU orchestrates and handles the types neither accelerator supports
+(IQ2_XXS/IQ2_XS experts, norms, glue), the GPU runs attention/SSM/router/output
+head, and the NPU runs IQ1_S routed-expert dots via FastRPC. The offloads are
+correct but, as measured below, the NPU and the GPU expert cache are each
+slower than the CPU for these small per-token dots because of dispatch
+overhead; the GPU attention/head offload is the one that clearly helps.
+
+Nothing from QNN is used in the engine. No llama.cpp source/library is linked
+into `fold8`; llama.cpp is used only as an external reference implementation for
+tokenizer/logit validation and as documentation for the FastRPC/HTP interface.
+
+Research docs: `docs/quant-hardware.md` (chip research, measured EL0 ISA
+reachability, native-format findings) and `docs/kernel-hw-map.md` (every
+tensor kernel mapped to the hardware that can run it faster). Probes:
+`tools/isa/`, `tools/gpu/gpu_ext_probe.c`, `tools/gpu/fp16_probe.c`.
+Kernel-fast-path status (2026-12-17): BF16 `bfdot` PLE dots **default ON**
+(9x kernel, logits-gated); vectorized IQ1_S/IQ2 dequant **default ON**
+(bit-identical, prefill +41% / decode +19% same-session); int8-SDOT expert
+path implemented at 14.45x kernel, **gated off** (`FOLD8_IQ1_INT8=1`)
+pending a clean model-level re-gate; GPU fp16 rewrite **closed** (driver
+promotes half to float: 0.99x rate ratio); Q8_0 SDOT matvecs (`qmat`
+`vdotq` path, hc_inject/ssm_beta) **default ON** (`FOLD8_Q8_SDOT=0` to
+restore; logits cos 0.99998 vs f32, top-10 and n=16 text identical);
+Q4_K/Q5_K x Q8_K int8-SDOT dots (`FOLD8_KQ8_SDOT=1`, head 1.8 -> 30 GMAC/s,
+17 GB/s effective, decode 2.3-2.5x) **gated off** pending fidelity: cosine
+0.99912 misses the 0.9999 gate although top-10/text pass - int16 hi/lo
+activations are the documented next step. Pool worker spin is futex-based
+**default ON** (`FOLD8_POOL_FUTEX=0` restores yield-spin; decode +14%).
+
+---
+
+## TL;DR
+
+- **Working artifact:** `~/fold8-engine/fold8`, built with Termux clang for
+  ARM64 (`-O3 -march=armv8.2-a+fp16+dotprod+i8mm`), warning-free.
+- **Qwen4 real model:** loads and runs the real two-file model:
+  - main: `~/models/qwen4/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf` (`9,752,076,384` bytes)
+  - Engram sidecar: `~/models/qwen4/Qwen4-35B-A3B-engram-IQ4_NL.gguf` (`11,520,258,240` bytes)
+- **Real-model validation:** greedy/chat output is coherent and logits match the
+  llama.cpp reference closely (`cosine = 0.997487`, same top-1 token, 5/5 top-5,
+  9/10 top-10 on the compared sequence).
+- **Measured CPU performance (real two-file model):**
+  - Current shipped default (`-t 4`, pp 8 / tg 4, expert cache 512 MB,
+    Q8-SDOT on): decode ~`0.44 tok/s` (~2.3 s/fwd), RSS ~`2095 MB`
+  - With `FOLD8_KQ8_SDOT=1` (Q4_K/Q5_K int8-SDOT, fidelity caveat above):
+    decode `0.93-1.20 tok/s`, ~`1.0 s/fwd`, MoE/UFS now 89% of the forward
+  - `-t 6` measured best in the thread sweep (decode `0.65` vs `0.50` at
+    `-t 4`, same session) - pending a confirmation repeat before the
+    default thread count changes
+  - Prefill wall time is noise-dominated in this harness (same config
+    8.9-14.0 s across a session); decode and per-site tables are the
+    verdict criteria. See the Step 5 section for the full A/B record.
+- **Hexagon/FastRPC:** direct `/dev/fastrpc-cdsp` is still denied in Termux, but
+  unsigned-PD FastRPC via the AIDL HAL works without root by keeping private
+  copies of the vendor FastRPC/HAL libs and leaving `/vendor/lib64` off
+  `LD_LIBRARY_PATH`.
+- **GPU (Adreno 840):** also usable without root through OpenCL 3.0 using
+  app-private copies of the vendor graphics libraries. Custom fp32 GEMV and int8
+  dot-product kernels were compiled at runtime, executed on the GPU, and
+  validated against CPU results.
+- **Custom HTP skeleton proof:** a hand-written, unsigned Hexagon v79 skeleton
+  loads and executes a real buffer-in/buffer-out method on the v81 CDSP:
+  `invoke rc=0x0`, checksum `-7 == -7`, `close rc=0x0`.
+- **DSP capability query:** raw values from `remote_handle_control(DSPRPC_GET_DSP_INFO)`:
+  `UNSIGNED_PD_SUPPORT=1`, `HVX_SUPPORT_128B=8`, `VTCM_PAGE=8388608`,
+  `VTCM_COUNT=1`, `ARCH_VER=0x8081` (v81), `HMX_SUPPORT_DEPTH=0`,
+  `HMX_SUPPORT_SPATIAL=0`, `DSP_IMAGE_CONFIG=1` (compute). Capability queries
+  returning 0 for HMX do not by themselves prove hardware absence.
+- **Not delivered:** a full Qwen4 HTP/HVX/HMX inference backend. That remains the
+  main unfinished piece and is documented under Limitations.
+
+---
+
+## Device / environment
+
+Probed on the target unit:
+
+- Model: `SM-F976U`, platform `canoe`, device `q8q`
+- Android userspace 17 (SDK 37), kernel
+  `6.12.58-android16-6-pd9efb97-abogkiF976USQS4AZK5-4k`
+- Boot state: `verifiedbootstate=green`, `ro.boot.flash.locked=1`,
+  `ro.oem_unlock_supported=0`; no root
+- RAM: `MemTotal = 11,351,448 kB` (~11.35 GB), swap visible (`12287 MB`)
+- 8 CPUs visible; CPU features include `asimddp sve sve2 svei8mm i8mm bf16 sme`
+- Termux clang `21.1.8` (`aarch64-unknown-linux-android24`)
+- Hexagon SDK `6.7.0.0` extracted selectively under
+  `~/hexsdk/6.7.0.0` (headers, FastRPC headers, QURT include, v79 target libs,
+  `qaic` binary). Sizeable archive retained at `~/hexsdk.tar.xz`.
+- Termux clang accepts Hexagon targets only through `hexagonv79`; `-mv81` and
+  `-mhmx` are rejected by this clang. No native ARM64 `qaic` exists here, and
+  the x86 QEMU user-mode route was abandoned after confirming the target is ARM
+  (and Termux package mirrors were unreachable anyway).
+
+---
+
+## Engine design
+
+Source layout under `~/fold8-engine`:
+
+- `src/gguf.c`, `src/gguf.h` — GGUF parser, metadata and tensor table; multi-shard
+  support
+- `src/pool.c`, `src/pool.h` — small C worker pool
+- `src/tok.c`, `src/tok.h` — tokenizer
+- `src/qmat.c`, `src/qmat.h` — quantization/dequantization and generic compute
+- `src/quant.c`, `src/quant.h` — quant block definitions/helpers
+- `src/model.c`, `src/model.h` — Qwen3 (Q8_0 prototype) model path
+- `src/qwen4.c`, `src/qwen4.h` — Qwen4 architecture, MoE, Engram/PLE, validation
+- `src/main.c` — CLI, chat template, generation, benchmarking, dump paths
+- `tools/q4_ref.cpp` — external llama.cpp-based reference evaluator (not linked
+  into the engine)
+- `tools/htp/` — hand-written FastRPC skeleton proof and host test
+
+Build is a plain `Makefile` using native clang with
+`-O3 -march=armv8.2-a+fp16+dotprod+i8mm ... -pthread -Isrc -Wall -Wextra`.
+
+### Qwen3 prototype
+
+The engine originally brought up on `Qwen3-0.6B-Q8_0.gguf`. That path is retained
+for quick sanity checks only. The Qwen3 model is a prototype and is not
+comparable to the target 1.4-bit-ish Qwen4-35B-A3B model.
+
+Earlier Qwen3 validation: clean under ASan/UBSan, tokenizer 13/13, top logits
+close to reference, coherent chat responses. Measured numbers from that
+prototype:
+
+- `-t 4`: pp128 `362 tok/s`, tg64 `62.83 tok/s`
+- `-t 8`: pp128 `525.9 tok/s`, tg64 `60.33 tok/s`
+
+### Qwen4 implementation
+
+Key metadata recognized/validated from the real two-file GGUF:
+
+- `qwen4exp`, 40 base layers plus an MTP block at index 40
+  (`block_count=41`, `nextn_predict_layers=1`; MTP block is not used for normal
+  generation here)
+- embedding width `2048`, 16 attention heads, 2 KV heads, head dim `256`
+- full-attention layers `3, 7, 11, ... 39`; other layers use the linear/GDN path
+- RoPE sections `[11, 11, 10, 0]`, RoPE dim 64, theta `1e7`
+- RMS norm eps `1e-6`
+- MoE: 256 experts, top-8 routing, expert FF `512`, shared expert FF `512`,
+  router tensor `[2048, 256]` F32
+- Engram/PLE: PLE layer `[1]`, ngram 3, heads per ngram 8, PLE conv kernel 4,
+  PLE EOS `248044`; vocabulary `248320`; sidecar PLE table `[128, 160003584]`
+  `IQ4_NL`, Engram key `[2048, 8192]` BF16, value `[2048, 2048]` BF16
+- QSA sparse indexer dimensions 4 x 128, top-k 2048; dense causal GQA attention is
+  exact up to position 2050, the sparse indexer takes over past that (2026-12-25)
+- special tokens include `<|endoftext|>` 248044, `<|im_start|>` 248045,
+  `<|im_end|>` 248046, `<think>` 248068, `</think>` 248069
+
+Implemented paths include HC, GDN, dense causal GQA attention, MoE routing,
+PLE/Engram, output head, sampler, worker-pool dispatch, CLI/bench/dump-logits.
+
+Supported quantization/dequantization types in the generic path:
+
+`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `Q4_K`, `Q5_K`, `Q8_0`, `IQ4_NL`,
+`BF16`, `F16`.
+
+Design choice: keep direct naive generic kernels for low-bit types until
+real-model validation passes; avoid hand-specialized per-type optimized kernels
+before correctness is established. Qwen4 prefill now evaluates prompt tokens as
+a batch (weight rows are dequantized once and reused across tokens, causal
+attention covers the whole batch, MoE tokens are grouped by expert), with the
+original sequential per-token path kept for decode and as a fallback. The GDN
+state recurrence remains sequential over the batch.
+
+### Memory strategy
+
+The two model files are `9.75 GB + 11.52 GB = ~21.27 GiB` on disk, which exceeds
+the unit's ~11.35 GB physical RAM. They are loaded through memory mapping and
+rely on streaming/page cache rather than fully resident weights. This is a
+fundamental performance caveat: cold vs warm page cache and swap behavior can
+change timings substantially, and page-cache eviction cannot be controlled
+without root.
+
+Internal storage is UFS (`/data` on `/dev/block/dm-80`, 460 GB with ~82 GB
+free). A direct (`O_DIRECT`) sequential read of the main shard measured
+`1.4 GB/s` (256 MiB in `0.185 s`), so streaming weights from storage is viable
+but far slower than RAM; roughly half the 21.3 GiB working set cannot stay
+resident in 11.35 GB RAM.
+
+Qwen4 memory-tier policy (`FOLD8_Q4_POLICY=1`, default):
+
+- **Attention/SSM/HC-attention weights in RAM:** ~`1.52 GB` of attention-related
+  tensors plus the output head and PLE key/value/conv weights are prefetched
+  with `madvise(MADV_WILLNEED)` at load. The KV cache and recurrent state are
+  already anonymous RAM.
+- **PLE/Engram on SSD:** after each `per_layer_token_embd` row is dequantized,
+  its page is released with `madvise(MADV_DONTNEED)`. The 11.5 GB PLE table is
+  therefore treated as a streaming SSD table instead of polluting page cache.
+- **Experts:** the OS page cache keeps frequently routed ("hot") experts in RAM
+  and evicts cold ones back to SSD under pressure. An explicit hot/cold policy
+  is implemented (`FOLD8_Q4_EXPERT_DROP=1`, `FOLD8_Q4_HOT_HITS=<n>`): experts
+  used at least `n` times are kept, others are dropped after use. It is
+  **disabled by default** because short-run measurements showed a regression
+  ([details](#memory-policy-measurements)); OS LRU gave better results here.
+- **Explicit expert cache (`FOLD8_EXPERT_CACHE_MB=<n>`, default off):** a
+  byte-budgeted pool of resident copies of routed expert slices, keyed by
+  (layer, expert), eviction ranked by reuse (hit count dominates, recency
+  breaks ties) with a ghost history for admission. Misses are staged through
+  `async_io` (O_DIRECT when the filesystem allows, so the page cache is not
+  polluted), inserted, and computed from the staging buffer; hits compute
+  straight from RAM. The budget is a hard cap, so the expert footprint is an
+  explicitly managed working set instead of page-cache growth left to the OS
+  LRU under pressure. Wired into both the sequential decode and the batched
+  prefill MoE paths; the served bytes are copies of the same weights, so
+  output is unchanged. Exit stats report budget/held/peak/entries/hit_rate,
+  hits/misses/evictions, and async_io reads; with
+  `FOLD8_Q4_EXPERT_PREFETCH=1` the ghost history also drives prefetch
+  recommendations. A/B harness: `sh tools/ab_expert_cache.sh [

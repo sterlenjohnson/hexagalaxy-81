@@ -18,7 +18,7 @@
  * agree. FOLD8_QSA_SPARSE=0 keeps dense attention at any length.
  */
 #define QS_KP 4
-#define QS_RING 2048             /* raw rows kept per layer; >= batch cap + KP */
+#define QS_RING 4096             /* raw rows kept per layer; >= batch cap + KP */
 #define QS_CB 16                 /* blocks per chunk */
 #define QS_SUB 16                /* tokens per sub-batch */
 #define QS_SCB 1024              /* blocks per scoring task */
@@ -303,6 +303,149 @@ static FILE *qs_dump_f(void) {
     return f;
 }
 
+/* ---- prefill attention on SME (2026-12-28) ----
+ * The kept cells of neighbouring tokens overlap, so 32 tokens x 8 heads go
+ * through one 512-key chunk of packed keys and values at a time (it stays in
+ * the L2) instead of every token fetching its own 2048 rows. Panels of 32 keys
+ * that none of 4 tokens attends to are skipped. Dense causal attention is the
+ * same with every key up to the token's position. f16 operands, f32 sums.
+ * FOLD8_SME_ATTN=<min T> (default 32, 0 = off). */
+#define SA_TG 8                  /* tiles of 4 tokens per task */
+typedef struct {
+    qwen4_model *m; q4_layer *L;
+    int T, pos0, keys, np, mode;
+    const int *sel;              /* [T][topb] kept blocks, ascending; NULL = dense */
+    const float *q, *gate; float *out;
+    uint16_t *kp, *vp; float *ks, *vmax; sme_attn_state *st;
+    float vscale;
+    _Atomic int next;
+} sa_job;
+
+static int sa_on(const qwen4_model *m, int T) {
+    static int mt = -1;
+    if (mt < 0) mt = q4_env_int("FOLD8_SME_ATTN", 32);
+    int smt; uint32_t sty;
+    const q4_cfg *c = &m->c;
+    return mt > 0 && T >= mt && !q4_in_verify && c->n_head == 8 * c->n_head_kv && c->head_dim % 32 == 0 &&
+           c->head_dim <= SA_HD && sme_cfg(&smt, &sty);
+}
+
+static void sa_rows(sa_job *j, const uint8_t *cache, int kvh, int pan, float (*tmp)[SA_HD], const float **r) {
+    qwen4_model *m = j->m;
+    const size_t rb = m->kv_row_bytes, pstr = (size_t)m->c.n_head_kv * rb;
+    const uint8_t *base = cache + (size_t)j->L->full_slot * m->c.n_ctx * pstr + (size_t)kvh * rb;
+    for (int i = 0; i < SA_PAN; i++) {
+        int k = pan * SA_PAN + i;
+        const uint8_t *b = base + (size_t)k * pstr;
+        if (k >= j->keys) r[i] = NULL;
+        else if (m->kv_type == Q4_KV_F32) r[i] = (const float *)b;
+        else { q4_kv_dequant_vec(m->kv_type, b, tmp[i], m->c.head_dim); r[i] = tmp[i]; }
+    }
+}
+
+static void sa_group(sa_job *j, sme_attn_state *st, int g, int kvh) {
+    qwen4_model *m = j->m;
+    const int hd = m->c.head_dim, H = m->c.n_head, topb = m->idx_topb, t0 = g * SA_TG * 4;
+    const int nt = j->T - t0 < SA_TG * 4 ? j->T - t0 : SA_TG * 4, tiles = (nt + 3) / 4;
+    const size_t pe = SA_PANEL_ELEMS(hd);
+    const uint16_t *kp = j->kp + (size_t)kvh * j->np * pe, *vp = j->vp + (size_t)kvh * j->np * pe;
+    const float *ks = j->ks + (size_t)kvh * j->np * SA_PAN, scale = 1.0f / sqrtf((float)hd);
+    int cur[SA_TG * 4] = {0};
+    for (int i = 0; i < tiles; i++) {
+        const float *r[SA_ROWS];
+        for (int a = 0; a < SA_ROWS; a++)
+            r[a] = i * 4 + a / 8 < nt ? j->q + ((size_t)(t0 + i * 4 + a / 8) * H + kvh * 8 + a % 8) * hd : NULL;
+        sme_attn_begin(&st[i], r, hd);
+    }
+    for (int p0 = 0; p0 < j->np; p0 += SA_CHUNK) {
+        const int k0 = p0 * SA_PAN, k1 = k0 + SA_CHUNK * SA_PAN;
+        for (int i = 0; i < tiles; i++) {
+            uint8_t mk[SA_CHUNK * SA_PAN] = {0};
+            for (int a = 0; a < 4 && i * 4 + a < nt; a++) {
+                const int t = t0 + i * 4 + a, end = j->pos0 + t + 1;   /* cells 0..end-1 exist */
+                const uint8_t bit = (uint8_t)(1 << a);
+                int from = 0;
+                if (j->sel) {
+                    const int *sel = j->sel + (size_t)t * topb;
+                    int *c = &cur[i * 4 + a];
+                    for (; *c < topb && sel[*c] * QS_KP < k1; ++*c)
+                        for (int k = 0; k < QS_KP; k++) mk[sel[*c] * QS_KP + k - k0] |= bit;
+                    from = end / QS_KP * QS_KP;                        /* the incomplete tail */
+                }
+                for (int k = from > k0 ? from : k0; k < end && k < k1; k++) mk[k - k0] |= bit;
+            }
+            int pan[SA_CHUNK], n = 0;
+            for (int p = 0; p < SA_CHUNK && p0 + p < j->np; p++) {
+                if (!vmaxvq_u8(vorrq_u8(vld1q_u8(mk + p * SA_PAN), vld1q_u8(mk + p * SA_PAN + 16)))) continue;
+                if (n != p) memcpy(mk + n * SA_PAN, mk + p * SA_PAN, SA_PAN);
+                pan[n++] = p0 + p;
+            }
+            if (n) sme_attn_chunk(&st[i], hd, kp, ks, vp, pan, n, mk, scale, 1.0f / j->vscale);
+        }
+    }
+    for (int t = 0; t < nt; t++)
+        for (int a = 0; a < 8; a++) {
+            const sme_attn_state *s = &st[t / 4];
+            const int r = t % 4 * 8 + a;
+            const size_t o = ((size_t)(t0 + t) * H + kvh * 8 + a) * hd;
+            const float inv = 1.0f / s->sum[r];
+            for (int d = 0; d < hd; d += 4)
+                vst1q_f32(j->out + o + d, vmulq_f32(vmulq_n_f32(vld1q_f32(s->acc + (size_t)r * hd + d), inv),
+                                                    vsigmoid4(vld1q_f32(j->gate + o + d))));
+        }
+}
+
+static void sa_worker(void *arg, int tid, int nt, int n) {
+    (void)nt;
+    sa_job *j = (sa_job *)arg;
+    const int hd = j->m->c.head_dim, kv = j->m->c.n_head_kv;
+    const size_t pe = SA_PANEL_ELEMS(hd);
+    for (;;) {
+        int k = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (k >= n) break;
+        if (j->mode == 2) { sa_group(j, j->st + (size_t)tid * SA_TG, k / kv, k % kv); continue; }
+        const int h = k / j->np, p = k % j->np;
+        float tmp[SA_PAN][SA_HD]; const float *r[SA_PAN];
+        if (j->mode == 0) {
+            sa_rows(j, j->m->kv_k, h, p, tmp, r);
+            sme_attn_pack_k(r, hd, j->kp + (size_t)k * pe, j->ks + (size_t)k * SA_PAN);
+        }
+        sa_rows(j, j->m->kv_v, h, p, tmp, r);
+        if (j->mode == 0) {
+            float32x4_t x = vdupq_n_f32(0);
+            for (int i = 0; i < SA_PAN; i++) for (int d = 0; r[i] && d < hd; d += 4) x = vmaxq_f32(x, vabsq_f32(vld1q_f32(r[i] + d)));
+            j->vmax[k] = vmaxvq_f32(x);
+        } else sme_attn_pack_v(r, hd, j->vscale, j->vp + (size_t)k * pe);
+    }
+}
+
+static void sa_attention(qwen4_model *m, q4_layer *L, int pos0, int T, const int *sel,
+                         const float *q, const float *gate, float *out) {
+    static float *kb, *vb, *ks, *vm; static size_t kc, vc, sc, mc;
+    static sme_attn_state *st;
+    const int kv = m->c.n_head_kv, keys = pos0 + T, np = (keys + SA_PAN - 1) / SA_PAN;
+    const int nth = m->pool ? pool_size(m->pool) : 1;
+    const size_t pan = (size_t)kv * np;
+    if (!st && !(st = (sme_attn_state *)malloc((size_t)nth * SA_TG * sizeof(*st)))) abort();
+    sa_job j = { .m = m, .L = L, .T = T, .pos0 = pos0, .keys = keys, .np = np, .sel = sel, .q = q, .gate = gate,
+                 .out = out, .st = st };
+    j.kp = (uint16_t *)qs_buf(&kb, &kc, pan * SA_PANEL_ELEMS(m->c.head_dim) / 2);
+    j.vp = (uint16_t *)qs_buf(&vb, &vc, pan * SA_PANEL_ELEMS(m->c.head_dim) / 2);
+    j.ks = qs_buf(&ks, &sc, pan * SA_PAN);
+    j.vmax = qs_buf(&vm, &mc, pan);
+    const int tasks[3] = { (int)pan, (int)pan, (T + SA_TG * 4 - 1) / (SA_TG * 4) * kv };
+    for (j.mode = 0; j.mode < 3; j.mode++) {
+        if (j.mode == 1) {
+            float x = 0;
+            for (size_t i = 0; i < pan; i++) if (j.vmax[i] > x) x = j.vmax[i];
+            j.vscale = x > 0 && isfinite(x) ? ldexpf(1.0f, 13 - ilogbf(x)) : 1.0f;
+        }
+        atomic_store_explicit(&j.next, 0, memory_order_relaxed);
+        if (nth > 1 && tasks[j.mode] > 1) pool_run(m->pool, sa_worker, &j, tasks[j.mode]);
+        else sa_worker(&j, 0, 1, tasks[j.mode]);
+    }
+}
+
 /* sparse attention for T tokens at pos0.. (all >= qs_first_sparse); x is the
  * layer input, q/gate the normed and rotated queries and the output gates */
 static void qs_attention(qwen4_model *m, q4_layer *L, int pos0, int T, const float *x,
@@ -321,24 +464,32 @@ static void qs_attention(qwen4_model *m, q4_layer *L, int pos0, int T, const flo
             rmsnorm_f(v, (const float *)L->idx_qn->data, v, d, c->rms_eps);
             rope_vec(m, v, pos0 + t);
         }
-    if (!sel) { sel = (int *)malloc((size_t)QS_SUB * m->idx_topb * sizeof(int)); if (!sel) abort(); }
+    const int sme = sa_on(m, T);
+    if (sme || !sel) {   /* SME keeps the choices of all T tokens, else one sub-batch at a time */
+        static int cap;
+        const int want = sme ? T : QS_SUB;
+        if (want > cap) { free(sel); sel = (int *)malloc((size_t)want * m->idx_topb * sizeof(int)); if (!sel) abort(); cap = want; }
+    }
     for (int o = 0; o < T; o += QS_SUB) {
         int n = T - o < QS_SUB ? T - o : QS_SUB;
         int nb = (pos0 + o + n) / QS_KP;
         qs_job j = { .m = m, .L = L, .T = n, .pos0 = pos0 + o, .iq = iq + (size_t)o * H * d, .nbmax = nb,
-                     .sel = sel, .q = q + (size_t)o * nd, .gate = gate + (size_t)o * nd,
+                     .sel = sel + (sme ? (size_t)o * m->idx_topb : 0), .q = q + (size_t)o * nd, .gate = gate + (size_t)o * nd,
                      .out = out + (size_t)o * nd, .ns = ns, .nst = (nb + QS_SCB - 1) / QS_SCB };
         j.score = qs_buf(&score, &sc_cap, (size_t)n * nb);
-        j.part = qs_buf(&part, &pt_cap, (size_t)n * c->n_head * ns * (c->head_dim + 2));
+        if (!sme) j.part = qs_buf(&part, &pt_cap, (size_t)n * c->n_head * ns * (c->head_dim + 2));
         qs_run(&j, 0, n * j.nst);
         qs_run(&j, 1, n);
         if (qs_dump_f()) {   /* FOLD8_QSA_DUMP=<file>: layer slot, position, nb, scores, kept blocks */
             const int t = n - 1, hdr[4] = { L->full_slot, pos0 + o + t, (pos0 + o + n) / QS_KP, m->idx_topb };
             fwrite(hdr, 4, 4, qs_dump_f());
             fwrite(j.score + (size_t)t * nb, 4, (size_t)hdr[2], qs_dump_f());
-            fwrite(sel + (size_t)t * m->idx_topb, 4, (size_t)m->idx_topb, qs_dump_f());
+            fwrite(j.sel + (size_t)t * m->idx_topb, 4, (size_t)m->idx_topb, qs_dump_f());
         }
+        if (sme) continue;
         qs_run(&j, 2, n * c->n_head_kv * ns);
         qs_run(&j, 3, n);
     }
+    PF_LAP(PFS_QSA_SEL);
+    if (sme) sa_attention(m, L, pos0, T, sel, q, gate, out);
 }
