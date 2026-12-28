@@ -100,6 +100,7 @@ typedef struct {
     float *block;                  /* [cap][n_embd] */
     float *inject;                 /* [cap][hc] */
     float *hc_gate;                /* [cap][hc_dim] */
+    int hc_pend;                   /* the last residual update is still to be done (hc_flush) */
     float *lo_inject;              /* [cap][hc_lr+hc] */
     float *lo;                     /* [cap][hc_lr] */
     float *x;                      /* [cap][n_embd] */
@@ -4764,6 +4765,7 @@ typedef struct {
      * activations (sap/ssa for gate/up, sdp/sds for down); NULL = not SME */
     int sme_min;
     uint16_t **sap, **sdp; float **ssa, **sds;
+    int npu_T, npu_x;        /* experts on the NPU: tokens of the batch (0 = no), x converted */
 } moe_job;
 
 /* rows [r0, r1) of a quantized matrix times packed activations via SME:
@@ -7028,11 +7030,33 @@ static int matmul_sme(qwen4_model *m, uint32_t type, const void *w,
 }
 
 /* FOLD8_NPU_MM=1: large dense matrices on the NPU, from FOLD8_NPU_MM_MINT tokens */
+/* FOLD8_NPU_CHECK=1: the CPU repeats the NPU's experts and hyper-connection steps; relative errors are reported at exit */
+static struct { double num, den, max; long rows; } npu_err[3];     /* experts, mixed, inject */
+static int npu_checking;                                           /* the CPU's turn: matmul_npu stays out */
+static void npu_check_report(void) {
+    static const char *nm[3] = { "experts", "hc mixed", "hc inject" };
+    for (int i = 0; i < 3; i++)
+        if (npu_err[i].rows) fprintf(stderr, "npu check: %-9s %8ld rows, rel err %.2e, worst row %.2e\n", nm[i], npu_err[i].rows,
+                                     sqrt(npu_err[i].num / (npu_err[i].den > 0 ? npu_err[i].den : 1)), npu_err[i].max);
+}
+static int npu_check_on(void) {
+    static int v = -1;
+    if (v < 0 && (v = q4_env_flag("FOLD8_NPU_CHECK", 0))) atexit(npu_check_report);
+    return v;
+}
+static void npu_check_row(int what, const float *npu, const float *cpu, int n) {
+    double num = 0, den = 0;
+    for (int i = 0; i < n; i++) { double d = npu[i] - cpu[i]; num += d * d; den += (double)cpu[i] * cpu[i]; }
+    const double e = den > 0 ? sqrt(num / den) : 0;
+    if (e > npu_err[what].max) npu_err[what].max = e;
+    npu_err[what].num += num; npu_err[what].den += den; npu_err[what].rows++;
+}
+
 static int matmul_npu(qwen4_model *m, uint32_t type, const void *w, uint64_t n_in, uint64_t n_out,
                       const float *A, const int *idx, int T, float *C) {
     static int mint = -1;
     if (mint < 0) mint = q4_env_flag("FOLD8_NPU_MM", 0) ? q4_env_int("FOLD8_NPU_MM_MINT", 64) : 0;
-    if (!mint || T < mint || q4_in_verify || n_in * n_out < 512u << 10 || n_in > 8192 || n_out > 12288) return 0;
+    if (!mint || T < mint || q4_in_verify || npu_checking || n_in * n_out < 512u << 10 || n_in > 8192 || n_out > 12288) return 0;
     if (!gdn_npu_on() || !gdn_npu_setup(m)) return 0;
     return npu_mm_run(m->pool, type, w, (int)n_in, (int)n_out, A, idx, T, C);
 }
@@ -7268,6 +7292,26 @@ static void hc_t2_fused_worker(void *arg, int tid, int nt, int n) {
     }
 }
 
+/* FOLD8_NPU_MM=1: the NPU does the whole step (FOLD8_NPU_HC=0: only its matrices). The residual update of the
+ * step before is then left pending (B->hc_pend) and done together with the norm, token by token */
+static int hc_npu_on(qwen4_model *m, int T) {
+    static int mint = -1;
+    const q4_cfg *c = &m->c;
+    if (mint < 0) mint = q4_env_flag("FOLD8_NPU_MM", 0) && q4_env_flag("FOLD8_NPU_HC", 1) ? q4_env_int("FOLD8_NPU_MM_MINT", 64) : 0;
+    return mint && T >= mint && !q4_in_verify && !npu_checking && c->hc == 4 && c->n_embd == 2048 && c->hc_lr == 256 &&
+           !q4_res_dump_f() && !q4_env_trace() && gdn_npu_on() && gdn_npu_setup(m);
+}
+typedef struct { qwen4_model *m; const float *wn; int pend; } hc_prep_ctx;
+static void hc_prep(void *arg, int t, float *x) {
+    const hc_prep_ctx *p = arg; const q4_cfg *c = &p->m->c;
+    if (p->pend) hc_combine_tok(p->m, t);
+    grouped_rmsnorm(p->m->B.res + (size_t)t * c->hc_dim, p->wn, x, c->n_embd, c->hc, c->rms_eps);
+}
+static void hc_flush(qwen4_model *m, int T) {
+    if (m->B.hc_pend) hcb_run(m, NULL, T, 2);
+    m->B.hc_pend = 0;
+}
+
 static void hc_mix_batch(qwen4_model *m, gguf_tensor *w_norm, gguf_tensor *w_down,
                          gguf_tensor *w_up, int T) {
     q4_cfg *c = &m->c;
@@ -7297,6 +7341,25 @@ static void hc_mix_batch(qwen4_model *m, gguf_tensor *w_norm, gguf_tensor *w_dow
         pool_run(m->pool, hc_t2_fused_worker, &hj, 32);
         return;
     }
+    if (w_down->type == Q4_T_Q8_0 && w_up->type == Q4_T_Q4_K && hc_npu_on(m, T)) {
+        hc_prep_ctx p = { m, (const float *)w_norm->data, B->hc_pend };
+        const int rc = npu_hc_run(m->pool, w_down->data, w_up->data, T, hc_prep, &p, B->mixed, B->inject);
+        if (rc >= 0) B->hc_pend = 0;
+        if (rc == 1 && !npu_checking && npu_check_on()) {
+            const size_t nm = (size_t)T * c->n_embd, ni = (size_t)T * 4;
+            float *a = (float *)malloc((nm + ni) * 4);
+            if (!a) return;
+            memcpy(a, B->mixed, nm * 4); memcpy(a + nm, B->inject, ni * 4);
+            npu_checking = 1; hc_mix_batch(m, w_norm, w_down, w_up, T); npu_checking = 0;
+            for (int t = 0; t < T; t++) {
+                npu_check_row(1, a + (size_t)t * c->n_embd, B->mixed + (size_t)t * c->n_embd, c->n_embd);
+                npu_check_row(2, a + nm + (size_t)t * 4, B->inject + (size_t)t * 4, 4);
+            }
+            memcpy(B->mixed, a, nm * 4); memcpy(B->inject, a + nm, ni * 4); free(a);
+        }
+        if (rc == 1) return;
+    }
+    hc_flush(m, T);
     hcb_run(m, (const float *)w_norm->data, T, 0);
     matmul(m, w_down->type, w_down->data, c->hc_dim, (uint64_t)c->hc_lr + c->hc,
            B->xn, NULL, T, B->lo_inject);
@@ -7312,7 +7375,7 @@ static void hc_mix_batch(qwen4_model *m, gguf_tensor *w_norm, gguf_tensor *w_dow
     hcb_run(m, NULL, T, 1);
 }
 
-static void hc_combine_batch(qwen4_model *m, int T) { hcb_run(m, NULL, T, 2); }
+static void hc_combine_batch(qwen4_model *m, int T) { if (hc_npu_on(m, T)) m->B.hc_pend = 1; else hcb_run(m, NULL, T, 2); }
 static void hc_combine_tok(qwen4_model *m, int t) {
     q4_cfg *c = &m->c;
     q4_batch *B = &m->B;
@@ -8630,8 +8693,32 @@ static void moe_hl_fused_worker(void *arg, int tid, int nt, int n) {
     }
 }
 
+static void moe_batch_compute(qwen4_model *m, moe_job *mj, const moe_ex *ex, int n, int pos);
+static int moe_npu_compute(qwen4_model *m, moe_job *mj, const moe_ex *ex, int n, int pos) {
+    npu_moe_ex ne[512];
+    if (n > 512) return 0;
+    for (int k = 0; k < n; k++) ne[k] = (npu_moe_ex){ ex[k].gw, ex[k].uw, ex[k].dw, ex[k].pos, ex[k].g };
+    if (!npu_moe_run(m->pool, mj->gt, mj->ut, mj->dt, mj->x, mj->npu_T, &mj->npu_x, ne, n, mj->tok, mj->down)) return 0;
+    if (!npu_check_on()) return 1;
+    const size_t E = mj->n_embd;
+    float *a = (float *)malloc((size_t)pos * E * 4);
+    if (!a) return 1;
+    memcpy(a, mj->down, (size_t)pos * E * 4);
+    const int T = mj->npu_T; mj->npu_T = 0; moe_batch_compute(m, mj, ex, n, pos); mj->npu_T = T;
+    for (int k = 0; k < n; k++)
+        for (int s = ex[k].pos; s < ex[k].pos + ex[k].g; s++) npu_check_row(0, a + (size_t)s * E, mj->down + (size_t)s * E, (int)E);
+    memcpy(mj->down, a, (size_t)pos * E * 4); free(a);
+    return 1;
+}
+
 static void moe_batch_compute(qwen4_model *m, moe_job *mj, const moe_ex *ex, int n, int pos) {
     if (n <= 0) return;
+    if (mj->npu_T) {
+        double t0 = pf_on() ? pf_now() : 0;
+        const int ok = moe_npu_compute(m, mj, ex, n, pos);
+        if (pf_on()) pf_stage[PFS_MOE_GU] += pf_now() - t0;
+        if (ok) return;
+    }
     (void) pos;
     mj->ex = ex; mj->nex = n;
     if (mj->hl && !mj->sme_min && n <= 512 && m->pool && pool_size(m->pool) > 1) {
@@ -8986,6 +9073,30 @@ static float *moe_shared_batch(qwen4_model *m, q4_layer *L, int T, const float *
  * computes t1/cold experts and the shared expert. FOLD8_GX_MAX_T (default
  * 8) caps the batch size sent to the GPU; FOLD8_GX_CHECK=1 recomputes the
  * GPU experts on the CPU and reports the relative error (CPU result kept). */
+/* per token: sum of the routed experts (sh == NULL), then plus the gated shared expert */
+typedef struct { qwen4_model *m; q4_layer *L; const float *x, *sh; float *out; int used; } moe_sum_job;
+static void moe_sum_worker(void *arg, int tid, int nt, int n) {
+    moe_sum_job *j = arg; q4_batch *B = &j->m->B;
+    const int ne = j->m->c.n_embd;
+    for (int t = (int)((int64_t)n * tid / nt), t1 = (int)((int64_t)n * (tid + 1) / nt); t < t1; t++) {
+        float *mo = B->moe_out + (size_t)t * ne;
+        if (!j->sh) {
+            memset(mo, 0, (size_t)ne * sizeof(float));
+            for (int s = t * j->used; s < (t + 1) * j->used; s++) {
+                const float wk = B->wsel[s];
+                if (wk == 0.0f) continue;   /* skipped slot (never computed) */
+                const float *src = B->eg_down + (size_t)B->eg_pos[s] * ne;
+                for (int i = 0; i < ne; i++) mo[i] += wk * src[i];
+            }
+            continue;
+        }
+        const float sg = sigmoid_f(dot_f32((const float *)j->L->ffn_gate_inp_shexp->data, j->x + (size_t)t * ne, ne));
+        const float *sd = j->sh + (size_t)t * ne;
+        float *ot = j->out + (size_t)t * ne;
+        for (int i = 0; i < ne; i++) ot[i] = mo[i] + sg * sd[i];
+    }
+}
+
 static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
                           const float *x, float *out) {
     if (m->xpf) xpf_commit_all(m);
@@ -9029,15 +9140,16 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
          * work-stealing units compute RAM-resident weights while the cold
          * slices are still streaming in from UFS. */
         moe_ex ex[512], cold[512];
-        int nex = 0, ncold = 0;
-        for (int e = 0; e < c->n_expert && nex + ncold < 512; e++) {
-            int g = 0;
-            for (int s = 0; s < nsel; s++) {
-                if (B->sel[s] != e || B->wsel[s] == 0.0f) continue;   /* skipped slot: not computed */
-                B->eg_tok[pos + g] = s / used;
-                B->eg_pos[s] = pos + g;
-                g++;
-            }
+        int nex = 0, ncold = 0, cnt[512] = { 0 }, at[512];
+        for (int s = 0; s < nsel; s++) if (B->wsel[s] != 0.0f) cnt[B->sel[s]]++;     /* 0: skipped slot, not computed */
+        for (int e = 0, p = 0; e < c->n_expert; e++) { at[e] = p; p += cnt[e]; }
+        for (int s = 0; s < nsel; s++) {
+            if (B->wsel[s] == 0.0f) continue;
+            const int p = at[B->sel[s]]++;
+            B->eg_tok[p] = s / used; B->eg_pos[s] = p;
+        }
+        for (int e = 0; e < c->n_expert; e++) {
+            const int g = cnt[e];
             if (!g) continue;
             if (il < 128 && xpf_mark[il][e]) { xpf_used++; xpf_mark[il][e] = 0; }
             const uint8_t *mgw = (const uint8_t *)L->gate_exps->data + (size_t)e * gate_stride;
@@ -9082,9 +9194,14 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
                        .n_embd = c->n_embd, .n_ff = c->n_ff_exp, .x = x, .tok = B->eg_tok,
                        .gate = B->eg_gate, .up = B->eg_up, .hid = B->eg_hidden, .down = B->eg_down,
                        .scratch = B->wrow, .scratch_stride = B->wrow_stride };
+        {
+            static int mint = -1;    /* FOLD8_NPU_MM=1 runs the experts on the NPU too, FOLD8_NPU_MOE=0 leaves them out */
+            if (mint < 0) mint = q4_env_flag("FOLD8_NPU_MM", 0) && q4_env_flag("FOLD8_NPU_MOE", 1) ? q4_env_int("FOLD8_NPU_MM_MINT", 64) : 0;
+            if (mint && T >= mint && !q4_in_verify && c->n_embd == 2048 && c->n_ff_exp == 512 && gdn_npu_on() && gdn_npu_setup(m)) mj.npu_T = T;
+        }
         static int8_t *moe_hl_buf; static size_t moe_hl_cap;
         static float *moe_hl_f; static size_t moe_hl_fcap;
-        if (iq1_int8_mode() == 3 && hl2_for(mj.gt) && hl2_for(mj.ut) && hl2_for(mj.dt) &&
+        if (!mj.npu_T && iq1_int8_mode() == 3 && hl2_for(mj.gt) && hl2_for(mj.ut) && hl2_for(mj.dt) &&
             (c->n_embd % 256) == 0 && (c->n_ff_exp % 256) == 0) {
             uint64_t nbx = c->n_embd / 32, nbh = c->n_ff_exp / 32;
             size_t need_b = (size_t)T * 2 * c->n_embd + (size_t)pos * 2 * c->n_ff_exp;
@@ -9463,15 +9580,9 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
     double tac = pf_on() ? pf_now() : 0;
     /* Accumulate in the original selection order so the float summation
        order matches the sequential path exactly. */
-    memset(B->moe_out, 0, (size_t)T * c->n_embd * sizeof(float));
-    for (int s = 0; s < nsel; s++) {
-        int t = s / used;
-        float wk = B->wsel[s];
-        if (wk == 0.0f) continue;   /* skipped slot (never computed) */
-        const float *src = B->eg_down + (size_t)B->eg_pos[s] * c->n_embd;
-        float *dst = B->moe_out + (size_t)t * c->n_embd;
-        for (int i = 0; i < c->n_embd; i++) dst[i] += wk * src[i];
-    }
+    moe_sum_job sj = { m, L, x, NULL, out, used };
+    if (T >= 16 && m->pool && pool_size(m->pool) > 1) pool_run(m->pool, moe_sum_worker, &sj, T);
+    else moe_sum_worker(&sj, 0, 1, T);
 
     PFV(7);
     if (pf_on() && T >= 16) pfo_accum += pf_now() - tac;
@@ -9496,15 +9607,9 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
     }
     sh_down = sh_dn;
     }
-    for (int t = 0; t < T; t++) {
-        const float *xt = x + (size_t)t * c->n_embd;
-        float sg = sigmoid_f(dot_f32((const float *)L->ffn_gate_inp_shexp->data,
-                                    xt, c->n_embd));
-        const float *sd = sh_down + (size_t)t * c->n_embd;
-        const float *mo = B->moe_out + (size_t)t * c->n_embd;
-        float *ot = out + (size_t)t * c->n_embd;
-        for (int i = 0; i < c->n_embd; i++) ot[i] = mo[i] + sg * sd[i];
-    }
+    sj.sh = sh_down;
+    if (T >= 16 && m->pool && pool_size(m->pool) > 1) pool_run(m->pool, moe_sum_worker, &sj, T);
+    else moe_sum_worker(&sj, 0, 1, T);
     PFV(8);
 #undef PFV
 }
@@ -9553,6 +9658,45 @@ static void ple_gather_worker(void *arg, int tid, int nt, int n) {
             if (m->pol_enabled && m->pol_ple_drop)
                 q4_mem_drop(src, m->ple_row_bytes);
         }
+    }
+}
+
+/* ple_layer_batch's per-token arithmetic over the pool, same expressions in the same order. Pass 0 leaves the
+ * token's conv input in its B->ple_key row and its 4 gates in B->hc_gate; pass 1 needs the rows before it. */
+typedef struct { qwen4_model *m; int T, pass; } ple_tok_job;
+static void ple_tok_worker(void *arg, int tid, int nt, int n) {
+    ple_tok_job *j = arg; qwen4_model *m = j->m; q4_cfg *c = &m->c; q4_batch *B = &m->B;
+    const int hist_rows = (c->ple_conv_kernel - 1) * c->ple_ngram, hd = c->hc_dim, ne = c->n_embd;
+    float a[8192], b[8192];
+    for (int t = (int)((int64_t)n * tid / nt), t1 = (int)((int64_t)n * (tid + 1) / nt); t < t1; t++) {
+        float *res = B->res + (size_t)t * hd, *key = B->ple_key + (size_t)t * hd, *gate = B->hc_gate + (size_t)t * hd;
+        const float *pv = B->ple_val + (size_t)t * ne;
+        if (j->pass == 0) {
+            grouped_rmsnorm(key, (const float *)m->ple_norm_key->data, a, ne, c->hc, c->rms_eps);
+            grouped_rmsnorm(res, (const float *)m->ple_norm_query->data, b, ne, c->hc, c->rms_eps);
+            for (int s = 0; s < c->hc; s++) {
+                float d = dot_f32(a + (size_t)s * ne, b + (size_t)s * ne, ne);
+                float sv = d * (1.0f / sqrtf((float)ne));
+                float mag = sqrtf(fmaxf(fabsf(sv), 1e-6f));
+                float sgn = sv > 0.0f ? 1.0f : (sv < 0.0f ? -1.0f : 0.0f);
+                gate[s] = sigmoid_f(sgn * mag);
+            }
+            for (int s = 0; s < c->hc; s++) for (int i = 0; i < ne; i++) a[(size_t)s * ne + i] = pv[i] * gate[s];
+            grouped_rmsnorm(a, (const float *)m->ple_norm_conv->data, key, ne, c->hc, c->rms_eps);
+            continue;
+        }
+        for (int ch = 0; ch < hd; ch++) {
+            float sum = 0.0f;
+            for (int k = 0; k < c->ple_conv_kernel - 1; k++) {
+                const int row = t - hist_rows + k * c->ple_ngram;
+                float xv = (row < 0 ? m->ple_hist + (size_t)(row + hist_rows) * hd : B->ple_key + (size_t)row * hd)[ch];
+                sum += m->ple_conv_w[(size_t)ch * c->ple_conv_kernel + k] * xv;
+            }
+            sum += m->ple_conv_w[(size_t)ch * c->ple_conv_kernel + (c->ple_conv_kernel - 1)] * key[ch];
+            b[ch] = silu_f(sum);
+        }
+        for (int s = 0; s < c->hc; s++) for (int i = 0; i < ne; i++) a[(size_t)s * ne + i] = pv[i] * gate[s];
+        for (int ch = 0; ch < hd; ch++) res[ch] += a[ch] + b[ch];
     }
 }
 
@@ -9651,6 +9795,14 @@ ple_after_gather:
            B->ple_emb, NULL, T, B->ple_val);
 
     int hist_rows = (c->ple_conv_kernel - 1) * c->ple_ngram;
+    if (T >= 16 && !ckpt && c->hc_dim <= 8192 && T >= hist_rows && m->pool && pool_size(m->pool) > 1) {
+        ple_tok_job j = { m, T, 0 };
+        pool_run(m->pool, ple_tok_worker, &j, T);
+        j.pass = 1;
+        pool_run(m->pool, ple_tok_worker, &j, T);
+        memcpy(m->ple_hist, B->ple_key + (size_t)(T - hist_rows) * c->hc_dim, (size_t)hist_rows * c->hc_dim * sizeof(float));
+        return;
+    }
     for (int t = 0; t < T; t++) {
         float *res = B->res + (size_t)t * c->hc_dim;
         grouped_rmsnorm(B->ple_key + (size_t)t * c->hc_dim,
@@ -9903,6 +10055,7 @@ static void eval_batch_body(qwen4_model *m, const int *tokens, int T, int pos0,
     PF_MARK(PFS_EMBED);
     for (int il = 0; il < c->n_layer; il++) {
         q4_layer *L = &m->L[il];
+        if (il == c->ple_layer) hc_flush(m, T);
         if (il == c->ple_layer) ple_layer_batch(m, tokens, T, ckpt, ple_ck_off);
         PF_MARK(PFS_PLE);
         for (int t = 0; t < T && q4_res_dump_f(); t++)
@@ -9937,6 +10090,7 @@ static void eval_batch_body(qwen4_model *m, const int *tokens, int T, int pos0,
             fprintf(stderr, "q4 trace pos=%d layer=%d res_l2=%.6f\n", pos0 + T - 1, il, sqrt(s));
         }
     }
+    hc_flush(m, T);
     if (m->xpf) xpf_demote_layer(m, c_nl_last(m));
     /* MTP: capture the HC-wide residual of the LAST token of this chunk
        (same semantics as the sequential path), before any head work. */

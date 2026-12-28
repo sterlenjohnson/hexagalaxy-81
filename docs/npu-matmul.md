@@ -73,3 +73,37 @@ All experts of all 40 layers: 0.68 s in the first run, 0.50 s in later ones. The
 - On v81 the IEEE `.sf` vector add, subtract, multiply and abs return 0. `v81_hvx_compat.h` replaces them.
 - Gather offsets are 16 bits, so a 32-row strip has to stay under 64 KB. Wide rows are split into 2,048 columns
   (1,024 for Q8_0) with a 2D DMA.
+
+## Experts (`tools/htp/npu_moe.h`, mailbox job 2)
+
+One job computes `down(SiLU(gate(x)) * up(x))` for up to 64 (expert, up to 128 tokens) pairs. The CPU copies the
+next experts into one of two 24 MB buffers while the NPU works on the other, so the expert cache stays ordinary
+memory (mapping all of it for the NPU would pin 1-2.5 GB). Weights pass through 20 on-chip slots of 128 KB; the
+other threads gather tokens, unpack, run SiLU and write results while thread 0 drives HMX.
+
+## Hyper-connections (`tools/htp/npu_hc.h`, mailbox job 3)
+
+One job does down, SiLU, up, the sigmoid gate and the mix over the four streams for up to 128 tokens. The gates
+(16 KB per token) never leave the NPU. The CPU does the residual update of the step before, the norm and the
+FP16 conversion in one pass over the token's residual.
+
+## Checks (2026-12-28)
+
+`FOLD8_NPU_CHECK=1` makes the CPU repeat every expert and hyper-connection step (1K prompt, all 40 layers):
+
+| Step | Rows | Error | Worst row |
+|---|---|---|---|
+| experts | 327,680 | 8.0e-4 | 1.8e-3 |
+| hyper-connection, mixed | 81,920 | 8.6e-4 | 3.9e-3 |
+| hyper-connection, inject | 81,920 | 2.1e-4 | 4.7e-4 |
+
+Quality gate (KL, limit 0.02): read 0.0083, deep 0.0118, far 0.0140.
+
+Trap: `Q6_Vw_equals_Vsf` truncates. The reference project's fast sigmoid takes it for a rounding conversion and is
+up to 1.6e-3 off; with it the same gate gave far 0.0232, over the limit. `mm_sigmoid4` is within 4e-6.
+
+| Paired test, both arms with dense matrices on the NPU | 1K | 4K |
+|---|---|---|
+| experts on the CPU | 155-161 tok/s | 95-111 tok/s |
+| experts on the NPU | 205-221 tok/s | 165-179 tok/s |
+| gain | +33% (3 of 3) | +70% (3 of 3) |

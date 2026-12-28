@@ -11,7 +11,7 @@
 #pragma once
 #include "../../src/quant_tables.h"
 
-#define MM_VERSION 1u     /* mailbox job format, checked by src/npu_gdn.c */
+#define MM_VERSION 3u     /* mailbox job format, checked by src/npu_gdn.c */
 enum { MM_Q8_0 = 8, MM_Q4_K = 12, MM_Q5_K = 13, MM_IQ2_XXS = 16, MM_IQ2_XS = 17, MM_IQ1_S = 19, MM_IQ1_M = 29 };
 enum { MM_RAW = 64 << 10, MM_TMAX = 256, MM_YSLOT = MM_TMAX * 64, MM_SMAX = 24, MM_XAREA = 2 << 20 };
 
@@ -37,6 +37,17 @@ static uint32_t g_mm_wsz;
 static uint16_t *g_mm_bias;           /* HMX output scale 1/16, takes the weight boost out */
 static hvx_dma_desc0_t g_mm_desc[N_HVX_THREADS][2] __attribute__((aligned(64)));
 
+static struct {
+    const uint8_t *w, *x; uint8_t *y;
+    int type, K, M, T, nbt, ncol, nk, ck, S;
+    int mode, grp;                    /* 0: results go to y; 1, 2: hyper-connections (npu_hc.h), grp columns at a time */
+    const uint8_t *xt;                /* X tiles */
+    uint32_t rb, rc;                  /* row bytes: whole row, one chunk */
+    uint32_t slot, ys;                /* W slot, Y bytes per tile column */
+    atomic_uint unp, hmx, cons, xnext;
+    atomic_uint ready[MM_SMAX], freed[MM_SMAX];
+} J;
+
 static uint8_t *mm_vtcm(void) { return (uint8_t *)(((uintptr_t)g_sc + 65535u) & ~65535u); }
 
 static int mm_setup(void) {
@@ -54,6 +65,7 @@ static int mm_setup(void) {
     g_mm_y = g_mm_x + MM_XAREA; g_mm_w = g_mm_y + MM_SMAX * MM_YSLOT;
     if (!g_sc || g_mm_w + (1 << 20) > e) return -1;
     g_mm_wsz = (uint32_t)(e - g_mm_w);
+    J.mode = 0; J.grp = 1; J.xt = g_mm_x;
     HVX_Vector *d = (HVX_Vector *)b; const HVX_Vector *s = (const HVX_Vector *)&g_mm_lut_ddr;
     for (uint32_t i = 0; i < sizeof(mm_lut) / 128; i++) d[i] = s[i];
     g_mm_lut = (const mm_lut *)b;
@@ -304,7 +316,7 @@ static void mm_unpack32(int type, const uint8_t *raw, uint32_t R, int nsb, HVX_V
 /* ---- unpack probe (method 10): how fast can all experts of a layer be unpacked ---- */
 typedef struct { uint32_t off, type, rows, cols; } mm_mat;
 static struct { const uint8_t *base; const mm_mat *m; int n; int threads; atomic_uint next; int nunit; uint8_t *out; } g_mmp;
-enum { MM_JOB_NONE, MM_JOB_PROBE, MM_JOB_PACKX, MM_JOB_PIPE };
+enum { MM_JOB_NONE, MM_JOB_PROBE, MM_JOB_PACKX, MM_JOB_PIPE, MM_JOB_MOE };
 static int g_mm_job;
 
 static void mm_probe(int tid) {
@@ -343,6 +355,34 @@ static void mm_probe(int tid) {
     (void)cr;
 }
 
+/* sigmoid(x) = e / (1 + e) with e = 2^k * 2^r; four at a time to fill the pipeline. Relative error under 1e-5
+ * (hvx_fast_sigmoid_sf_fast4 takes the conversion for a rounding one, is up to 1.6e-3 off, and pushed the
+ * quality check over its limit) */
+#define SF(u) Q6_V_vsplat_R((int)(u))
+#define FMUL Q6_Vsf_vmpy_VsfVsf
+#define FADD Q6_Vsf_vadd_VsfVsf
+#define FSUB Q6_Vsf_vsub_VsfVsf
+static inline void mm_sigmoid4(HVX_Vector *x) {
+    HVX_Vector k[4], r[4], e[4], d[4], y[4];
+    const HVX_Vector lo = SF(0xc1a00000), hi = SF(0x41a00000), l2e = SF(0x3fb8aa3b), one = SF(0x3f800000), two = SF(0x40000000), mag = SF(0x7ef311c3);
+    const HVX_Vector c1 = SF(0x3f317096), c2 = SF(0x3e7601bc), c3 = SF(0x3d64fe23), c4 = SF(0x3c1d0166);
+#define L4 for (int i = 0; i < 4; i++)
+    L4 x[i] = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x[i], lo), hi);
+    L4 r[i] = FMUL(x[i], l2e);
+    L4 k[i] = Q6_Vw_equals_Vsf(FADD(r[i], VOR(VAND(r[i], SF(0x80000000)), SF(0x3f000000))));     /* the conversion truncates */
+    L4 r[i] = FSUB(r[i], Q6_Vsf_equals_Vw(k[i]));
+    L4 e[i] = FADD(FMUL(r[i], c4), c3);
+    L4 e[i] = FADD(FMUL(r[i], e[i]), c2);
+    L4 e[i] = FADD(FMUL(r[i], e[i]), c1);
+    L4 e[i] = FADD(FMUL(r[i], e[i]), one);
+    L4 e[i] = Q6_Vw_vadd_VwVw(e[i], Q6_Vw_vasl_VwR(k[i], 23));
+    L4 d[i] = FADD(e[i], one);
+    L4 y[i] = Q6_Vw_vsub_VwVw(mag, d[i]);
+    for (int n = 0; n < 3; n++) L4 y[i] = FMUL(y[i], FSUB(two, FMUL(d[i], y[i])));
+    L4 x[i] = FMUL(e[i], y[i]);
+#undef L4
+}
+
 /* ---- dense multiply: Y[T][M] = X[T][K] * W[M][K]^T ----
  * X: FP16 rows in shared memory. Y: FP16, column tile major [M / 32][T, made even][32], so each
  * finished tile column is one run of vectors, 128-byte aligned. T <= 256, T * K <= 1M.
@@ -355,14 +395,6 @@ static void mm_dma2d(hvx_dma_desc0_t *d, const void *src, uint32_t sstride, void
     __asm__ volatile("dccleana(%0)" :: "r"(d) : "memory");
 }
 
-static struct {
-    const uint8_t *w, *x; uint8_t *y;
-    int type, K, M, T, nbt, ncol, nk, ck, S;
-    uint32_t rb, rc;                  /* row bytes: whole row, one chunk */
-    uint32_t slot, ys;                /* W slot, Y bytes per tile column */
-    atomic_uint unp, hmx, cons, xnext;
-    atomic_uint ready[MM_SMAX], freed[MM_SMAX];
-} J;
 
 /* X rows -> activation tiles [token block of 32][K / 32][16 vectors], vector = token pair x 32 columns */
 static void mm_packx(int tid) {
@@ -390,7 +422,7 @@ static void mm_mult(int c) {
     const uint8_t *w = g_mm_w + (uint32_t)(c % J.S) * J.slot;
     uint8_t *y = g_mm_y + (uint32_t)(c % J.S) * MM_YSLOT;
     for (int bt = 0; bt < J.nbt; bt++) {
-        const uint8_t *x = g_mm_x + (size_t)bt * (size_t)J.K * 64;
+        const uint8_t *x = J.xt + (size_t)bt * (size_t)J.K * 64;
         __asm__ volatile("mxclracc.hf\n" ::: "memory");
         for (int k = 0; k < J.K / 32; k += 32) {
             int n = J.K / 32 - k; if (n > 32) n = 32;
@@ -401,6 +433,19 @@ static void mm_mult(int c) {
         __asm__ volatile("mxmem(%0,%1):after.hf = acc\n" :: "r"(y + bt * 2048), "r"(0) : "memory");
     }
 }
+
+/* one tile column -> [T, made even][32] in shared memory */
+static void mm_out(uint8_t *out, const HVX_Vector *y) {
+    /* Stores and a clean, not DMA: DMA out of this slot returned the slot's previous
+     * contents for transfers that are not whole 2 KB tiles, whatever the barriers,
+     * bypass and order bits (cause unknown). Costs 1-4% on the large matrices. */
+    for (int i = 0; i < (J.T + 1) / 2; i++) ((HVX_Vector *)out)[i] = Q6_Vh_vdeal_Vh(y[i]);
+    MM_SYNC();
+    for (uint32_t i = 0; i < J.ys; i += 64) __asm__ volatile("dccleaninva(%0)" :: "r"(out + i) : "memory");
+}
+static void hc_out(int c);        /* npu_hc.h */
+/* source strip of result column c; the gates of the 4 streams are computed next to each other */
+static inline int mm_src(int c) { return J.mode == 2 ? (c & 3) * 64 + c / 4 : c; }
 
 static void mm_pipe(int tid) {
     if (tid == 0) {
@@ -421,20 +466,16 @@ static void mm_pipe(int tid) {
     const unsigned nu = (unsigned)(J.ncol * J.nk);
     for (;;) {
         unsigned c = atomic_load_explicit(&J.cons, memory_order_relaxed);
-        if (c < atomic_load_explicit(&J.hmx, memory_order_acquire)) {
-            if (!atomic_compare_exchange_strong(&J.cons, &c, c + 1)) continue;
-            int s = (int)c % J.S;
-            HVX_Vector *y = (HVX_Vector *)(g_mm_y + (uint32_t)s * MM_YSLOT);
-            /* Stores and a clean, not DMA: DMA out of this slot returned the slot's previous
-             * contents for transfers that are not whole 2 KB tiles, whatever the barriers,
-             * bypass and order bits (cause unknown). Costs 1-4% on the large matrices. */
-            uint8_t *out = J.y + (size_t)c * J.ys;
-            for (int i = 0; i < (J.T + 1) / 2; i++) ((HVX_Vector *)out)[i] = Q6_Vh_vdeal_Vh(y[i]);
+        if (c + (unsigned)J.grp <= atomic_load_explicit(&J.hmx, memory_order_acquire)) {
+            if (!atomic_compare_exchange_strong(&J.cons, &c, c + (unsigned)J.grp)) continue;
+            if (J.mode) hc_out((int)c);
+            else mm_out(J.y + (size_t)c * J.ys, (const HVX_Vector *)(g_mm_y + (c % (unsigned)J.S) * MM_YSLOT));
             MM_SYNC();
-            for (uint32_t i = 0; i < J.ys; i += 64) __asm__ volatile("dccleaninva(%0)" :: "r"(out + i) : "memory");
-            MM_SYNC();
-            atomic_store_explicit(&J.ready[s], 0, memory_order_relaxed);
-            atomic_fetch_add_explicit(&J.freed[s], 1, memory_order_release);
+            for (int i = 0; i < J.grp; i++) {
+                int s = ((int)c + i) % J.S;
+                atomic_store_explicit(&J.ready[s], 0, memory_order_relaxed);
+                atomic_fetch_add_explicit(&J.freed[s], 1, memory_order_release);
+            }
             continue;
         }
         if (next < 0) {
@@ -446,7 +487,7 @@ static void mm_pipe(int tid) {
                     int rows = J.M - col * 32; if (rows > 32) rows = 32;
                     uint8_t *raw = T->raw[nb];
                     if (rows < 32) for (HVX_Vector *z = (HVX_Vector *)raw, *e = (HVX_Vector *)(raw + 32 * J.rc + 127); z < e; z++) *z = Q6_V_vzero();
-                    const uint8_t *src = J.w + (size_t)col * 32 * J.rb + (size_t)k * J.rc;
+                    const uint8_t *src = J.w + (size_t)mm_src(col) * 32 * J.rb + (size_t)k * J.rc;
                     if (J.nk == 1) hmx_dma_fill_link(&g_mm_desc[tid][nb], 0, src, raw, (uint32_t)rows * J.rb, 1u);
                     else mm_dma2d(&g_mm_desc[tid][nb], src, J.rb, raw, J.rc, J.rc, (uint32_t)rows);
                     Q6_dmstart_A(&g_mm_desc[tid][nb].d);
@@ -467,11 +508,13 @@ static void mm_pipe(int tid) {
     }
 }
 
+static void me_work(int tid);     /* npu_moe.h */
 static void mm_job(int tid) {
     switch (g_mm_job) {
         case MM_JOB_PROBE: mm_probe(tid); break;
         case MM_JOB_PACKX: mm_packx(tid); break;
         case MM_JOB_PIPE: mm_pipe(tid); break;
+        case MM_JOB_MOE: me_work(tid); break;
         default: break;
     }
 }
@@ -514,6 +557,13 @@ static int mm_test_cmd(remote_arg *pra) {
     const uint32_t *in = (const uint32_t *)pra[0].buf.pv;
     uint32_t *o = (uint32_t *)pra[3].buf.pv;
     int hl = qurt_hvx_lock ? qurt_hvx_lock(2) : -1;
+    if (in[0] == 255) {      /* sigmoid of in[1] floats, a multiple of 128 */
+        const HVX_Vector *x = (const HVX_Vector *)pra[2].buf.pv; HVX_Vector *y = (HVX_Vector *)pra[4].buf.pv, v[4];
+        for (uint32_t i = 0; i < in[1] / 32; i += 4) { for (int k = 0; k < 4; k++) v[k] = x[i + k]; mm_sigmoid4(v); for (int k = 0; k < 4; k++) y[i + k] = v[k]; }
+        o[0] = 0;
+        if (qurt_hvx_unlock && hl >= 0) qurt_hvx_unlock();
+        return 0;
+    }
     int rc = mm_setup();
     if (!rc && compute_resource_hmx_lock(g_vtcm_rctx)) rc = -6;
     else if (!rc) {

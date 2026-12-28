@@ -118,6 +118,18 @@ int main(int argc, char **argv) {
     uint8_t *W = ralloc(25, 1, 32 << 20);
     float *xf = malloc((2 << 20) * 2), *rw = malloc(8192 * 4);
     double dtot = 0;
+    {   /* sigmoid (mm_sigmoid4) */
+        float *sx = (float *)X, *sy = (float *)Y; const int n = 65536; double mx = 0; float at = 0;
+        for (int i = 0; i < n; i++) sx[i] = -20.0f + 40.0f * (float)i / (float)(n - 1);
+        uint32_t cmd[5] = { 255, (uint32_t)n, 0, 0, 0 }, resp[4] = { 1 };
+        rarg b[5];
+        b[0].buf.pv = cmd; b[0].buf.nLen = sizeof cmd; b[1].buf.pv = W; b[1].buf.nLen = 128; b[2].buf.pv = X; b[2].buf.nLen = (size_t)n * 4;
+        b[3].buf.pv = resp; b[3].buf.nLen = sizeof resp; b[4].buf.pv = Y; b[4].buf.nLen = (size_t)n * 4;
+        rc = rinv(h, MAKE_SC(11, 3, 2), b);
+        for (int i = 0; i < n; i++) { double want = 1 / (1 + exp(-(double)sx[i])), e = fabs(sy[i] - want) / want; if (!(e <= mx)) { mx = e; at = sx[i]; } }
+        printf("sigmoid: rc %d/%u, largest relative error %.1e at %g %s\n", rc, resp[0], mx, at, mx < 1e-5 ? "ok" : "BAD");
+        bad += !(mx < 1e-5);
+    }
     for (unsigned i = 0; i < sizeof dn / sizeof *dn; i++) {
         gguf_tensor *t = gguf_find(&g, dn[i]);
         if (!t) continue;

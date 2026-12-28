@@ -213,13 +213,17 @@ static void dc_range(void *p, size_t n, int inval) {
     else       for (; a < e; a += 32) __asm__ volatile("dccleana(%0)" :: "r"(a) : "memory");
 }
 
+#include "npu_moe.h"
+#include "npu_hc.h"
+
 extern int qurt_timer_sleep(unsigned long long us) __attribute__((weak));
 
 /* Persistent mailbox worker (method 9). pra[0] = arena (rpcmem), pra[1] =
  * mailbox u32[64] (rpcmem). All offsets are arena offsets.
  *   [0] req seq (CPU)  [3] stop
  *   [4] B  [5] layer block (S | conv_s | conv_w)  [6] meta  [7] qkv16  [8] z16  [9] y16
- *   [10] job kind: 0 = GDN (above), 1 = matmul (mm_serve in npu_mm.h)
+ *   [10] job kind: 0 = GDN (above), 1 = matmul (mm_serve in npu_mm.h),
+ *        2 = experts (me_serve in npu_moe.h), 3 = hyper-connections (hc_serve in npu_hc.h)
  *   [16] done seq (DSP) [17] jobs  [18] dsp us of last job  [19] ok
  * The host cleans what it wrote (qkv/z/meta, state on load) before posting
  * and invalidates Y / the state before reading. Here: meta is invalidated,
@@ -262,6 +266,7 @@ static int serve_gdn(remote_arg *pra) {
                  qo + B * 8192u * 2u <= asz && zo + B * 4096u * 2u <= asz && yo + B * 4096u * 2u <= asz;
         q4_npu_resp_t resp = {0};
         if (kind == 1) { uint32_t us = 0; ok = mm_serve(ar, asz, mb, &us); resp.reserved = us; }
+        else if (kind == 2 || kind == 3) { uint32_t us = 0; ok = kind == 2 ? me_serve(ar, asz, mb, &us) : hc_serve(ar, asz, mb, &us); resp.reserved = us; }
         else if (ok) {
             dc_range(ar + mo, sizeof(hmx_dn_meta_t), 1);
             for (uint32_t i = 0; i < sizeof g_cur_dn / 4; i++) ((volatile uint32_t *)&g_cur_dn)[i] = 0;

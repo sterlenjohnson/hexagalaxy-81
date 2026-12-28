@@ -16,3 +16,15 @@ int npu_mm_init(void);
  * 1 = done, 0 = not possible here (C undefined): use the CPU */
 int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
                const float *A, const int *idx, int T, float *C);
+
+/* Experts of one layer: down [pos + i][2048] = down(SiLU(gate(x)) * up(x)) for x = row tok[pos + i], i < g.
+ * *staged = 0 on the layer's first call: x [T][2048] is converted once. 1 = done, 0 = use the CPU */
+typedef struct { const uint8_t *gw, *uw, *dw; int pos, g; } npu_moe_ex;
+int npu_moe_run(pool_t *pool, uint32_t gt, uint32_t ut, uint32_t dt, const float *x, int T, int *staged,
+                const npu_moe_ex *ex, int n, const int *tok, float *down);
+
+/* One hyper-connection step (norm is prep's work): mixed [T][2048], inject [T][4]. down is Q8_0 8192 x 260, up is
+ * Q4_K 256 x 8192, both in registered memory. prep writes the 8192 inputs of token t; it runs on the pool, once
+ * per token. 1 = done, 0 = prep has run for every token but the CPU must do the rest, -1 = not started */
+int npu_hc_run(pool_t *pool, const void *down, const void *up, int T, void (*prep)(void *ctx, int t, float *x),
+               void *ctx, float *mixed, float *inject);
