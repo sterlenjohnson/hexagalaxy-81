@@ -1222,6 +1222,7 @@ typedef struct {
     int n_stops;
     int stream;
     int raw; /* /v1/completions or /api/generate raw prompt */
+    uint64_t seed; /* 0 = none given */
     int want_usage;
 } gen_params_t;
 
@@ -1243,6 +1244,15 @@ static void gen_params_add_stop(gen_params_t *gp, const jval_t *sv) {
     }
 }
 
+/* "seed" of a request (Ollama: in options): the same request then gives the same text */
+static void gen_params_set_seed(gen_params_t *gp, const jval_t *o) {
+    const jval_t *v = o ? j_get(o, "seed") : NULL;
+    if (!v || v->type != J_NUM) return;
+    uint64_t x = (uint64_t)(int64_t)v->num + 0x9e3779b97f4a7c15ull;   /* splitmix64: 0, 1, 2 .. must not look alike */
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull; x = (x ^ (x >> 27)) * 0x94d049bb133111ebull; x ^= x >> 31;
+    gp->seed = x ? x : 1;
+}
+
 typedef int (*emit_cb_t)(void *ctx, int is_think, const char *piece, size_t len);
 
 typedef struct {
@@ -1251,6 +1261,7 @@ typedef struct {
     double prefill_s;
     double decode_s;
     int hit_stop_seq;
+    const char *stop_seq;    /* the one that was hit, belongs to the gen_params_t */
     int hit_length;
     int hit_eos;
     int client_gone;
@@ -1323,6 +1334,30 @@ static void sf_push(stream_filt_t *sf, const char *p, size_t n) {
     sf_flush_safe(sf, 0);
 }
 
+/* Add a token's text and look for stop strings. Text before a stop string is always sent, the string itself
+ * never: bytes that could be the beginning of one wait in raw_out until the next token decides. */
+static void emit_piece(gen_res_t *gr, const gen_params_t *gp, stream_filt_t *sf, size_t *fed, const char *p, size_t n) {
+    sb_t *o = &gr->raw_out;
+    const size_t old = o->len;
+    sb_append_mem(o, p, n);
+    size_t cut = o->len, hold = 0;
+    for (int i = 0; i < gp->n_stops; i++) {
+        const char *st = gp->stops[i];
+        const size_t sl = strlen(st), from = old >= sl ? old - sl + 1 : 0;   /* a match must end in the new piece */
+        const char *hit = o->len >= sl ? memmem(o->data + from, o->len - from, st, sl) : NULL;
+        if (hit) {
+            const size_t at = (size_t)(hit - o->data);
+            if (!gr->hit_stop_seq || at < cut) { cut = at; gr->stop_seq = st; }
+            gr->hit_stop_seq = 1;
+        } else {
+            const size_t k = partial_tag_len(o->data, o->len, st);
+            if (k > hold) hold = k;
+        }
+    }
+    if (gr->hit_stop_seq) { o->len = cut; o->data[cut] = '\0'; hold = 0; }
+    if (o->len > *fed + hold) { sf_push(sf, o->data + *fed, o->len - hold - *fed); *fed = o->len - hold; }
+}
+
 static int run_generate(srv_state_t *st, const char *prompt_text,
                         const gen_params_t *gp, emit_cb_t cb, void *cb_ctx,
                         gen_res_t *gr) {
@@ -1388,7 +1423,7 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     s.top_k = gp->top_k > 0 ? gp->top_k : st->o->default_top_k;
     s.top_p = gp->top_p > 0.0f ? gp->top_p : st->o->default_top_p;
     s.rep_pen = gp->rep_pen > 0.0f ? gp->rep_pen : st->o->default_rep_pen;
-    s.rng = (uint64_t)srv_now_ns() ^ ((uint64_t)getpid() << 20);
+    s.rng = gp->seed ? gp->seed : (uint64_t)srv_now_ns() ^ ((uint64_t)getpid() << 20);
     /* Speculation is exact for sampling too: every emitted token is drawn
      * from the verify row's own distribution (one rng draw per token, as in
      * the plain loop); the guess is kept only when the draw equals it. */
@@ -1405,27 +1440,11 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     int pending = -1;
     int gen = 0;
 
-    /* Helper macro to emit one token piece and check stop sequences */
+    size_t fed = 0;   /* bytes of raw_out handed to the filter */
 #define EMIT_ONE(tok_id) do { \
     char _sb[64]; \
     int _sn = tok_decode((tokenizer *)tok, (tok_id), _sb, (int)sizeof(_sb)); \
-    if (_sn > 0) { \
-        sb_append_mem(&gr->raw_out, _sb, (size_t)_sn); \
-        for (int _si = 0; _si < gp->n_stops; _si++) { \
-            const char *_st = gp->stops[_si]; \
-            size_t _sl = strlen(_st); \
-            if (_sl > 0 && gr->raw_out.len >= _sl) { \
-                const char *_hit = strstr(gr->raw_out.data + (gr->raw_out.len > _sl + 64 ? gr->raw_out.len - _sl - 64 : 0), _st); \
-                if (_hit) { \
-                    gr->raw_out.len = (size_t)(_hit - gr->raw_out.data); \
-                    gr->raw_out.data[gr->raw_out.len] = '\0'; \
-                    gr->hit_stop_seq = 1; \
-                    break; \
-                } \
-            } \
-        } \
-        if (!gr->hit_stop_seq) sf_push(&sf, _sb, (size_t)_sn); \
-    } \
+    if (_sn > 0) emit_piece(gr, gp, &sf, &fed, _sb, (size_t)_sn); \
 } while (0)
 
     int first = qwen4_sample(m, logits, &s, st->cached_ids, n_proc);
@@ -1494,7 +1513,8 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
 #undef EMIT_ONE
 
     if (!gr->hit_eos && !gr->hit_stop_seq && !sf.dead && gen >= max_new) gr->hit_length = 1;
-    if (!gr->hit_stop_seq && !sf.dead) sf_flush_safe(&sf, 1);
+    if (!sf.dead && gr->raw_out.len > fed) sf_push(&sf, gr->raw_out.data + fed, gr->raw_out.len - fed);
+    if (!sf.dead) sf_flush_safe(&sf, 1);
     gr->client_gone = sf.dead;
     gr->gen_tok = gen;
     gr->decode_s = srv_now_sec() - t1;
@@ -1553,6 +1573,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
     const jval_t *so = j_get(req, "stream_options");
     if (so && so->type == J_OBJ) gp.want_usage = j_bool(so, "include_usage", 0);
     gen_params_add_stop(&gp, j_get(req, "stop"));
+    gen_params_set_seed(&gp, req);
 
     const jval_t *msgs = j_get(req, "messages");
     const jval_t *tools = j_get(req, "tools");
@@ -1709,6 +1730,7 @@ static void handle_oai_completions(srv_state_t *st, int fd, const jval_t *req) {
     gp.stream = j_bool(req, "stream", 0);
     gp.raw = 1;
     gen_params_add_stop(&gp, j_get(req, "stop"));
+    gen_params_set_seed(&gp, req);
     const char *prompt = j_str(req, "prompt", "");
     char id[32];
     snprintf(id, sizeof(id), "cmpl-%llu", (unsigned long long)(g_req_seq++));
@@ -1863,8 +1885,9 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
             }
             const char *sr = po.n_tcs > 0 ? "tool_use" : (gr.hit_length ? "max_tokens" : (gr.hit_stop_seq ? "stop_sequence" : "end_turn"));
             sb_t md; sb_init(&md);
-            sb_printf(&md, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":%d}}",
-                      sr, gr.gen_tok);
+            sb_printf(&md, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":", sr);
+            if (gr.stop_seq) sb_json_cstr(&md, gr.stop_seq); else sb_append(&md, "null");
+            sb_printf(&md, "},\"usage\":{\"output_tokens\":%d}}", gr.gen_tok);
             send_sse_event(fd, "message_delta", md.data, md.len);
             sb_free(&md);
             send_sse_event(fd, "message_stop", "{\"type\":\"message_stop\"}", 23);
@@ -1912,8 +1935,9 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
         sb_append_char(&b, '}');
         first = 0;
     }
-    sb_printf(&b, "],\"stop_reason\":\"%s\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}",
-              sr, gr.prompt_tok, gr.gen_tok);
+    sb_printf(&b, "],\"stop_reason\":\"%s\",\"stop_sequence\":", sr);
+    if (gr.stop_seq) sb_json_cstr(&b, gr.stop_seq); else sb_append(&b, "null");
+    sb_printf(&b, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}", gr.prompt_tok, gr.gen_tok);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
     parsed_out_free(&po);
@@ -1986,6 +2010,7 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
     gp.stream = j_bool(req, "stream", 1); /* Ollama defaults to streaming NDJSON */
     gp.think = j_bool(req, "think", st->o->think);
     if (opt) gen_params_add_stop(&gp, j_get(opt, "stop"));
+    gen_params_set_seed(&gp, opt);
 
     const char *model = j_str(req, "model", st->o->model_name);
     char *prompt = format_chat_prompt(NULL, j_get(req, "messages"), j_get(req, "tools"), gp.think);
@@ -2084,6 +2109,7 @@ static void handle_ollama_generate(srv_state_t *st, int fd, const jval_t *req) {
     gp.raw = j_bool(req, "raw", 0);
     gp.think = j_bool(req, "think", st->o->think);
     if (opt) gen_params_add_stop(&gp, j_get(opt, "stop"));
+    gen_params_set_seed(&gp, opt);
 
     const char *model = j_str(req, "model", st->o->model_name);
     const char *pstr = j_str(req, "prompt", "");
@@ -2179,7 +2205,7 @@ static void handle_api_tags(srv_state_t *st, int fd) {
     sb_json_cstr(&b, st->o->model_name);
     sb_append(&b, ",\"model\":");
     sb_json_cstr(&b, st->o->model_name);
-    sb_printf(&b, ",\"modified_at\":\"%s\",\"size\":9752076384,\"digest\":\"fold8-qwen4\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen4exp\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"UD-IQ1_S\"}}]}", ts);
+    sb_printf(&b, ",\"modified_at\":\"%s\",\"size\":%lld,\"digest\":\"fold8-qwen4\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen4exp\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"UD-IQ1_S\"}}]}", ts, (long long)st->o->model_bytes);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
 }
@@ -2331,7 +2357,7 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
             sb_json_cstr(&pb, o->model_name);
             sb_append(&pb, ",\"model\":");
             sb_json_cstr(&pb, o->model_name);
-            sb_printf(&pb, ",\"size\":9752076384,\"context_length\":%d,\"size_vram\":0}]}", n_ctx);
+            sb_printf(&pb, ",\"size\":%lld,\"context_length\":%d,\"size_vram\":0}]}", (long long)o->model_bytes, n_ctx);
             send_http(cfd, 200, "OK", "application/json", pb.data, pb.len);
             sb_free(&pb);
         } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/show") == 0) {

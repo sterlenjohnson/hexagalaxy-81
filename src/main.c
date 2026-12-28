@@ -11,6 +11,7 @@
 #include "gpu.h"
 #include "npu.h"
 #include <stdio.h>
+#include <sys/stat.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -671,6 +672,20 @@ static void guess_time(guess_ctl *g, int ng, int nd, double dr, double ver, int 
     g->tok = g->tok * 0.97 + tokens; g->ms = g->ms * 0.97 + dr + ver;
 }
 
+/* bytes on disk: the file, or every part of NAME-00001-of-0000N.gguf, plus a second file */
+static int64_t model_files_bytes(const char *path, const char *extra) {
+    struct stat sb; int64_t t = 0; int n = 1;
+    const char *p = path ? strstr(path, "-00001-of-") : NULL;
+    if (p) n = atoi(p + 10);
+    for (int i = 1; path && i <= n && i <= 999; i++) {
+        char f[4096]; snprintf(f, sizeof f, "%s", path);
+        if (p) { char d[8]; snprintf(d, sizeof d, "%05d", i); memcpy(f + (p - path) + 1, d, 5); }
+        if (stat(f, &sb) == 0) t += sb.st_size;
+    }
+    if (extra && stat(extra, &sb) == 0) t += sb.st_size;
+    return t;
+}
+
 static int run_qwen4(const opts *o) {
     if (att_start(o, MEDIA_QWEN)) return 1;
     double tl = now_sec();
@@ -721,6 +736,7 @@ static int run_qwen4(const opts *o) {
         so.port = o->port > 0 ? o->port : 8080;
         so.model_name = mname;
         so.model_path = o->model;
+        so.model_bytes = model_files_bytes(o->model, o->engram);
         so.think = o->think;
         so.no_mtp_spec = o->no_mtp_spec;
         so.default_temp = o->temp;
