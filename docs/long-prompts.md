@@ -1,4 +1,7 @@
-# Long prompts (2026-12-28)
+# Long prompts on the CPU (2026-12-28)
+
+Since then the NPU reads prompts, two to three times as fast: [npu-matmul.md](npu-matmul.md). This page describes
+the CPU path, which is still used without the NPU library.
 
 Qwen4, `/foreground` cpuset (cores 0-5), 1 GB expert cache, dense pin off. The phone was warm, so compare
 rows within a table; a cool phone is faster.
@@ -47,6 +50,9 @@ Reading short texts: 0.0067. The 100 questions give the same 95 right answers as
 | 2 | 32.3 | 42.1 | +30% |
 | 3 | 37.2 | 46.8 | +26% |
 
+Pair 3 ran with pinned dense weights and the default batch size of that build; the arms differed only in
+the attention.
+
 The phase aimed at 90 tok/s for 4K prompts on a cool phone. That was not measured: the phone stayed warm
 (44-47 C at the start of every run). At these clocks the CPU is about half way there; the rest has to come
 from the NPU.
@@ -56,4 +62,4 @@ from the NPU.
 `FOLD8_Q4_PREFILL_B=2048` unpacks each expert half as often. With SME attention it was 2.7% slower in one
 clean pair and 5.6% faster in the other, and the lowest free memory falls by 300-500 MB. A third pair was
 disturbed by other work on the phone and is not counted. The default stays at 1,024. Quality is fine
-(0.0101 and 0.0133), so it can be tried again once the experts run on the NPU.
+(0.0101 and 0.0133), and with the experts on the NPU it is worth it and used.

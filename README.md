@@ -57,8 +57,9 @@ Hexagon SDK (default `$HOME/hexsdk/6.7.0.0`, or set `HEXAGON_SDK_ROOT`).
   the vendor graphics libraries into `tools/gpu/out/icd`, then start `fold8` with
   `OCL_ICD_VENDORS=$PWD/tools/gpu/out/icd LD_LIBRARY_PATH=$PWD/tools/gpu/out/icd`.
 - **`--npu`** needs `tools/htp/out/fastrpc_lib`, which `tools/htp/run_fastrpc_test.sh` builds.
-- **Qwen4** also tries to run its GDN blocks on the NPU by default (`FOLD8_NPU_GDN=0` turns this
-  off). `tools/htp/build_hmx_gdn.sh` builds that library. It also needs an `llvm-mc` with HMX
+- **Qwen4** reads prompts on the NPU by default: about 270 tok/s at 1K tokens and 230 at 4K, against 135 and 75
+  with only its GDN blocks there (`FOLD8_NPU_MM=0`). `FOLD8_NPU_GDN=0` turns it off.
+  `INSTALL=1 tools/htp/build_npu_mm.sh MODEL.gguf` builds, tests and installs that library. It also needs an `llvm-mc` with HMX
   support and a copy of hexagon-qwen4 in `~/refs/hexagon-qwen4`. Without the library the engine
   stays on the CPU.
 
@@ -76,7 +77,8 @@ differ from the table above, the table is newer.
 - [Engine design, device notes, and TL;DR](docs/design.md)
 - [Validation and benchmarks](docs/validation-benchmarks.md)
 - [Testing](docs/testing.md)
-- [Long prompts](docs/long-prompts.md)
+- [Reading prompts on the NPU](docs/npu-matmul.md)
+- [Long prompts on the CPU](docs/long-prompts.md)
 - [Optimization log: 2026-12-17 to 2026-12-19](docs/optimization-2026-12-17-19.md)
 - [Optimization log: 2026-12-20 to 2026-12-22](docs/optimization-2026-12-20-22.md)
 - [Hexagon NPU and FastRPC](docs/hexagon.md)

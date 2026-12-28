@@ -23,6 +23,7 @@ typedef union { rbuf buf; uint64_t h64; } rarg;
 struct rpc_unsigned_module { int domain; int enable; };
 #define MAKE_SC(m, i, o) (((uint32_t)(m) << 24) | ((uint32_t)(i) << 16) | ((uint32_t)(o) << 8))
 #define HMX_FP16_MODE 0x484d5803u
+#define NPU_MM_VERSION 3u     /* same as MM_VERSION in tools/htp/npu_mm.h */
 
 /* q4_cmd_hmx_dn_t (reference q4_npu_cmd.h), padded to the 128-byte packet */
 typedef struct {
@@ -58,7 +59,8 @@ static struct {
     int (*rclose)(uint64_t);
     void *(*ralloc)(int, uint32_t, int);
     uint8_t *arena, *st, *y, *ly_pool;
-    size_t arena_sz;
+    size_t arena_sz, extra_off;     /* extra: npu_mm buffers at the end, 0 = none */
+    int (*mmap_fd)(int, int, void *, int, size_t, int);
     int mbox;                       /* 1: mailbox worker */
     volatile uint32_t *mb;
     pthread_t th; volatile int irc; long invokes; volatile int th_done;
@@ -104,7 +106,7 @@ static inline float h2f(uint16_t u) { _Float16 h; memcpy(&h, &u, 2); return (flo
 int npu_gdn_ready(void) { return G.up; }
 double npu_gdn_last_us(void) { return G.last_us; }
 
-int npu_gdn_init(int n_layers) {
+int npu_gdn_init(int n_layers, size_t extra) {
     if (G.up) return 0;
     if (G.failed) return -1;
     G.failed = 1;
@@ -134,6 +136,15 @@ int npu_gdn_init(int n_layers) {
         return -1;
     }
     G.arena_sz = OFF_LY + (size_t)n_layers * LY_SIZE;
+    if (extra) {      /* a library without matmul jobs would take one for a GDN job: ask first */
+        uint32_t cap[2] = { 0 };
+        rarg q[1]; q[0].buf.pv = cap; q[0].buf.nLen = sizeof cap;
+        G.mmap_fd = dlsym(lib, "fastrpc_mmap");
+        if (G.mmap_fd && !G.rinv(G.hd, MAKE_SC(12, 0, 1), q) && cap[0] == NPU_MM_VERSION) {
+            G.extra_off = (G.arena_sz + 4095) & ~(size_t)4095;
+            G.arena_sz = G.extra_off + extra;
+        } else fprintf(stderr, "npu mm: the DSP library is too old (build: tools/htp/build_npu_mm.sh)\n");
+    }
     G.arena = G.ralloc(25, 1, (int)G.arena_sz);
     G.mb = G.ralloc(25, 1, 4096);
     G.lys = calloc((size_t)n_layers, sizeof *G.lys);
@@ -249,6 +260,54 @@ void npu_gdn_bufs(npu_gdn_io *io) {
     io->y = (const uint16_t *)G.y;
 }
 
+void npu_gdn_post(const uint32_t *words, int n) {
+    volatile uint32_t *mb = G.mb;
+    for (int i = 0; i < n; i++) mb[4 + i] = words[i];
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    mb[0] = ++G.seq;
+    flush_range((const void *)mb, 64);
+}
+
+int npu_gdn_wait(double *dsp_us) {
+    volatile uint32_t *mb = G.mb;
+    const uint32_t seq = G.seq;
+    double w0 = now_us();
+    for (long spins = 0;; spins++) {
+        cflush(&mb[16]);
+        if (__atomic_load_n(&mb[16], __ATOMIC_ACQUIRE) == seq) break;
+        if ((spins & 255) == 255) {
+            if (G.th_done || now_us() - w0 > 5e6) {
+                fprintf(stderr, "npu_gdn: worker job %u timed out (invoke rc %d, %ld invokes, done %u)\n",
+                        seq, G.irc, G.invokes, mb[16]);
+                return -1;
+            }
+            sched_yield();
+        }
+    }
+    cflush(&mb[16]);
+    *dsp_us = mb[18];
+    if (!mb[19]) { fprintf(stderr, "npu_gdn: worker job %u failed\n", seq); return -1; }
+    return 0;
+}
+
+void *npu_gdn_extra(uint32_t *off) {
+    if (!G.up || !G.mbox || !G.extra_off) return NULL;
+    *off = (uint32_t)G.extra_off;
+    return G.arena + G.extra_off;
+}
+
+int npu_gdn_map(const void *va, int fd, size_t size, uint32_t *dsp_va) {
+    int rc = G.mmap_fd(3 /* CDSP */, fd, (void *)(uintptr_t)va, 0, size, 3 /* FASTRPC_MAP_FD_DELAYED */);
+    if (rc) { fprintf(stderr, "npu mm: fastrpc_mmap %zu MB: %#x\n", size >> 20, rc); return -1; }
+    uint32_t in[2] = { (uint32_t)fd, (uint32_t)size }, out[2] = { 1, 0 };
+    rarg a[2];
+    a[0].buf.pv = in; a[0].buf.nLen = sizeof in; a[1].buf.pv = out; a[1].buf.nLen = sizeof out;
+    rc = G.rinv(G.hd, MAKE_SC(3, 1, 1), a);
+    if (rc || out[0] || !out[1]) { fprintf(stderr, "npu mm: DSP map %zu MB: rc %#x/%#x\n", size >> 20, rc, out[0]); return -1; }
+    *dsp_va = out[1];
+    return 0;
+}
+
 int npu_gdn_run(npu_gdn_layer *L, int B) {
     if (!G.up || !L || B < 1 || B > NPU_GDN_MAXB) return -1;
     {   /* FOLD8_NPU_FAIL_AT=<n>: test the CPU takeover, job n fails with a half-written state */
@@ -260,30 +319,13 @@ int npu_gdn_run(npu_gdn_layer *L, int B) {
     memcpy(mt->la_norm, L->norm_w, sizeof mt->la_norm);
     if (G.mbox) {
         flush_range(mt, sizeof *mt);
-        volatile uint32_t *mb = G.mb;
-        mb[4] = (uint32_t)B; mb[5] = (uint32_t)(L->blk - G.arena); mb[6] = OFF_ST + ST_META;
-        mb[7] = OFF_ST + ST_QKV; mb[8] = OFF_ST + ST_Z16; mb[9] = OFF_Y;
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        uint32_t seq = ++G.seq;
-        mb[0] = seq;
-        flush_range((const void *)mb, 64);
-        double w0 = now_us();
-        for (long spins = 0;; spins++) {
-            cflush(&mb[16]);
-            if (__atomic_load_n(&mb[16], __ATOMIC_ACQUIRE) == seq) break;
-            if ((spins & 255) == 255) {
-                if (G.th_done || now_us() - w0 > 5e6) {
-                    fprintf(stderr, "npu_gdn: worker job %u timed out (invoke rc %d, %ld invokes, done %u)\n",
-                            seq, G.irc, G.invokes, mb[16]);
-                    return -1;
-                }
-                sched_yield();
-            }
-        }
-        cflush(&mb[16]);
-        G.sum_wall += now_us() - w0; G.sum_dsp += mb[18]; G.calls++;
-        G.last_us = mb[18];
-        if (!mb[19]) { fprintf(stderr, "npu_gdn: worker job %u failed\n", seq); return -1; }
+        const uint32_t job[8] = { (uint32_t)B, (uint32_t)(L->blk - G.arena), OFF_ST + ST_META,
+                                  OFF_ST + ST_QKV, OFF_ST + ST_Z16, OFF_Y, 0, 0 };
+        double w0 = now_us(), us;
+        npu_gdn_post(job, 8);
+        if (npu_gdn_wait(&us)) return -1;
+        G.sum_wall += now_us() - w0; G.sum_dsp += us; G.calls++;
+        G.last_us = us;
         return 0;
     }
     dn_cmd c;

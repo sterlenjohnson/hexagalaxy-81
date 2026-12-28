@@ -4,7 +4,9 @@
 |---|---|---|
 | `make test` | 24 kernel tests; also run on every pull request | nothing |
 | `make test-model` | kernels on real weights | Qwen4 files, `libggml` |
-| `tools/regress.sh [case...]` | greedy output md5s of Qwen4, Dory, Gemma and Inkling against `tools/regress.txt`; speculative output equals plain | the models |
+| `tools/htp/build_npu_mm.sh MODEL [reps] [seconds]` | builds the NPU library; every weight type against `src/quant.c`, sigmoid, stress run | Hexagon SDK, Qwen4 |
+| `FOLD8_NPU_CHECK=1` | the CPU repeats every NPU expert and hyper-connection step of a run | Qwen4 |
+| `bash tools/regress.sh [case...]` | greedy output md5s of Qwen4, Dory, Gemma and Inkling against `tools/regress.txt`; speculative output equals plain | the models |
 | `tools/quality.sh TAG [ENV=..]` | KL, NLL and top choice against the all-f32 reference (`--ref` builds it once) | Qwen4, 1 GB disk |
 | `tools/ask.py TAG [ENV=..] -- ARGS` | 100 short questions | a model |
 | `tools/ab.sh` | paired speed comparison with cooldown | the models |
@@ -15,14 +17,16 @@ available memory falls under 700 MB, before Android kills Termux.
 ## A change becomes a default when
 
 - the md5s are unchanged, or every row of `quality.sh` stays at KL 0.02 or less;
-- `ab.sh` names it the winner: at least three pairs, ahead in each, 5% or more on average.
+- `ab.sh` names it the winner: ahead in every pair, by 15% on average over three pairs or by 5% over five.
+  (Three pairs and 5% were not enough: two arms that ran the same code by mistake gave +8.6% in 3 of 3.)
 
 `regress.sh` and `quality.sh` use `FOLD8_ROUTE_SWAP=-1`. The default cache swap depends on when
 flash reads finish, so its text can differ between runs. The Gemma cases fix the draft length for a
 similar reason: with little free memory Gemma drafts up to 7 tokens instead of 4, and the other batch
 sizes can flip a near-tie word. Drafting 4 tokens gives the same text as no drafting; 7 does not always.
 
-Run nothing else during `ab.sh`, on the NPU either.
+Run nothing else during `ab.sh`, on the NPU either. Give it `MUST=<regex>` so it stops when arm B does not
+really run the code under test.
 
 ## Recorded on 2026-12-28 (Qwen4 defaults before SME attention, exact routing)
 
