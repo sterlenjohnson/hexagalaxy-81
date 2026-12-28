@@ -1,0 +1,10 @@
+<|im_start|>user
+My sourdough comes out flat and dense even though the starter doubles in about five hours. I use 75% hydration and proof it overnight in the fridge. What am I doing wrong?<|im_end|>
+<|im_start|>assistant
+Since your starter doubles in five hours, it is probably healthy, so I would look at the bulk fermentation first. A dense, flat loaf usually means one of three things:
+
+1. **Under-fermented dough.** The dough should grow by about 50 to 75 percent before you shape it. In a cool kitchen that can take eight hours or more.
+2. **Weak gluten.** At 75% hydration, do three or four sets of stretch and folds during the first two hours.
+3. **Loose shaping.** Build tension on the surface so the loaf rises up instead of spreading out.
+
+Try a straight-sided container so that you can see the growth clearly.<|im_end|>

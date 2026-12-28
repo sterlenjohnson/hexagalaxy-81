@@ -13,7 +13,7 @@ G4=$D/gemma4/e4b/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf
 DO=$(ls "$D"/dory2/*.gguf 2>/dev/null | grep -v mmproj | head -1)
 I2=$(ls "$D"/inkling2/*.gguf 2>/dev/null | grep -viE 'mmproj|dspark' | head -1)
 CODE="Write a Python function that returns the n-th Fibonacci number, then explain it."
-LONG="$(cat tools/regress_long.txt)
+LONG="$(cat tools/texts/long.txt)
 Summarize the text above."
 # exact routing and no hot-list writes: the text then depends only on the binary
 export FOLD8_ROUTE_SWAP=-1 FOLD8_HOT_EXPERTS=0

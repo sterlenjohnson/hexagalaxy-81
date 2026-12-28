@@ -1,113 +1,59 @@
 #!/usr/bin/env python3
-"""Step-2 fidelity matrix for teacher-forced logits dumps (stdlib only).
+"""Score teacher-forced logit dumps (fold8 --tf-logits) against a base dump.
 
-Usage: tf_metrics.py <ref_ids.txt> <base.bin> <arm.bin> [arm2.bin ...]
+Usage: tf_metrics.py [--from N] [--stride N] [--raw] <ids.txt> <base.bin> <arm.bin>...
 
-ref_ids.txt: whitespace-separated token ids of the reference sequence (from
---dump-tokens). Row r of each dump = next-token distribution P(. | ref[0..r])
-(n_vocab f32), so rows == len(ids) and n_vocab = filesize/4/len(ids).
-Compared metrics per position r (true next token = ids[r+1]):
-  - KL(P_base || P_arm): full-vocab softmax, mean + max
-  - NLL of the true next token under each arm, and the delta
-  - logit cosine, mean + min
-  - top-10 overlap (mean) and argmax agreement
+Row r of a dump holds the f32 logits P(. | ids[0..N + r*stride]); the true next token is the
+id after it. Reports KL(base || arm) over the full vocabulary, the NLL of the true next token
+and argmax agreement. Files are memory-mapped and read a row at a time: dumps are 1 MB per
+position. --raw prints one line per arm for tools/quality.sh:
+    rows kl_sum kl_max nll_base_sum nll_arm_sum argmax_hits
 """
-import array
-import heapq
-import math
-import operator
-import sys
+import argparse
+import os
 
-mul = operator.mul
-exp = math.exp
+import numpy as np
 
 
-def load(path):
-    with open(path, "rb") as f:
-        b = f.read()
-    v = array.array("f")
-    v.frombytes(b)
-    return v
+def logp(x):
+    x = x.astype(np.float64)
+    x -= x.max()
+    return x - np.log(np.exp(x).sum())
 
 
 def main():
-    ref_path, base_path = sys.argv[1], sys.argv[2]
-    arms = sys.argv[3:]
-    ids = [int(t) for t in open(ref_path).read().split()]
-    vb = load(base_path)
-    assert len(vb) % len(ids) == 0, "dump size not a multiple of ref len"
-    n_vocab = len(vb) // len(ids)
-    rows = len(ids) - 1  # last row has no true-next token in ids
-    print("positions: %d (ref ids %d, n_vocab %d)" % (rows, len(ids), n_vocab))
-
-    base_lse = [0.0] * rows
-    base_top = [None] * rows
-    base_nll = [0.0] * rows
-    for r in range(rows):
-        x = vb[r * n_vocab : (r + 1) * n_vocab]
-        m = max(x)
-        s = 0.0
-        for v in x:
-            s += exp(v - m)
-        lse = m + math.log(s)
-        base_lse[r] = lse
-        base_nll[r] = -(x[ids[r + 1]] - lse)
-        base_top[r] = set(heapq.nlargest(10, range(n_vocab), x.__getitem__))
-
-    for arm in arms:
-        va = load(arm)
-        rr = min(rows, len(va) // n_vocab)
-        kl_sum = kl_max = cos_sum = cos_min = ov_sum = am = nll_a = 0.0
-        # position buckets: shows state-compounding vs per-step noise
-        buckets = [(0, 10), (10, 40), (40, 90), (90, rr)]
-        bstats = [[0.0, 0.0, 0] for _ in buckets]  # cos_sum, kl_sum, n
-        for r in range(rr):
-            xa = va[r * n_vocab : (r + 1) * n_vocab]
-            xb = vb[r * n_vocab : (r + 1) * n_vocab]
-            ma = max(xa)
-            sa = 0.0
-            for v in xa:
-                sa += exp(v - ma)
-            lse_a = ma + math.log(sa)
-            lse_b = base_lse[r]
-            kl = 0.0
-            for i in range(n_vocab):
-                pb = exp(xb[i] - lse_b)
-                if pb > 1e-9:
-                    kl += pb * ((xb[i] - lse_b) - (xa[i] - lse_a))
-            kl_sum += kl
-            if kl > kl_max:
-                kl_max = kl
-            nll_a += -(xa[ids[r + 1]] - lse_a)
-            dot = sum(map(mul, xa, xb))
-            na = sum(map(mul, xb, xb))
-            nb = sum(map(mul, xa, xa))
-            cos = dot / math.sqrt(na * nb) if na > 0 and nb > 0 else 1.0
-            cos_sum += cos
-            if r == 0 or cos < cos_min:
-                cos_min = cos
-            ta = set(heapq.nlargest(10, range(n_vocab), xa.__getitem__))
-            ov_sum += len(ta & base_top[r]) / 10.0
-            # argmax agreement (index of the max; no float-equality precheck)
-            am += 1.0 if xa.index(ma) == xb.index(max(xb)) else 0.0
-            for bi, (lo, hi) in enumerate(buckets):
-                if lo <= r < hi:
-                    bstats[bi][0] += cos
-                    bstats[bi][1] += kl
-                    bstats[bi][2] += 1
-                    break
-        nb_mean = sum(base_nll[:rr]) / rr
-        na_mean = nll_a / rr
-        print("%-34s KL mean %.5f max %.5f | NLL base %.4f arm %.4f delta %+.4f | "
-              "cos mean %.8f min %.8f | top10 %.2f/10 | argmax %.1f%%"
-              % (arm.split("/")[-1], kl_sum / rr, kl_max, nb_mean, na_mean,
-                 na_mean - nb_mean, cos_sum / rr, cos_min, ov_sum / rr,
-                 100 * am / rr))
-        for bi, (lo, hi) in enumerate(buckets):
-            n = bstats[bi][2]
-            if n:
-                print("    pos %3d-%3d: cos %.8f  KL %.5f  (n=%d)"
-                      % (lo, hi - 1, bstats[bi][0] / n, bstats[bi][1] / n, n))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--from", dest="start", type=int, default=0)
+    ap.add_argument("--stride", type=int, default=1)
+    ap.add_argument("--raw", action="store_true")
+    ap.add_argument("ids"), ap.add_argument("base"), ap.add_argument("arms", nargs="+")
+    a = ap.parse_args()
+    ids = [int(t) for t in open(a.ids).read().split()]
+    pos = list(range(a.start, len(ids), a.stride))
+    size = os.path.getsize(a.base)
+    if size % (4 * len(pos)):
+        raise SystemExit("%s: %d bytes do not fit %d rows" % (a.base, size, len(pos)))
+    nv = size // 4 // len(pos)
+    base = np.memmap(a.base, np.float32, "r", shape=(len(pos), nv))
+    use = [r for r, p in enumerate(pos) if p + 1 < len(ids)]
+    for arm in a.arms:
+        if os.path.getsize(arm) != size:
+            raise SystemExit("%s: size differs from the base dump" % arm)
+        x = np.memmap(arm, np.float32, "r", shape=(len(pos), nv))
+        kl = []; nb = na = 0.0; hit = 0
+        for r in use:
+            lb, lx = logp(base[r]), logp(x[r])
+            if not np.isfinite(lx).all():
+                raise SystemExit("%s: row %d is not finite" % (arm, r))
+            kl.append(float((np.exp(lb) * (lb - lx)).sum()))
+            t = ids[pos[r] + 1]; nb -= lb[t]; na -= lx[t]
+            hit += int(lb.argmax() == lx.argmax())
+        n = len(use)
+        if a.raw:
+            print(n, sum(kl), max(kl), nb, na, hit)
+        else:
+            print("%-30s n %d  KL mean %.5f median %.5f max %.5f | NLL %.4f -> %.4f (%+.4f) | argmax %.1f%%"
+                  % (os.path.basename(arm), n, sum(kl) / n, sorted(kl)[n // 2], max(kl), nb / n, na / n, (na - nb) / n, 100 * hit / n))
 
 
 if __name__ == "__main__":

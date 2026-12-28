@@ -1,0 +1,100 @@
+What is 17 * 23? Answer with the number only.|391
+What is 144 / 12 + 9? Answer with the number only.|21
+What is 1000 - 387? Answer with the number only.|613
+A shirt costs $40 and is reduced by 15%. What is the new price in dollars? Answer with the number only.|34
+A train travels 180 km in 2.5 hours. What is its average speed in km/h? Answer with the number only.|72
+Tom has 3 boxes with 12 pencils each and gives away 7 pencils. How many are left? Answer with the number only.|29
+What is the next number: 2, 6, 12, 20, 30, ? Answer with the number only.|42
+What is 2 to the power of 11? Answer with the number only.|2048
+How many minutes are in 3.5 hours? Answer with the number only.|210
+If 5 machines make 5 parts in 5 minutes, how many minutes do 100 machines need for 100 parts? Answer with the number only.|5
+A bat and a ball cost $1.10 together. The bat costs $1.00 more than the ball. How many cents does the ball cost? Answer with the number only.|5
+What is the sum of the first 10 positive integers? Answer with the number only.|55
+What is the capital of Australia? One word.|canberra
+Which planet is closest to the sun? One word.|mercury
+Who wrote Pride and Prejudice? Last name only.|austen
+What is the chemical symbol for potassium? Symbol only.|k
+In which year did the Berlin Wall fall? Year only.|1989
+Which ocean lies between Africa and Australia? One word.|indian
+What is the largest organ of the human body? One word.|skin
+Which country has the city of Marrakesh? One word.|morocco
+Which gas do plants take in for photosynthesis? Name it in words.|carbon dioxide
+Who painted the Sistine Chapel ceiling? One word.|michelangelo
+What does this Python print: print(len("banana") * 2) ? Answer only with the output.|12
+What does this Python print: print([x*x for x in range(4)]) ? Answer only with the output.|[0, 1, 4, 9]
+What does this Python print: print("abc"[::-1]) ? Answer only with the output.|cba
+What does this Python print: print(7 // 2, 7 % 2) ? Answer only with the output.|3 1
+What does this Python print: print(sorted([3,1,2])[-1]) ? Answer only with the output.|3
+What does this Python print: s = 0\nfor i in range(1, 5): s += i\nprint(s) ? Answer only with the output.|10
+All roses are flowers. Some flowers fade quickly. Can we conclude that some roses fade quickly? Answer yes or no.|no
+Anna is taller than Ben. Ben is taller than Carl. Who is the shortest? One word.|carl
+If yesterday was Tuesday, what day is tomorrow? One word.|thursday
+Which word does not belong: apple, banana, carrot, cherry? One word.|carrot
+What is the opposite of "ancient"? One word.|modern
+Translate to English: "Der Hund schläft." |the dog
+Translate to French: "Good night" |bonne nuit
+Spell the word "stream" backwards.|maerts
+How many letters are in the word "elephant"? Number only.|8
+What is the plural of "mouse" (the animal)? One word.|mice
+Sort these numbers from small to large: 9, 4, 7, 1. Answer with the list only.|1, 4, 7, 9
+I have two coins that total 30 cents, and one of them is not a nickel. Which two US coins are they?|quarter
+What is 48 * 25? Answer with the number only.|1200
+What is 15% of 260? Answer with the number only.|39
+What is 7 squared plus 6 squared? Answer with the number only.|85
+A recipe for 4 people needs 300 g of flour. How many grams are needed for 10 people? Answer with the number only.|750
+How many seconds are in 2 hours? Answer with the number only.|7200
+What is the greatest common divisor of 84 and 36? Answer with the number only.|12
+A rectangle is 9 cm by 14 cm. What is its area in square centimetres? Answer with the number only.|126
+Solve for x: 3x + 7 = 31. Answer with the number only.|8
+What is the average of 12, 18 and 33? Answer with the number only.|21
+What is 1001 in binary written as a decimal number? Answer with the number only.|9
+What is the next prime number after 31? Answer with the number only.|37
+A car uses 6 litres per 100 km. How many litres does it use for 350 km? Answer with the number only.|21
+How many degrees do the angles of a triangle add up to? Answer with the number only.|180
+Lena is 4 years older than Max. Together they are 26. How old is Max? Answer with the number only.|11
+What is 5 factorial? Answer with the number only.|120
+What is the capital of Canada? One word.|ottawa
+What is the capital of Turkey? One word.|ankara
+What is the largest planet in the solar system? One word.|jupiter
+Who wrote the play Hamlet? Last name only.|shakespeare
+What is the chemical symbol for gold? Symbol only.|au
+In which year did humans first land on the Moon? Year only.|1969
+Which metal is liquid at room temperature? One word.|mercury
+What is the longest bone in the human body? One word.|femur
+Which country gave the Statue of Liberty to the United States? One word.|france
+Which language is spoken in Brazil? One word.|portuguese
+What is the freezing point of water in degrees Fahrenheit? Number only.|32
+Who developed the theory of general relativity? Last name only.|einstein
+Which organ pumps blood through the body? One word.|heart
+How many players does a football (soccer) team have on the field? Number only.|11
+What is the currency of Japan? One word.|yen
+What does this Python print: print(len({1, 2, 2, 3})) ? Answer only with the output.|3
+What does this Python print: print("a,b,c".split(",")[1]) ? Answer only with the output.|b
+What does this Python print: print(2 ** 3 ** 1) ? Answer only with the output.|8
+What does this Python print: print(sum(range(5))) ? Answer only with the output.|10
+What does this Python print: print("Hello"[1:3]) ? Answer only with the output.|el
+What does this Python print: print(10 % 4 + 10 // 4) ? Answer only with the output.|4
+What does this Python print: print(max("apple", "pear", key=len)) ? Answer only with the output.|apple
+What does this Python print: x = [1, 2]; y = x; y.append(3); print(len(x)) ? Answer only with the output.|3
+In C, what is the value of 7 / 2 with integers? Number only.|3
+Which HTTP status code means "Not Found"? Number only.|404
+Which SQL keyword removes rows from a table? One word.|delete
+What is the time complexity of binary search in a sorted array? Answer in big O notation only.|log
+All cats are mammals. Tom is a cat. Is Tom a mammal? Answer yes or no.|yes
+If it rains, the street is wet. The street is not wet. Did it rain? Answer yes or no.|no
+Which is heavier: a kilogram of feathers or two kilograms of iron? Answer "feathers" or "iron".|iron
+A farmer has 17 sheep. All but 9 run away. How many are left? Number only.|9
+If today is Friday, what day will it be in 10 days? One word.|monday
+Paul's mother has three children: Anna, Bea and who? One word.|paul
+Which number does not belong: 2, 4, 7, 8? Number only.|7
+Translate to English: "La biblioteca está cerrada." |library
+Translate to German: "Thank you" |danke
+Translate to Spanish: "water". One word.|agua
+What is the past tense of "to go"? One word.|went
+What is the opposite of "expand"? One word.|contract
+How many vowels are in the word "education"? Number only.|5
+Which word is spelled correctly: "recieve" or "receive"? One word.|receive
+What is the plural of "child"? One word.|children
+Put these words in alphabetical order: pear, apple, mango. Answer with the list only.|apple, mango, pear
+Is the sentence "She don't like tea." grammatically correct? Answer yes or no.|no
+Is the review "The battery died after an hour and support never replied." positive or negative? One word.|negative
