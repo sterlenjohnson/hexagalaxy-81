@@ -4401,8 +4401,10 @@ static void gdnb_worker(void *arg, int tid, int nt, int n) {
  * tools/htp/hmx_gdn_skel.c) for batched GDN with T >= FOLD8_NPU_GDN_MINT and
  * no speculative checkpoint. The DSP block becomes the authoritative state
  * (L->ngl_live); gdn_sync() copies it back before any CPU use. */
+static int gdn_npu_lost;   /* the DSP session died: CPU from here on */
 static int gdn_npu_on(void) {
     static int v = -1;
+    if (gdn_npu_lost) return 0;
     if (v < 0) v = q4_env_flag("FOLD8_NPU_GDN", 1);
     return v;
 }
@@ -8146,8 +8148,10 @@ static void gdn_npu_worker(void *arg, int tid, int nt, int n) {
         npu_gdn_cache_flush(z16, 4096 * 2);
     }
 }
-/* run conv + recurrence of T tokens on the DSP; out [T][4096] engine order */
-static void gdn_npu_batch(qwen4_model *m, q4_layer *L, int T, float *out, size_t out_stride, double *pg0) {
+/* run conv + recurrence of T tokens on the DSP; out [T][4096] engine order.
+ * -1: the DSP went away (another app can take the whole CDSP down); every
+ * layer's state is back on the CPU as it was before this call */
+static int gdn_npu_batch(qwen4_model *m, q4_layer *L, int T, float *out, size_t out_stride, double *pg0) {
     q4_batch *B = &m->B;
     if (!L->ngl_live) {
         npu_gdn_load(L->ngl, L->ngl_zero ? NULL : L->ssm_state, L->ngl_zero ? NULL : L->conv_state);
@@ -8156,6 +8160,7 @@ static void gdn_npu_batch(qwen4_model *m, q4_layer *L, int T, float *out, size_t
     gdn_npu_job j = { B->qkvz, 12288, B->ba, (const float *)L->ssm_a->data, (const float *)L->ssm_dt->data,
                       0, { 0 }, out, out_stride, 0 };
     npu_gdn_bufs(&j.io);
+    npu_gdn_save(L->ngl);
     for (int t0 = 0; t0 < T; t0 += NPU_GDN_MAXB) {
         int b = T - t0 < NPU_GDN_MAXB ? T - t0 : NPU_GDN_MAXB;
         j.t0 = t0; j.drain = 0;
@@ -8163,8 +8168,11 @@ static void gdn_npu_batch(qwen4_model *m, q4_layer *L, int T, float *out, size_t
         else gdn_npu_worker(&j, 0, 1, b);
         if (pf_on()) { double t1 = pf_now(); pf_stage[PFS_GDN_PRE] += t1 - *pg0; *pg0 = t1; }
         if (npu_gdn_run(L->ngl, b)) {
-            fprintf(stderr, "npu gdn: DSP call failed mid-prefill; state lost, aborting\n");
-            abort();
+            fprintf(stderr, "npu gdn: DSP lost, continuing on the CPU\n");
+            npu_gdn_undo(L->ngl);
+            gdn_sync_all(m);
+            gdn_npu_lost = 1;
+            return -1;
         }
         if (pf_on()) { double t1 = pf_now(); pf_stage[PFS_GDN_REC] += t1 - *pg0; *pg0 = t1; }
         j.drain = 1;
@@ -8172,6 +8180,7 @@ static void gdn_npu_batch(qwen4_model *m, q4_layer *L, int T, float *out, size_t
         else gdn_npu_worker(&j, 0, 1, b);
         if (pf_on()) { double t1 = pf_now(); pf_stage[PFS_GDN_PRE] += t1 - *pg0; *pg0 = t1; }
     }
+    return 0;
 }
 
 /* Fused single-dispatch GDN (conv1d+SiLU + Q/K L2-norm + beta/gate +
@@ -8310,8 +8319,8 @@ static void gdn_layer_batch(qwen4_model *m, q4_layer *L, int T,
         matmul_n(m, 2, ty, wp, no, cs, c->n_embd, x, T);
     }
     if (pf_on()) { double t1 = pf_now(); pf_stage[PFS_GDN_IN] += t1 - pg0; pg0 = t1; }
-    if (!ckpt && T >= gdn_npu_mint() && gdn_npu_on() && row == 12288 && gdn_npu_setup(m)) {
-        gdn_npu_batch(m, L, T, B->ssm_final, (size_t)v_dim, &pg0);
+    if (!ckpt && T >= gdn_npu_mint() && gdn_npu_on() && row == 12288 && gdn_npu_setup(m) &&
+        gdn_npu_batch(m, L, T, B->ssm_final, (size_t)v_dim, &pg0) == 0) {
         matmul(m, L->ssm_out->type, L->ssm_out->data, (uint64_t)v_dim, c->n_embd,
                B->ssm_final, NULL, T, out);
         if (pf_on()) pf_stage[PFS_GDN_OUT] += pf_now() - pg0;

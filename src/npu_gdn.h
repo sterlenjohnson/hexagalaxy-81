@@ -28,6 +28,10 @@ npu_gdn_layer *npu_gdn_layer_new(const float *conv_w, const float *norm_w);
 void npu_gdn_load(npu_gdn_layer *L, const float *S, const float *conv);
 void npu_gdn_store(npu_gdn_layer *L, float *S, float *conv);
 
+/* keep a copy of the layer's state / put it back after a failed run */
+void npu_gdn_save(npu_gdn_layer *L);
+void npu_gdn_undo(npu_gdn_layer *L);
+
 /* engine v-head of DSP v-head p */
 static inline int npu_gdn_head(int p) { return (p & 1) * 16 + (p >> 1); }
 
