@@ -5,6 +5,7 @@
 #include "ink2.h"
 #include "jrule.h"
 #include "prompt_draft.h"
+#include "thermal.h"
 #include "media.h"
 #include "qwen4.h"
 #include "state.h"
@@ -73,22 +74,29 @@ static int ruled(engine *e, draw_fn draw, float *l, sampler *s, const int *hist,
 }
 
 /* ---------- Qwen4: recurrent state, so going back needs a checkpoint ---------- */
-typedef struct { qwen4_model *m; float *row0; } q4e;
+typedef struct { qwen4_model *m; float *row0; uint16_t acc_mask; int acc_n, mtp_pause; } q4e;
 static int q4_read(engine *e, const int *ids, int n, int pos) {
     q4e *q = e->m; if (!pos) qwen4_reset(q->m);
     qwen4_mtp_context(q->m, e->spec);
     return qwen4_eval(q->m, ids, n, pos) ? 0 : -1;
 }
 static int q4_draw(engine *e, float *l, sampler *s, const int *hist, int pos) { return qwen4_sample(((q4e *)e->m)->m, l, s, hist, pos); }
-static int q4_sample(engine *e, sampler *s, const int *hist, int pos) { return ruled(e, q4_draw, qwen4_logits(((q4e *)e->m)->m), s, hist, pos); }
+static int q4_sample(engine *e, sampler *s, const int *hist, int pos) {
+    q4e *q = e->m; q->acc_mask = 0; q->acc_n = 0; q->mtp_pause = 0;
+    return ruled(e, q4_draw, qwen4_logits(q->m), s, hist, pos);
+}
 /* Guessing is exact for sampling too: every token is drawn from its own row of the check (one
  * random number per token, as without guesses), and the guess is kept only when the draw equals it. */
 static int q4_step(engine *e, sampler *s, int *hist, int pos, int room, int *done) {
     if (room <= 0) return -1;
     q4e *q = e->m; qwen4_model *m = q->m;
     if (e->spec && room > 1 && pos + 2 < e->n_ctx) {
-        int guess = -1;
-        if (!prompt_draft_on() || prompt_draft_propose(hist, pos, 1, &guess) != 1) {
+        int guess = -1, from_plook = 0;
+        if (prompt_draft_on() && prompt_draft_propose(hist, pos, 1, &guess) == 1) {
+            from_plook = 1;
+        } else if (q->mtp_pause > 0) {
+            q->mtp_pause--;
+        } else {
             float *dl = qwen4_mtp_draft(m, hist[pos], qwen4_mtp_h(m), pos);
             if (dl) guess = argmax(dl, e->n_vocab);
             else e->spec = 0;
@@ -99,7 +107,14 @@ static int q4_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
             qwen4_eval_verify(m, hist + pos, 2, pos, q->row0);
             const int a = ruled(e, q4_draw, q->row0, s, hist, pos + 1);
             if (a < 0) { qwen4_spec_reject(m, hist[pos]); return -1; }
-            if (a != guess) { qwen4_spec_reject(m, hist[pos]); hist[pos + 1] = a; *done = pos + 1; return 1; }
+            const int ok = (a == guess);
+            if (!from_plook) {
+                q->acc_mask = (uint16_t)((q->acc_mask << 1) | (uint16_t)ok);
+                if (q->acc_n < 16) q->acc_n++;
+                if (q->acc_n >= 16 && thermal_level() >= 2 && __builtin_popcount((unsigned)q->acc_mask) < 6)
+                    q->mtp_pause = 8;
+            }
+            if (!ok) { qwen4_spec_reject(m, hist[pos]); hist[pos + 1] = a; *done = pos + 1; return 1; }
             if (engine_stops(e, a)) { *done = pos + 2; return 1; }
             const int b = ruled(e, q4_draw, qwen4_logits(m), s, hist, pos + 2);
             if (b < 0) return -1;
@@ -156,7 +171,7 @@ static size_t with_output(engine *e, float *last, int dir, void *buf, size_t n) 
 }
 
 /* ---------- Gemma 4 ---------- */
-typedef struct { gemma *m; float *rows, *last, pmin; int nd, plook; } gme;
+typedef struct { gemma *m; float *rows, *last, pmin; int nd, plook, flash; } gme;
 static int gm_read(engine *e, const int *ids, int n, int pos) {
     gme *g = e->m; const int B = gemma_batch(g->m);
     for (int i = 0, T; i < n; i += T) {
@@ -175,7 +190,19 @@ static int gm_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
     if (nd > 0 && pos + nd + 2 < e->n_ctx) {
         int got = (g->plook || e->spec) && prompt_draft_on() ? prompt_draft_propose(hist, pos, nd, ch + 1) : 0;
         if (got > 0) T += got;
-        else if (e->spec) { const double t = now(); T += gemma_draft(g->m, ch[0], pos, nd, g->pmin, ch + 1); e->draft_s += now() - t; }
+        else if (e->spec) {
+            int dnd = nd; float dpmin = g->pmin;
+            if (!g->flash) {
+                const int tl = thermal_level();
+                if (tl >= 2) {
+                    int cap = tl >= 3 ? 2 : 3;
+                    if (dnd > cap) dnd = cap;
+                    dpmin += tl >= 3 ? 0.15f : 0.10f;
+                    if (dpmin > 0.95f) dpmin = 0.95f;
+                }
+            }
+            const double t = now(); T += gemma_draft(g->m, ch[0], pos, dnd, dpmin, ch + 1); e->draft_s += now() - t;
+        }
     }
     if (gemma_eval(g->m, ch, T, pos, T, g->rows)) return -1;
     const int n = choose(e, s, hist, pos, ch, T, g->rows, done);
@@ -192,6 +219,7 @@ void engine_gemma(engine *e, gemma *m, int n_ctx, int spec) {
     g.m = m; g.rows = malloc(sizeof(float) * (size_t)V * ENGINE_STEP); g.last = malloc(sizeof(float) * (size_t)V);
     g.nd = env_n("GEMMA_DRAFT", gemma_from_flash(m) ? 7 : 4); if (g.nd > 7) g.nd = 7;         /* a pass that reads flash costs the same for eight tokens */
     g.plook = spec && g.nd > 0;
+    g.flash = gemma_from_flash(m);
     g.pmin = pm && *pm ? (float)atof(pm) : gemma_from_flash(m) ? 0.4f : 0.8f;
     *e = (engine){ .m = &g, .fmt = { .kind = CHAT_GEMMA, .tok = t, .empty_thought = gemma_opens_thought(m) }, .arch = "gemma4", .kv_type = "f16", .kv_bytes = gemma_kv_bytes(m),
         .n_ctx = n_ctx, .n_vocab = V, .spec = spec && g.nd > 0 && gemma_can_draft(m), .eos = { 1, 106 }, .n_eos = 2,              /* <eos>, <turn|> */
@@ -220,8 +248,11 @@ static int dr_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
         T += prompt_draft_propose(hist, pos, pnd, ch + 1);
     }
     if (T == 1 && e->spec && nd > 0 && pos + nd + 2 < e->n_ctx) {                                    /* the model itself with one loop is the draft */
+        int dnd = nd;
+        const int tl = thermal_level();
+        if (tl >= 2) { int cap = tl >= 3 ? 2 : 3; if (dnd > cap) dnd = cap; }
         const double t = now(); const int at = d->dpos;
-        for (int i = 0; i < nd; i++) {
+        for (int i = 0; i < dnd; i++) {
             if (dory_eval(d->m, DORY_DRAFT, i ? ch + i : hist + at, i ? 1 : pos - at + 1, i ? pos + i : at, pos + 1, 1, d->rows)) return -1;
             d->dpos = pos + i + 1; const int b = argmax(d->rows, V);
             if (d->pmin > 0) { float z = 0, mx = d->rows[b]; for (int j = 0; j < V; j++) if (d->rows[j] > mx - 20.0f) z += expf(d->rows[j] - mx); if (1.0f / z < d->pmin) break; }
@@ -289,7 +320,8 @@ static int ik_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
             const int ask = k->fixed >= 0 ? nd : (k->ask < nd ? k->ask : nd);
             const int got = ink2_draft_propose(k->m, ch[0], pos, ask, ch + 1, pr); int best = 0;
             /* check as many guesses as give the most expected tokens per unit of time */
-            double sum = 1, c = 1, r = 1 / ink2_step_cost[1];
+            const int tl = thermal_level();
+            double sum = 1, c = 1, r = (tl >= 3 ? 1.10 : tl >= 2 ? 1.05 : 1.0) / ink2_step_cost[1];
             for (int i = 0; i < got; i++) { c *= pr[i]; sum += c; if (sum / ink2_step_cost[i + 2] > r) { r = sum / ink2_step_cost[i + 2]; best = i + 1; } }
             T += k->fixed >= 0 ? got : best;
             k->ask = best + 2 > 7 ? 7 : best + 2;                                    /* propose one or two more than were useful last time */
