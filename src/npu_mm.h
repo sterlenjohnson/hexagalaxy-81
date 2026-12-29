@@ -25,7 +25,7 @@ int npu_moe_run(pool_t *pool, uint32_t gt, uint32_t ut, uint32_t dt, const float
                 const npu_moe_ex *ex, int n, const int *tok, float *down);
 
 /* One hyper-connection step (norm is prep's work): mixed [T][2048], inject [T][4]. down is Q8_0 8192 x 260, up is
- * Q4_K 256 x 8192, both in registered memory. prep writes the 8192 inputs of token t; it runs on the pool, once
- * per token. 1 = done, 0 = prep has run for every token but the CPU must do the rest, -1 = not started */
-int npu_hc_run(pool_t *pool, const void *down, const void *up, int T, void (*prep)(void *ctx, int t, float *x),
-               void *ctx, float *mixed, float *inject);
+ * Q4_K, Q5_K or Q8_0 256 x 8192, both in registered memory. prep writes the 8192 inputs of token t; it runs on the
+ * pool, once per token. 1 = done, 0 = prep has run for every token but the CPU must do the rest, -1 = not started */
+int npu_hc_run(pool_t *pool, const void *down, uint32_t up_type, const void *up, int T,
+               void (*prep)(void *ctx, int t, float *x), void *ctx, float *mixed, float *inject);
