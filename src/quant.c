@@ -106,9 +106,11 @@ int q4_type_get(uint32_t type, q4_type_info *info) {
     case Q4_T_Q5_K:    *info = (q4_type_info){256, 176, "Q5_K"}; return 0;
     case Q4_T_IQ2_XXS: *info = (q4_type_info){256, 66, "IQ2_XXS"}; return 0;
     case Q4_T_IQ2_XS:  *info = (q4_type_info){256, 74, "IQ2_XS"}; return 0;
+    case Q4_T_IQ3_XXS: *info = (q4_type_info){256, 98, "IQ3_XXS"}; return 0;
     case Q4_T_IQ1_S:   *info = (q4_type_info){256, 50, "IQ1_S"}; return 0;
     case Q4_T_IQ1_M:   *info = (q4_type_info){256, 56, "IQ1_M"}; return 0;
     case Q4_T_IQ4_NL:  *info = (q4_type_info){32, 18, "IQ4_NL"}; return 0;
+    case Q4_T_IQ3_S:   *info = (q4_type_info){256, 110, "IQ3_S"}; return 0;
     case Q4_T_IQ4_XS:  *info = (q4_type_info){256, 136, "IQ4_XS"}; return 0;
     case Q4_T_IQ2_S:   *info = (q4_type_info){256, 82, "IQ2_S"}; return 0;
     case Q4_T_Q6_K:    *info = (q4_type_info){256, 210, "Q6_K"}; return 0;

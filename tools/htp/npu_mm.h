@@ -10,9 +10,12 @@
  * Everything the DSP reads from the host goes through cache-bypassing DMA. */
 #pragma once
 #include "../../src/quant_tables.h"
+#include "../../src/quant_iq2s.h"
+#include "../../src/quant_iq3.h"
 
-#define MM_VERSION 3u     /* mailbox job format, checked by src/npu_gdn.c */
-enum { MM_Q8_0 = 8, MM_Q4_K = 12, MM_Q5_K = 13, MM_IQ2_XXS = 16, MM_IQ2_XS = 17, MM_IQ1_S = 19, MM_IQ1_M = 29 };
+#define MM_VERSION 5u     /* mailbox job format, checked by src/npu_gdn.c */
+enum { MM_Q8_0 = 8, MM_Q4_K = 12, MM_Q5_K = 13, MM_Q6_K = 14, MM_IQ2_XXS = 16, MM_IQ2_XS = 17,
+       MM_IQ3_XXS = 18, MM_IQ1_S = 19, MM_IQ3_S = 21, MM_IQ2_S = 22, MM_IQ1_M = 29 };
 enum { MM_RAW = 64 << 10, MM_TMAX = 256, MM_YSLOT = MM_TMAX * 64, MM_SMAX = 24, MM_XAREA = 2 << 20 };
 
 /* fixed lookup data at the start of the area, then per-thread buffers */
@@ -21,6 +24,12 @@ typedef struct {
     uint16_t xs[512];        /* 2 bits per weight: 0,1,2 = 8,25,43 */
     uint16_t xxs[256];
     uint16_t sgn[128];       /* bit 2j = sign of weight j */
+    uint16_t iq2s[1024];     /* 2 bits per weight: 0,1,2 = 8,25,43 */
+    uint16_t sgn8[256];      /* bit 2j = sign of weight j (raw sign byte) */
+    uint16_t iq3xxs[256];    /* 4 weights x 3-bit code: c0|(c2<<4)|(c1<<8)|(c3<<12) */
+    uint16_t iq3s[512];      /* 4 weights x 3-bit code: c0|(c2<<4)|(c1<<8)|(c3<<12) */
+    uint16_t sgn3_7[256];    /* 128 x 2 halfwords: bit 3 of each nibble = sign */
+    uint16_t sgn3_8[512];    /* 256 x 2 halfwords: bit 3 of each nibble = sign */
 } mm_lut;
 typedef struct {
     uint8_t raw[2][MM_RAW];           /* DMA targets */
@@ -56,6 +65,20 @@ static int mm_setup(void) {
         for (int i = 0; i < 512; i++) { uint32_t v = 0; for (int j = 0; j < 8; j++) { int b = iq2xs_grid_bytes[i][j]; v |= (uint32_t)(b == 8 ? 0 : b == 25 ? 1 : 2) << (2 * j); } g_mm_lut_ddr.xs[i] = (uint16_t)v; }
         for (int i = 0; i < 256; i++) { uint32_t v = 0; for (int j = 0; j < 8; j++) { int b = iq2xxs_grid_bytes[i][j]; v |= (uint32_t)(b == 8 ? 0 : b == 25 ? 1 : 2) << (2 * j); } g_mm_lut_ddr.xxs[i] = (uint16_t)v; }
         for (int i = 0; i < 128; i++) { uint32_t v = 0; for (int j = 0; j < 8; j++) v |= (uint32_t)((ksigns_iq2xs[i] >> j) & 1) << (2 * j); g_mm_lut_ddr.sgn[i] = (uint16_t)v; }
+        for (int i = 0; i < 1024; i++) { uint64_t g = iq2s_grid_u64[i]; uint32_t v = 0; for (int j = 0; j < 8; j++) { int b = (int)((g >> (8 * j)) & 255u); v |= (uint32_t)(b == 8 ? 0 : b == 25 ? 1 : 2) << (2 * j); } g_mm_lut_ddr.iq2s[i] = (uint16_t)v; }
+        for (int i = 0; i < 256; i++) { uint32_t v = 0; for (int j = 0; j < 8; j++) v |= (uint32_t)((i >> j) & 1) << (2 * j); g_mm_lut_ddr.sgn8[i] = (uint16_t)v; }
+        for (int i = 0; i < 256; i++) { uint32_t g = iq3xxs_grid_u32[i], c[4]; for (int j = 0; j < 4; j++) { uint32_t b = (g >> (8 * j)) & 255u; c[j] = b == 62 ? 7u : ((b - 4u) >> 3); } g_mm_lut_ddr.iq3xxs[i] = (uint16_t)(c[0] | (c[2] << 4) | (c[1] << 8) | (c[3] << 12)); }
+        for (int i = 0; i < 512; i++) { uint32_t g = iq3s_grid_u32[i], c[4]; for (int j = 0; j < 4; j++) { uint32_t b = (g >> (8 * j)) & 255u; c[j] = (b - 1u) >> 1; } g_mm_lut_ddr.iq3s[i] = (uint16_t)(c[0] | (c[2] << 4) | (c[1] << 8) | (c[3] << 12)); }
+        for (int i = 0; i < 256; i++) {
+            uint32_t lo = (uint32_t)i & 15u, hi = (uint32_t)i >> 4;
+            g_mm_lut_ddr.sgn3_8[2 * i]     = (uint16_t)(((lo & 1u) << 3) | (((lo >> 2) & 1u) << 7) | (((lo >> 1) & 1u) << 11) | (((lo >> 3) & 1u) << 15));
+            g_mm_lut_ddr.sgn3_8[2 * i + 1] = (uint16_t)(((hi & 1u) << 3) | (((hi >> 2) & 1u) << 7) | (((hi >> 1) & 1u) << 11) | (((hi >> 3) & 1u) << 15));
+        }
+        for (int i = 0; i < 128; i++) {
+            uint32_t sg = ksigns_iq2xs[i];
+            g_mm_lut_ddr.sgn3_7[2 * i]     = g_mm_lut_ddr.sgn3_8[2 * sg];
+            g_mm_lut_ddr.sgn3_7[2 * i + 1] = g_mm_lut_ddr.sgn3_8[2 * sg + 1];
+        }
         g_mm_lut_ok = 1;
     }
     uint8_t *b = mm_vtcm();
@@ -79,7 +102,8 @@ static int mm_setup(void) {
 /* bytes per 256 weights */
 static uint32_t mm_block(int type) {
     return type == MM_IQ1_S ? 50 : type == MM_IQ1_M ? 56 : type == MM_IQ2_XXS ? 66 : type == MM_IQ2_XS ? 74 :
-           type == MM_Q4_K ? 144 : type == MM_Q5_K ? 176 : type == MM_Q8_0 ? 272 : 0;
+           type == MM_IQ2_S ? 82 : type == MM_IQ3_XXS ? 98 : type == MM_IQ3_S ? 110 :
+           type == MM_Q4_K ? 144 : type == MM_Q5_K ? 176 : type == MM_Q6_K ? 210 : type == MM_Q8_0 ? 272 : 0;
 }
 
 #define VSPL(odd, even) Q6_V_vsplat_R((int)(((uint32_t)(uint16_t)(odd) << 16) | (uint16_t)(even)))
@@ -95,6 +119,12 @@ static const uint16_t mm_val_iq1[64] __attribute__((aligned(128))) = {   /* grid
     0xbb00, 0, 0x3000, 0, 0x3c80, 0, 0, 0, 0xbc80, 0, 0xb000, 0, 0x3b00, 0 };
 static const uint16_t mm_val_iq2[64] __attribute__((aligned(128))) = {   /* 1, 3.125, 5.375 */
     0x3c00, 0, 0x4240, 0, 0x4560, 0, 0, 0, 0xbc00, 0, 0xc240, 0, 0xc560, 0 };
+static const uint16_t mm_val_iq3xxs[64] __attribute__((aligned(128))) = { /* +/-(1, 3, 5, 7, 9, 11, 13, 15.5) */
+    0x3c00, 0, 0x4200, 0, 0x4500, 0, 0x4700, 0, 0x4880, 0, 0x4980, 0, 0x4a80, 0, 0x4bc0, 0,
+    0xbc00, 0, 0xc200, 0, 0xc500, 0, 0xc700, 0, 0xc880, 0, 0xc980, 0, 0xca80, 0, 0xcbc0, 0 };
+static const uint16_t mm_val_iq3s[64] __attribute__((aligned(128))) = {   /* +/-(1, 3, 5, 7, 9, 11, 13, 15) */
+    0x3c00, 0, 0x4200, 0, 0x4500, 0, 0x4700, 0, 0x4880, 0, 0x4980, 0, 0x4a80, 0, 0x4b80, 0,
+    0xbc00, 0, 0xc200, 0, 0xc500, 0, 0xc700, 0, 0xc880, 0, 0xc980, 0, 0xca80, 0, 0xcb80, 0 };
 
 /* codes of 8 weights per row (nibble = code | sign << 2) -> 4 weight vectors */
 static inline void mm_put8(HVX_Vector *d, HVX_Vector s, HVX_Vector tab, HVX_Vector scq) {
@@ -104,6 +134,18 @@ static inline void mm_put8(HVX_Vector *d, HVX_Vector s, HVX_Vector tab, HVX_Vect
     d[1] = MULQ(scq, Q6_V_lo_W(b));
     d[2] = MULQ(scq, Q6_V_hi_W(a));
     d[3] = MULQ(scq, Q6_V_hi_W(b));
+}
+
+/* 8 weights per row packed as [w0|w2<<4, w1|w3<<4, w4|w6<<4, w5|w7<<4] -> 4 weight vectors */
+static inline void mm_put8_iq3(HVX_Vector *d, HVX_Vector s, HVX_Vector tab, HVX_Vector scq) {
+    HVX_VectorPair a = Q6_Wh_vlut16_VbVhR_nomatch(s, tab, 0);
+    HVX_VectorPair b = Q6_Wh_vlut16_VbVhR_nomatch(Q6_Vuh_vlsr_VuhR(s, 4), tab, 0);
+    HVX_VectorPair p = Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(a), Q6_V_lo_W(a));
+    HVX_VectorPair q = Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(b), Q6_V_lo_W(b));
+    d[0] = MULQ(scq, Q6_V_lo_W(p));
+    d[1] = MULQ(scq, Q6_V_lo_W(q));
+    d[2] = MULQ(scq, Q6_V_hi_W(p));
+    d[3] = MULQ(scq, Q6_V_hi_W(q));
 }
 
 static const uint16_t mm_val_q4[64] __attribute__((aligned(128))) = {   /* 0..15 */
@@ -163,6 +205,41 @@ static void mm_unpack32_k(int type, const uint8_t *raw, uint32_t R, int nsb, HVX
     }
 }
 
+static void mm_unpack32_q6k(const uint8_t *raw, uint32_t R, int nsb, HVX_Vector *dst, HVX_Vector *g,
+                            HVX_Vector row, HVX_Vector row2, HVX_Vector vb) {
+    const uint32_t M = 32 * R;
+    const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0f), m30 = Q6_Vb_vsplat_R(0x30), mff = VSPL(0xff, 0xff), v32 = Q6_Vh_vsplat_R(32);
+    for (int sb = 0; sb < nsb; sb++, raw += 210, dst += 128) {
+        GATH(&g[0], raw + 208, M, row);
+        for (int i = 0; i < 4; i++) GATH(&g[1 + i], raw + 192 + 4 * i, M, row2);
+        HVX_Vector dq = Q6_Vqf16_vmpy_VhfVhf(g[0], vb);
+        for (int half = 0; half < 2; half++) {
+            for (int i = 0; i < 16; i++) GATH(&g[8 + i], raw + 64 * half + 4 * i, M, row2);
+            for (int i = 0; i < 8; i++) GATH(&g[24 + i], raw + 128 + 32 * half + 4 * i, M, row2);
+            for (int grp = 0; grp < 4; grp++) {
+                const int ib = 4 * half + grp;
+                HVX_Vector sv = (ib & 1) ? DUP_O(g[1 + (ib >> 1)]) : DUP_E(g[1 + (ib >> 1)]);
+                HVX_Vector s0 = Q6_Vh_vasr_VhR(Q6_Vh_vasl_VhR(sv, 8), 8), s1 = Q6_Vh_vasr_VhR(sv, 8);
+                HVX_Vector sc0 = Q6_Vqf16_vmpy_Vqf16Vhf(dq, Q6_Vhf_equals_Vh(s0));
+                HVX_Vector sc1 = Q6_Vqf16_vmpy_Vqf16Vhf(dq, Q6_Vhf_equals_Vh(s1));
+                HVX_Vector *o0 = dst + 16 * ib;
+                for (int i = 0; i < 8; i++) {
+                    HVX_Vector sc = i < 4 ? sc0 : sc1;
+                    HVX_Vector qlv = g[8 + 8 * (grp & 1) + i], qhv = g[24 + i];
+                    if (grp >= 2) qlv = Q6_Vuw_vlsr_VuwR(qlv, 4);
+                    HVX_Vector hi2 = grp == 0 ? Q6_Vw_vasl_VwR(qhv, 4) : grp == 1 ? Q6_Vw_vasl_VwR(qhv, 2) :
+                                     grp == 2 ? qhv : Q6_Vuw_vlsr_VuwR(qhv, 2);
+                    HVX_Vector q6 = VOR(VAND(qlv, m0f), VAND(hi2, m30));
+                    HVX_Vector e = Q6_Vh_vsub_VhVh(VAND(q6, mff), v32);
+                    HVX_Vector o = Q6_Vh_vsub_VhVh(Q6_Vuh_vlsr_VuhR(q6, 8), v32);
+                    HVX_VectorPair a = Q6_Wh_vshuffoe_VhVh(MULQ(sc, Q6_Vhf_equals_Vh(o)), MULQ(sc, Q6_Vhf_equals_Vh(e)));
+                    o0[2 * i] = Q6_V_lo_W(a); o0[2 * i + 1] = Q6_V_hi_W(a);
+                }
+            }
+        }
+    }
+}
+
 static void mm_unpack32_q8(const uint8_t *raw, uint32_t R, int ntile, HVX_Vector *dst, HVX_Vector *g,
                            HVX_Vector row, HVX_Vector row2, HVX_Vector vb) {
     const uint32_t M = 32 * R;
@@ -199,6 +276,7 @@ static void mm_unpack32(int type, const uint8_t *raw, uint32_t R, int nsb, HVX_V
     HVX_Vector *gl = g + 32;
     HVX_Vector H[8], DQ;
     if (type == MM_Q4_K || type == MM_Q5_K) { mm_unpack32_k(type, raw, R, nsb, dst, g, row, row2, vb); return; }
+    if (type == MM_Q6_K) { mm_unpack32_q6k(raw, R, nsb, dst, g, row, row2, vb); return; }
     if (type == MM_Q8_0) { mm_unpack32_q8(raw, R, nsb * 8, dst, g, row, row2, vb); return; }
 
     for (int sb = 0; sb < nsb; sb++, raw += blk, dst += 128) {
@@ -257,6 +335,106 @@ static void mm_unpack32(int type, const uint8_t *raw, uint32_t R, int nsb, HVX_V
                 mm_put8(dst + 16 * t + 8, VOR(VAND(Q6_Vh_vlsr_VhVh(DUP_O(a), sh02), m33), DL(2)), tab, c1);
                 mm_put8(dst + 16 * t + 12, VOR(VAND(Q6_Vh_vlsr_VhVh(DUP_O(b), sh02), m33), DL(3)), tab, c1);
 #undef DL
+            }
+        } else if (type == MM_IQ2_S) {
+            GATH(&g[0], raw, M, row);
+            for (int t = 0; t < 8; t++) GATH(&g[1 + t], raw + 2 + 4 * t, M, row2);
+            for (int t = 0; t < 8; t++) GATH(&g[9 + t], raw + 34 + 4 * t, M, row2);
+            GATH(&g[17], raw + 66, M, row2); GATH(&g[18], raw + 70, M, row2);
+            GATH(&g[19], raw + 74, M, row2); GATH(&g[20], raw + 78, M, row2);
+            const HVX_Vector shA = VSPL(5, 9), shB = VSPL(3, 7), m600 = VSPL(0x600, 0x600), m1fe = VSPL(0x1fe, 0x1fe);
+            for (int t = 0; t < 8; t++) {
+                HVX_Vector p = g[1 + t], sv = g[9 + t];
+                HVX_Vector h = (t & 2) ? DUP_O(g[17 + t / 4]) : DUP_E(g[17 + t / 4]);
+                if (t & 1) h = Q6_Vuh_vlsr_VuhR(h, 8);
+                HVX_Vector ia = VOR(VAND(VADDH(p, p), m1fe), VAND(Q6_Vh_vasl_VhVh(h, shA), m600));
+                HVX_Vector ib = VOR(VAND(Q6_Vuh_vlsr_VuhR(p, 7), m1fe), VAND(Q6_Vh_vasl_VhVh(h, shB), m600));
+                HVX_Vector ua = VAND(VADDH(sv, sv), m1fe), ub = VAND(Q6_Vuh_vlsr_VuhR(sv, 7), m1fe);
+                GATH(&gl[4 * t], g_mm_lut->iq2s, sizeof g_mm_lut->iq2s, ia);
+                GATH(&gl[4 * t + 1], g_mm_lut->iq2s, sizeof g_mm_lut->iq2s, ib);
+                GATH(&gl[4 * t + 2], g_mm_lut->sgn8, sizeof g_mm_lut->sgn8, ua);
+                GATH(&gl[4 * t + 3], g_mm_lut->sgn8, sizeof g_mm_lut->sgn8, ub);
+            }
+            DQ = Q6_Vqf16_vmpy_VhfVhf(g[0], vb);
+            const HVX_Vector sh20 = VSPL(0, 2);
+            for (int t = 0; t < 8; t++) {
+                HVX_Vector s = (t & 2) ? DUP_O(g[19 + t / 4]) : DUP_E(g[19 + t / 4]);
+                if (t & 1) s = Q6_Vuh_vlsr_VuhR(s, 8);
+                HVX_Vector k0 = VOR(VAND(VADDH(s, s), VSPL(30, 30)), one), k1 = VOR(VAND(Q6_Vuh_vlsr_VuhR(s, 3), VSPL(30, 30)), one);
+                HVX_Vector c0 = Q6_Vqf16_vmpy_Vqf16Vhf(DQ, Q6_Vhf_equals_Vh(k0)), c1 = Q6_Vqf16_vmpy_Vqf16Vhf(DQ, Q6_Vhf_equals_Vh(k1));
+                HVX_Vector a = gl[4 * t], b = gl[4 * t + 1], u = gl[4 * t + 2], v = gl[4 * t + 3];
+#define CODE2(p, sg) VOR(VAND(Q6_Vh_vlsr_VhVh(p, sh02), m33), VAND(Q6_Vh_vasl_VhVh(sg, sh20), m44))
+                mm_put8(dst + 16 * t, CODE2(DUP_E(a), DUP_E(u)), tab, c0);
+                mm_put8(dst + 16 * t + 4, CODE2(DUP_E(b), DUP_E(v)), tab, c0);
+                mm_put8(dst + 16 * t + 8, CODE2(DUP_O(a), DUP_O(u)), tab, c1);
+                mm_put8(dst + 16 * t + 12, CODE2(DUP_O(b), DUP_O(v)), tab, c1);
+#undef CODE2
+            }
+        } else if (type == MM_IQ3_XXS) {
+            const HVX_Vector tab3x = *(const HVX_Vector *)mm_val_iq3xxs;
+            const HVX_Vector sh08 = VSPL(8, 0), mff = VSPL(0xff, 0xff), m7f = VSPL(0x7f, 0x7f);
+            GATH(&g[0], raw, M, row);
+            for (int t = 0; t < 8; t++) {
+                GATH(&g[1 + 2 * t], raw + 2 + 8 * t, M, row2);
+                GATH(&g[2 + 2 * t], raw + 6 + 8 * t, M, row2);
+                GATH(&g[17 + t], raw + 66 + 4 * t, M, row2);
+            }
+            for (int t = 0; t < 8; t++) {
+                HVX_Vector p0 = g[1 + 2 * t], p1 = g[2 + 2 * t], aux = g[17 + t];
+                HVX_Vector idx[4] = { DUP_E(p0), DUP_O(p0), DUP_E(p1), DUP_O(p1) };
+                HVX_Vector sgn[4] = {
+                    VAND(DUP_E(aux), m7f),
+                    VAND(Q6_Vuh_vlsr_VuhR(DUP_E(aux), 7), m7f),
+                    VAND(DUP_E(Q6_Vuw_vlsr_VuwR(aux, 14)), m7f),
+                    VAND(Q6_Vuh_vlsr_VuhR(DUP_O(aux), 5), m7f)
+                };
+                for (int l = 0; l < 4; l++) {
+                    HVX_Vector qi = VAND(Q6_Vh_vlsr_VhVh(idx[l], sh08), mff);
+                    GATH(&gl[8 * t + l], g_mm_lut->iq3xxs, sizeof g_mm_lut->iq3xxs, VADDH(qi, qi));
+                    GATH(&gl[8 * t + 4 + l], g_mm_lut->sgn3_7, sizeof g_mm_lut->sgn3_7, VADDH(Q6_Vh_vasl_VhR(sgn[l], 2), sh02));
+                }
+            }
+            DQ = Q6_Vqf16_vmpy_VhfVhf(g[0], vb);
+            for (int t = 0; t < 8; t++) {
+                HVX_Vector k0 = VOR(VAND(Q6_Vuh_vlsr_VuhR(DUP_O(g[17 + t]), 11), VSPL(30, 30)), one);
+                HVX_Vector c0 = Q6_Vqf16_vmpy_Vqf16Vhf(DQ, Q6_Vhf_equals_Vh(k0));
+                for (int l = 0; l < 4; l++) mm_put8_iq3(dst + 16 * t + 4 * l, VOR(gl[8 * t + l], gl[8 * t + 4 + l]), tab3x, c0);
+            }
+        } else if (type == MM_IQ3_S) {
+            const HVX_Vector tab3s = *(const HVX_Vector *)mm_val_iq3s;
+            const HVX_Vector sh08 = VSPL(8, 0), sh89 = VSPL(8, 9), mff = VSPL(0xff, 0xff), m200 = VSPL(0x200, 0x200);
+            GATH(&g[0], raw, M, row);
+            for (int t = 0; t < 8; t++) {
+                GATH(&g[1 + 2 * t], raw + 2 + 8 * t, M, row2);
+                GATH(&g[2 + 2 * t], raw + 6 + 8 * t, M, row2);
+            }
+            GATH(&g[17], raw + 66, M, row2); GATH(&g[18], raw + 70, M, row2);
+            for (int t = 0; t < 8; t++) GATH(&g[19 + t], raw + 74 + 4 * t, M, row2);
+            GATH(&g[27], raw + 106, M, row2);
+            for (int t = 0; t < 8; t++) {
+                HVX_Vector p0 = g[1 + 2 * t], p1 = g[2 + 2 * t], sgv = g[19 + t];
+                HVX_Vector h = (t & 2) ? DUP_O(g[17 + t / 4]) : DUP_E(g[17 + t / 4]);
+                if (t & 1) h = Q6_Vuh_vlsr_VuhR(h, 8);
+                HVX_Vector idx[4] = { DUP_E(p0), DUP_O(p0), DUP_E(p1), DUP_O(p1) };
+                HVX_Vector sgn[4] = {
+                    VAND(DUP_E(sgv), mff), Q6_Vuh_vlsr_VuhR(DUP_E(sgv), 8),
+                    VAND(DUP_O(sgv), mff), Q6_Vuh_vlsr_VuhR(DUP_O(sgv), 8)
+                };
+                for (int l = 0; l < 4; l++) {
+                    HVX_Vector qi = VAND(Q6_Vh_vlsr_VhVh(idx[l], sh08), mff);
+                    HVX_Vector hl = l ? Q6_Vuh_vlsr_VuhR(h, 2 * l) : h;
+                    HVX_Vector qo = VOR(VADDH(qi, qi), VAND(Q6_Vh_vasl_VhVh(hl, sh89), m200));
+                    GATH(&gl[8 * t + l], g_mm_lut->iq3s, sizeof g_mm_lut->iq3s, qo);
+                    GATH(&gl[8 * t + 4 + l], g_mm_lut->sgn3_8, sizeof g_mm_lut->sgn3_8, VADDH(Q6_Vh_vasl_VhR(sgn[l], 2), sh02));
+                }
+            }
+            DQ = Q6_Vqf16_vmpy_VhfVhf(g[0], vb);
+            for (int t = 0; t < 8; t++) {
+                HVX_Vector sv = (t >= 4) ? DUP_O(g[27]) : DUP_E(g[27]);
+                if (t & 3) sv = Q6_Vuh_vlsr_VuhR(sv, 4 * (t & 3));
+                HVX_Vector k0 = VOR(VAND(VADDH(sv, sv), VSPL(30, 30)), one);
+                HVX_Vector c0 = Q6_Vqf16_vmpy_Vqf16Vhf(DQ, Q6_Vhf_equals_Vh(k0));
+                for (int l = 0; l < 4; l++) mm_put8_iq3(dst + 16 * t + 4 * l, VOR(gl[8 * t + l], gl[8 * t + 4 + l]), tab3s, c0);
             }
         } else {   /* IQ2_XXS, IQ2_XS */
             const int xs = type == MM_IQ2_XS;
@@ -526,8 +704,10 @@ static int mm_run(const uint8_t *w, int type, int K, int M, int T, const uint8_t
     if (!b || K < 256 || (K & 255) || M < 1 || T < 1 || T > MM_TMAX || ((T + 31) & ~31) * K > (1 << 20)) return -10;
     if ((uintptr_t)y & 127) return -13;
     J.w = w; J.x = x; J.y = y; J.type = type; J.K = K; J.M = M; J.T = T; J.nbt = (T + 31) / 32; J.ncol = (M + 31) / 32;
-    J.ck = type == MM_Q8_0 ? 1024 : 2048; if (J.ck > K) J.ck = K;
-    if (K % J.ck) return -11;
+    int ck = type == MM_Q8_0 ? 1024 : 2048;
+    while (ck > K || (K % ck)) ck -= 256;
+    if (ck < 256) return -11;
+    J.ck = ck;
     J.nk = K / J.ck; J.rb = (uint32_t)(K / 256) * b; J.rc = (uint32_t)(J.ck / 256) * b;
     J.ys = (uint32_t)((T + 1) & ~1) * 64u; J.slot = (uint32_t)K * 64u; J.S = (int)(g_mm_wsz / J.slot); if (J.S > MM_SMAX) J.S = MM_SMAX;
     if (J.S < 2) return -12;

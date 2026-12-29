@@ -6,7 +6,7 @@ those parts.
 | Project | Files here | License |
 |---|---|---|
 | [hexagon-qwen4](https://github.com/afsozer/hexagon-qwen4) | `src/qwen4_dflash2.h` and `tools/htp/ref_tests/hexagon_skel.lds` (unmodified); `tools/htp/ref_tests/qwen4_engine_dbg.c`, `qwen4_skel_patched.c` and `q4echo_skel.c` (modified copies); `tools/htp/hmx_gdn_skel.c` wraps its DSP library, which is not included | MIT, text below |
-| [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) | Quantization codebooks in `src/quant_tables.h` and `tools/htp/iq1s_grid.h`; the model code and quantization formats use it as their reference | MIT, text below |
+| [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) | Quantization codebooks in `src/quant_tables.h`, `src/quant_iq2s.h`, `src/quant_iq3.h`, and `tools/htp/iq1s_grid.h`; the model code and quantization formats use it as their reference | MIT, text below |
 | [Wuffs](https://github.com/google/wuffs) | `src/third_party/wuffs` | Apache 2.0 or MIT, see `src/third_party/wuffs/LICENSE` |
 | [miniaudio](https://github.com/mackron/miniaudio) | `src/third_party/miniaudio` | Public domain or MIT-0, see the end of `miniaudio.h` |
 | Qwen4-35B-A3B | `qwen4_chat_template.txt`, the chat template stored in the GGUF model file | Apache 2.0, as stated in that file's metadata; <https://www.apache.org/licenses/LICENSE-2.0> |

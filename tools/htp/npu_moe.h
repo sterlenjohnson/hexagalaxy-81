@@ -188,7 +188,7 @@ static int me_serve(uint8_t *ar, uint32_t asz, const volatile uint32_t *mb, uint
     if (n < 1 || n > ME_IT || lo + n * sizeof(me_item) > asz || !T || T > 65535 || xo + T * 4096 > asz || bo + T * 4 > asz) return 0;
     E.gt = ty & 255; E.ut = (ty >> 8) & 255; E.dt = (ty >> 16) & 255;
     const uint32_t bg = mm_block(E.gt), bu = mm_block(E.ut), bd = mm_block(E.dt);
-    if (!bg || !bu || !bd || bg > 74 || bu > 74 || bd > 74) return 0;
+    if (!bg || !bu || !bd || bg > 110 || bu > 110 || bd > 110) return 0;
     dc_range(ar + lo, n * sizeof(me_item), 1); dc_range(ar + bo, T * 4, 1);
     E.ar = ar; E.x = ar + xo; E.back = (const float *)(ar + bo); E.n = (int)n; E.nx = 0;
     for (uint32_t i = 0; i < n; i++) {
