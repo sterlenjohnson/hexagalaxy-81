@@ -14,6 +14,7 @@
 #include "npu_mm.h"
 #include "gx.h"
 #include "expert_cache.h"
+#include "route_cache.h"
 #include "async_io.h"
 #include "telemetry.h"
 #include "sme.h"
@@ -287,6 +288,7 @@ struct qwen4_model {
        footprint and keeps frequently routed experts resident even when the
        OS page cache would evict them under RAM pressure. */
     expert_cache *ecache;
+    route_cache *rcache, *rcache_snap, *rcache_snap0;
     /* Persistent hot-expert list (2026-12-18): routed-use counts per
        (layer, expert) this session, merged into hot_path at exit; with the
        cache on, the hottest entries are preloaded at startup. */
@@ -1201,6 +1203,20 @@ static void q4_expert_cache_init(qwen4_model *m, const char *main_path) {
     if (!m->ecache) {
         fprintf(stderr, "expert cache: %d MiB budget allocation failed; disabled\n", mb);
         return;
+    }
+    if (q4_env_flag("FOLD8_ROUTE_DET", 1)) {
+        int rcap = q4_env_int("FOLD8_ROUTE_CACHE_CAP", 48);
+        m->rcache = (route_cache *)calloc(1, sizeof(*m->rcache));
+        m->rcache_snap = (route_cache *)calloc(1, sizeof(*m->rcache_snap));
+        m->rcache_snap0 = (route_cache *)calloc(1, sizeof(*m->rcache_snap0));
+        if (m->rcache && m->rcache_snap && m->rcache_snap0) {
+            rc_init(m->rcache, m->c.n_layer, m->c.n_expert, rcap);
+            rc_copy(m->rcache_snap, m->rcache);
+            rc_copy(m->rcache_snap0, m->rcache);
+        } else {
+            free(m->rcache); free(m->rcache_snap); free(m->rcache_snap0);
+            m->rcache = m->rcache_snap = m->rcache_snap0 = NULL;
+        }
     }
     size_t maxslice = gate_max;
     if (up_max > maxslice) maxslice = up_max;
@@ -3964,6 +3980,7 @@ void qwen4_free(qwen4_model *m) {
     q4_t1_free(m);
     if (m->xpf) { xpf_commit_all(m); pfq_close(m->xpf); m->xpf = NULL; }
     expert_cache_free(m->ecache);
+    free(m->rcache); free(m->rcache_snap); free(m->rcache_snap0);
     afio_close(m->expert_io);
     free(m->ec_stage);
     gguf_close(&m->g);
@@ -3975,6 +3992,7 @@ void qwen4_reset(qwen4_model *m) {
     if (!m) return;
     m->prev1 = m->prev2 = -1;
     m->mtp_st_n = m->mtp_pd_n = 0; m->mtp_drafted = -1;
+    if (m->rcache) rc_reset(m->rcache);
     memset(m->res, 0, (size_t)m->c.hc_dim * sizeof(float));
     memset(m->ple_hist, 0, (size_t)(m->c.ple_conv_kernel - 1) * m->c.ple_ngram * m->c.hc_dim * sizeof(float));
     {
@@ -5333,7 +5351,7 @@ static void moe_route(qwen4_model *m, int il, const float *p, int *sel, float *w
 /* batched router softmax + top-k, parallel over tokens (2026-12-20: was a
  * serial 0.1-0.2 s per pp512). Bit-identical: each token is computed by the
  * same code; the hot-use counters are updated serially afterwards. */
-typedef struct { qwen4_model *m; int il, T; float *router; int *sel; float *wsel; } route_job;
+typedef struct { qwen4_model *m; int il, T, softmax_only; float *router; int *sel; float *wsel; } route_job;
 static void route_worker(void *arg, int tid, int nt, int n) {
     route_job *j = (route_job *)arg;
     q4_cfg *c = &j->m->c;
@@ -5351,7 +5369,8 @@ static void route_worker(void *arg, int tid, int nt, int n) {
         }
         float inv = 1.0f / sum;
         for (int e = 0; e < c->n_expert; e++) rt[e] *= inv;
-        moe_route_x(j->m, j->il, rt, j->sel + (size_t)t * used, j->wsel + (size_t)t * used, 0);
+        if (!j->softmax_only)
+            moe_route_x(j->m, j->il, rt, j->sel + (size_t)t * used, j->wsel + (size_t)t * used, 0);
     }
 }
 
@@ -5408,8 +5427,9 @@ static void moe_route_x(qwen4_model *m, int il, const float *p, int *sel, float 
         const int is_draft = (il == c->n_layer);
         const float eff_sw = is_draft ? dsw : sw;
         const int eff_rank = is_draft ? dsrank : srank;
-        if ((eff_sw >= 0.0f || tau > 0.0f) && used <= 16 && (m->t1 || m->ecache)) {
-#define Q4_RES(e) (q4_t1_has(m->t1, il, c->n_expert, (e)) || (m->ecache && expert_cache_contains(m->ecache, il, (e))))
+        const int use_rc = !is_draft && m->rcache != NULL;
+        if ((eff_sw >= 0.0f || tau > 0.0f) && used <= 16 && (use_rc || m->t1 || m->ecache)) {
+#define Q4_RES(e) (use_rc ? rc_has(m->rcache, il, (e)) : (q4_t1_has(m->t1, il, c->n_expert, (e)) || (m->ecache && expert_cache_contains(m->ecache, il, (e)))))
             int res[16];
             for (int k = 0; k < used; k++) res[k] = Q4_RES(sel[k]);
             if (eff_sw >= 0.0f)
@@ -5494,6 +5514,7 @@ static void moe_route_x(qwen4_model *m, int il, const float *p, int *sel, float 
     }
     if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
     for (int k = 0; k < used; k++) w[k] = (k < 16 && skipped[k]) ? 0.0f : w[k] / wsum;
+    if (m->rcache && il < m->rcache->n_layer) rc_touch_list(m->rcache, il, sel, w, used);
 }
 
 static int dpf_on; static long dpf_sel, dpf_hit;
@@ -9242,9 +9263,18 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
 
     if (pf_on() && T < 16) { pv1 = pf_now(); pfv_r[0] += pv1 - pv0; }
     {
-        route_job rj = { m, il, T, B->router, B->sel, B->wsel };
+        const int det = m->rcache != NULL && il < m->rcache->n_layer;
+        route_job rj = { m, il, T, det, B->router, B->sel, B->wsel };
         if (m->pool && pool_size(m->pool) > 1 && T >= 16) pool_run(m->pool, route_worker, &rj, T);
         else route_worker(&rj, 0, 1, T);
+        if (det) {
+            for (int t = 0; t < T; t++) {
+                moe_route_x(m, il, B->router + (size_t)t * c->n_expert,
+                            B->sel + (size_t)t * used, B->wsel + (size_t)t * used, 0);
+                if (t == 0 && m->rcache_snap0)
+                    m->rcache_snap0->L[il] = m->rcache->L[il];
+            }
+        }
         if (m->hot_use) {
             if (il == 0) q4_hot_tokens(m, T);
             for (int i = 0; i < T * used; i++) q4_hot_count(m, il, B->sel[i], T >= 4 && !q4_in_verify);
@@ -10404,6 +10434,7 @@ size_t qwen4_state(qwen4_model *m, int dir, int pos, void *buf) {
         const size_t d = (size_t)m->idx_d; float none[256] = { 0 };
         st_copy(&o, b + k < pos ? m->idx_raw + ((size_t)s * QS_RING + (size_t)((b + k) % QS_RING)) * d : none, d * sizeof(float));
     }
+    if (m->rcache) st_copy(&o, m->rcache->L, (size_t)m->rcache->n_layer * sizeof(rc_layer));
     if (dir == ST_LOAD) {
         for (int il = 0; il < c->n_layer; il++) m->L[il].ngl_zero = 0;
         m->mtp_pd_n = 0; m->mtp_drafted = -1;
@@ -10454,6 +10485,7 @@ int qwen4_spec_snapshot(qwen4_model *m) {
        a rejected draft must not leave the rejected token in it */
     m->spec_prev1 = m->prev1;
     m->spec_prev2 = m->prev2;
+    if (m->rcache && m->rcache_snap) rc_copy(m->rcache_snap, m->rcache);
     if (q4_mtp_reprocess_env())
         q4_spec_copy(m, 0, m->spec_snap);   /* pre-batch state for the legacy path */
     return 0;
@@ -10464,6 +10496,7 @@ void qwen4_spec_rollback(qwen4_model *m) {
     q4_spec_copy(m, 1, m->spec_snap);
     m->prev1 = m->spec_prev1;
     m->prev2 = m->spec_prev2;
+    if (m->rcache && m->rcache_snap) rc_copy(m->rcache, m->rcache_snap);
 }
 
 /* Default rejection: restore the post-row-0 checkpoint (row 0 was a real,
@@ -10474,6 +10507,7 @@ void qwen4_spec_reject(qwen4_model *m, int row0_tok) {
     q4_spec_copy(m, 1, m->spec_snap2);
     m->prev1 = row0_tok;
     m->prev2 = m->spec_prev1;
+    if (m->rcache && m->rcache_snap0) rc_copy(m->rcache, m->rcache_snap0);
     qwen4_mtp_use_h0(m);
 }
 
