@@ -120,6 +120,7 @@ int qwen4_sample(qwen4_model *m, float *logits, sampler *s, const int *recent, i
     (void)s; (void)recent; (void)n_recent;
     return argmax(logits, m->n_vocab);
 }
+pool_t *qwen4_pool(qwen4_model *m) { (void)m; return NULL; }
 
 struct gemma {
     int n_vocab, eval_result, eval_calls, eval_n, keep_calls, draft_calls, draft_n;
@@ -143,6 +144,7 @@ int gemma_draft(gemma *m, int id, int pos, int n, float pmin, int *out) {
     for (int i = 0; i < got; i++) out[i] = m->draft_ids[i];
     return got;
 }
+pool_t *gemma_pool(gemma *m) { (void)m; return NULL; }
 
 struct dory {
     int n_vocab, eval_result, draft_result, eval_calls, main_calls, draft_calls, main_n;
@@ -167,6 +169,7 @@ int dory_eval(dory *m, int stream, const int *ids, int n, int pos, int final, in
     if (m->main_rows) memcpy(out, m->main_rows, (size_t)rows * (size_t)m->n_vocab * sizeof(float));
     return 0;
 }
+pool_t *dory_pool(dory *m) { (void)m; return NULL; }
 
 struct ink2 {
     int n_vocab, eval_result, eval_calls, main_n, propose_calls, inject_calls;
@@ -194,6 +197,7 @@ int ink2_draft_propose(ink2 *m, int last, int pos, int n, int *out, float *prob)
     }
     return got;
 }
+pool_t *ink2_pool(ink2 *m) { (void)m; return NULL; }
 
 /* ---- JSON-rule tests -------------------------------------------------- */
 /* A fixed-literal implementation of the small jrule API used by engine.c.

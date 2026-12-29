@@ -21,25 +21,29 @@
  * inter-call gaps of dense phases so most wakes need no syscall at all. */
 #define POOL_SPIN_LIMIT 65536
 
-typedef struct {
+typedef struct __attribute__((aligned(64))) {
     struct pool *p;
     int tid;
     int last_cpu;                 /* regime diagnostics: -1 until first task */
+    atomic_int wgen;              /* per-worker wake generation: parked workers never wake */
+    atomic_int waiting;           /* 1 while asleep in FUTEX_WAIT(&wgen) */
 } worker_arg;
 
 struct pool {
-    int nt;                       /* total participants, including calling thread */
+    int nt;                       /* allocated max participants, including calling thread */
+    int active_nt;                /* active participants for next pool_run (1..nt) */
+    int run_nt;                   /* active participants for the in-flight pool_run */
     pthread_t *th;                /* nt-1 workers */
-    worker_arg *wa;               /* tids 0 .. nt-2; caller uses nt-1 */
-    atomic_int gen;
+    worker_arg *wa;               /* tids 0 .. nt-2; caller uses active_nt-1 */
     atomic_int ndone;
     atomic_int shutdown;
-    atomic_int nwaiters;          /* futex mode: workers asleep on gen */
     int futex_mode;               /* FOLD8_POOL_FUTEX=1 */
     int diag;                     /* FOLD8_POOL_DIAG=1: getcpu at task boundaries */
     int n;
     pool_fn fn;
     void *arg;
+    void (*pace_fn)(void *ctx, int force);
+    void *pace_ctx;
     /* Regime diagnostics (step-3 slow-regime mystery): per-participant last
      * observed CPU + migration count, sampled at each task boundary. */
     int dbg_cpu[32];
@@ -121,10 +125,10 @@ static int pool_diag_on(void) {
     return s && *s && strcmp(s, "0") != 0;
 }
 
-static void futex_wake_gen(pool_t *p) {
+static inline void futex_wake_worker(pool_t *p, worker_arg *w) {
     if (p->futex_mode &&
-        atomic_load_explicit(&p->nwaiters, memory_order_seq_cst) > 0)
-        (void) syscall(SYS_futex, (int *) &p->gen, FUTEX_WAKE, INT_MAX,
+        atomic_load_explicit(&w->waiting, memory_order_seq_cst) > 0)
+        (void) syscall(SYS_futex, (int *) &w->wgen, FUTEX_WAKE, 1,
                        NULL, NULL, 0);
 }
 
@@ -156,20 +160,10 @@ static void *worker(void *a) {
     pool_t *p = w->p;
     const int tid = w->tid;
     pin_self(pin_cpu_for(tid));
-    const int nt = p->nt;
     int mygen = 0;
-    (void) tid;
     for (;;) {
         int g;
         if (p->futex_mode) {
-            /* Futex mode: bounded pure spin, then sleep. The legacy loop
-             * called sched_yield() every iteration - on a saturated
-             * heterogeneous cluster (2x4.74 GHz prime + 6x3.63 GHz) that
-             * invited preemption and showed up as ~0.6 ms per pool barrier
-             * in wall time (measured 2026-12-17). Sleeping idle workers
-             * also stop them cooking the chip between tasks. Lost-wakeup
-             * safety: nwaiters is bumped before re-checking gen, and
-             * FUTEX_WAIT re-checks *gen == mygen kernel-side. */
             int spins = 0;
             static int spin_lim = -1;
             if (spin_lim < 0) {
@@ -178,23 +172,23 @@ static void *worker(void *a) {
             }
             const int wfe = pool_wfe_on();
             uint64_t t0 = wfe ? cnt_now() : 0;
-            while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == mygen) {
+            while ((g = atomic_load_explicit(&w->wgen, memory_order_acquire)) == mygen) {
                 if (atomic_load_explicit(&p->shutdown, memory_order_relaxed))
                     return NULL;
                 if (wfe) {
-                    if (cnt_now() - t0 < spin_ticks()) { wfe_wait_ne(&p->gen, mygen); continue; }
+                    if (cnt_now() - t0 < spin_ticks()) { wfe_wait_ne(&w->wgen, mygen); continue; }
                 } else if (++spins < spin_lim) continue;
-                atomic_fetch_add_explicit(&p->nwaiters, 1, memory_order_seq_cst);
-                while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == mygen &&
+                atomic_store_explicit(&w->waiting, 1, memory_order_seq_cst);
+                while ((g = atomic_load_explicit(&w->wgen, memory_order_acquire)) == mygen &&
                        !atomic_load_explicit(&p->shutdown, memory_order_relaxed))
-                    (void) syscall(SYS_futex, (int *) &p->gen, FUTEX_WAIT,
+                    (void) syscall(SYS_futex, (int *) &w->wgen, FUTEX_WAIT,
                                    mygen, NULL, NULL, 0);
-                atomic_fetch_sub_explicit(&p->nwaiters, 1, memory_order_seq_cst);
+                atomic_store_explicit(&w->waiting, 0, memory_order_seq_cst);
                 spins = 0;
                 if (wfe) t0 = cnt_now();
             }
         } else {
-            while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == mygen) {
+            while ((g = atomic_load_explicit(&w->wgen, memory_order_acquire)) == mygen) {
                 if (atomic_load_explicit(&p->shutdown, memory_order_relaxed))
                     return NULL;
                 cpu_relax();
@@ -205,7 +199,8 @@ static void *worker(void *a) {
         pool_fn fn = p->fn;
         void *arg = p->arg;
         int n = p->n;
-        fn(arg, tid, nt, n);
+        int act = p->run_nt;
+        fn(arg, tid, act, n);
         if (p->diag) {
             int cur = -1;
             (void) syscall(SYS_getcpu, &cur, NULL, NULL);
@@ -225,21 +220,26 @@ pool_t *pool_create(int nthreads) {
     pool_t *p = (pool_t *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->nt = nthreads;
+    p->active_nt = nthreads;
+    p->run_nt = nthreads;
     p->futex_mode = pool_futex_mode();
     p->diag = pool_diag_on();
-    atomic_init(&p->gen, 0);
     atomic_init(&p->ndone, 0);
     atomic_init(&p->shutdown, 0);
-    atomic_init(&p->nwaiters, 0);
     if (nthreads > 1) {
         int nw = nthreads - 1;
         p->th = (pthread_t *)calloc((size_t)nw, sizeof(pthread_t));
-        p->wa = (worker_arg *)calloc((size_t)nw, sizeof(worker_arg));
+        void *wamem = NULL;
+        if (posix_memalign(&wamem, 64, ((size_t)nw * sizeof(worker_arg) + 63u) & ~63u) == 0)
+            p->wa = (worker_arg *)wamem;
         if (!p->th || !p->wa) { free(p->th); free(p->wa); free(p); return NULL; }
+        memset(p->wa, 0, (size_t)nw * sizeof(worker_arg));
         for (int i = 0; i < nw; i++) {
             p->wa[i].p = p;
             p->wa[i].tid = i;
             p->wa[i].last_cpu = -1;
+            atomic_init(&p->wa[i].wgen, 0);
+            atomic_init(&p->wa[i].waiting, 0);
             pthread_create(&p->th[i], NULL, worker, &p->wa[i]);
         }
     }
@@ -259,19 +259,30 @@ void pool_cpu_info(pool_t *p, int *cpu_out, uint64_t *migr_out, int max) {
     }
 }
 
-int pool_size(pool_t *p) { return p ? p->nt : 1; }
+int pool_size(pool_t *p) { return p ? p->active_nt : 1; }
+int pool_max_size(pool_t *p) { return p ? p->nt : 1; }
+void pool_set_active(pool_t *p, int active_nt) {
+    if (!p) return;
+    if (active_nt < 1) active_nt = 1;
+    if (active_nt > p->nt) active_nt = p->nt;
+    p->active_nt = active_nt;
+}
+void pool_set_pace(pool_t *p, void (*fn)(void *ctx, int force), void *ctx) {
+    if (!p) return;
+    p->pace_fn = fn;
+    p->pace_ctx = ctx;
+}
 
 void pool_destroy(pool_t *p) {
     if (!p) return;
     if (p->nt > 1) {
         atomic_store_explicit(&p->shutdown, 1, memory_order_seq_cst);
-        /* bump the futex word too: a worker that saw shutdown == 0 and is
-         * entering FUTEX_WAIT(gen, mygen) would otherwise sleep through the
-         * wake below and hang pthread_join (seen once at exit, 2026-12-19) */
-        atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
-        if (p->futex_mode)
-            (void) syscall(SYS_futex, (int *) &p->gen, FUTEX_WAKE, INT_MAX,
-                           NULL, NULL, 0);
+        for (int i = 0; i < p->nt - 1; i++) {
+            atomic_fetch_add_explicit(&p->wa[i].wgen, 1, memory_order_seq_cst);
+            if (p->futex_mode)
+                (void) syscall(SYS_futex, (int *) &p->wa[i].wgen, FUTEX_WAKE, 1,
+                               NULL, NULL, 0);
+        }
         for (int i = 0; i < p->nt - 1; i++) pthread_join(p->th[i], NULL);
         free(p->th);
         free(p->wa);
@@ -324,22 +335,31 @@ static void main_cpus_once(void) {
 }
 void pool_run(pool_t *p, pool_fn fn, void *arg, int n) {
     if (n <= 0) return;
-    if (!p || p->nt == 1) { fn(arg, 0, 1, n); return; }
+    if (!p) { fn(arg, 0, 1, n); return; }
+    const int act = p->active_nt;
+    if (act <= 1) {
+        fn(arg, 0, 1, n);
+        if (p->pace_fn) p->pace_fn(p->pace_ctx, 0);
+        return;
+    }
     main_cpus_once();
     if (ps_on < 0) { const char *e = getenv("FOLD8_POOL_STAT"); ps_on = e && *e && strcmp(e, "0"); if (ps_on) atexit(ps_report); }
     uint64_t ps0 = ps_on ? ps_now() : 0, ps1 = 0;
     p->fn = fn;
     p->arg = arg;
     p->n = n;
+    p->run_nt = act;
     atomic_store_explicit(&p->ndone, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
-    futex_wake_gen(p);
+    for (int i = 0; i < act - 1; i++) {
+        atomic_fetch_add_explicit(&p->wa[i].wgen, 1, memory_order_release);
+        futex_wake_worker(p, &p->wa[i]);
+    }
 
-    fn(arg, p->nt - 1, p->nt, n);
+    fn(arg, act - 1, act, n);
     if (p->diag) {
         int cur = -1;
         (void) syscall(SYS_getcpu, &cur, NULL, NULL);
-        int ct = p->nt - 1;
+        int ct = act - 1;
         if (cur >= 0 && cur != p->caller_cpu_last) {
             if (p->caller_cpu_last >= 0 && ct < 32) p->dbg_migr[ct]++;
             if (ct < 32) p->dbg_cpu[ct] = cur;
@@ -350,10 +370,10 @@ void pool_run(pool_t *p, pool_fn fn, void *arg, int n) {
     if (ps_on) ps1 = ps_now();
 
     if (pool_wfe_on()) {
-        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < p->nt)
-            wfe_wait_lt(&p->ndone, p->nt);
+        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < act)
+            wfe_wait_lt(&p->ndone, act);
     } else {
-        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < p->nt)
+        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < act)
             cpu_relax();
     }
     if (ps_on) {
@@ -364,4 +384,5 @@ void pool_run(pool_t *p, pool_fn fn, void *arg, int n) {
                 break;
             }
     }
+    if (p->pace_fn) p->pace_fn(p->pace_ctx, 0);
 }

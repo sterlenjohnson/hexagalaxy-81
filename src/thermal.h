@@ -112,3 +112,18 @@ static inline int thermal_level(void) {
     return thermal_sysfs_level();
 #endif
 }
+
+/* Continuous ADPF thermal headroom (0.0..1.0+, <0 if unavailable). Refreshed via thermal_level(). */
+static inline float thermal_headroom(void) {
+    const char *sim = getenv("FOLD8_THERMAL_SIM");
+    if (sim && *sim) {
+        int s = atoi(sim);
+        return s <= 0 ? 0.55f : s == 1 ? 0.78f : s == 2 ? 0.92f : 1.05f;
+    }
+    (void)thermal_level();
+#ifdef __ANDROID__
+    return g_th.init ? g_th.hr : -1.0f;
+#else
+    return -1.0f;
+#endif
+}

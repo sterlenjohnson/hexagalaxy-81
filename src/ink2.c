@@ -547,6 +547,7 @@ size_t ink2_cache_shrink(ink2 *m, size_t release_bytes) {
 int ink2_eos(const ink2 *m) { return m->eos; }
 const tokenizer *ink2_tokenizer(const ink2 *m) { return &m->tok; }
 /* print and reset the counters */
+struct pool *ink2_pool(ink2 *m) { return m ? m->pool : NULL; }
 void ink2_stats(ink2 *m, int tokens) {
     if (envi("INK2_PROF", 0) && tokens > 0) {
         fprintf(stderr, "ms per token:"); for (int i = 0; i < P_N; i++) fprintf(stderr, " %s %.2f%s", pname[i], 1e3 * m->t[i] / tokens, i + 1 < P_N ? "," : "\n");
