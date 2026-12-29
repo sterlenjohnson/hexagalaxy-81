@@ -53,7 +53,7 @@ $(TDIR)/%: tools/%.c $(TDIR)/lib/quant.o $(TLIB)
 	$(CC) $(TCFLAGS) -o $@ $< $(TDIR)/lib/quant.o $(TLIB) -lm -ldl
 
 # test_engine includes the engine and uses section garbage collection for its unused model backends.
-$(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c src/json.c
+$(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c src/json.c src/prompt_draft.h
 	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections -lm -ldl
 
 # tests that include src/*.c directly track those implementations too.
@@ -61,6 +61,7 @@ $(TDIR)/test_session: src/session.c src/session.h src/session_disk.h src/state.h
 $(TDIR)/test_jrule: src/jrule.c src/jrule.h src/json.c src/json.h
 $(TDIR)/test_chat: src/chat.c src/chat.h src/json.c src/json.h src/tok.c src/tok.h
 $(TDIR)/test_route_cache: src/route_cache.h
+$(TDIR)/test_prompt_draft: src/prompt_draft.h
 
 $(TDIR)/random.bin:
 	@mkdir -p $(@D)

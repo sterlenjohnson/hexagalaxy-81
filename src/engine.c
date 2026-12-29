@@ -4,6 +4,7 @@
 #include "gemma.h"
 #include "ink2.h"
 #include "jrule.h"
+#include "prompt_draft.h"
 #include "media.h"
 #include "qwen4.h"
 #include "state.h"
@@ -86,9 +87,13 @@ static int q4_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
     if (room <= 0) return -1;
     q4e *q = e->m; qwen4_model *m = q->m;
     if (e->spec && room > 1 && pos + 2 < e->n_ctx) {
-        float *dl = qwen4_mtp_draft(m, hist[pos], qwen4_mtp_h(m), pos);
-        if (dl) {
-            const int guess = argmax(dl, e->n_vocab);
+        int guess = -1;
+        if (!prompt_draft_on() || prompt_draft_propose(hist, pos, 1, &guess) != 1) {
+            float *dl = qwen4_mtp_draft(m, hist[pos], qwen4_mtp_h(m), pos);
+            if (dl) guess = argmax(dl, e->n_vocab);
+            else e->spec = 0;
+        }
+        if (guess >= 0) {
             hist[pos + 1] = guess;
             if (qwen4_spec_snapshot(m) != 0) return -1;
             qwen4_eval_verify(m, hist + pos, 2, pos, q->row0);
@@ -102,7 +107,6 @@ static int q4_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
             hist[pos + 2] = b;
             return 2;
         }
-        e->spec = 0;
     }
     float *l = qwen4_eval(m, hist + pos, 1, pos); if (!l) return -1;
     const int a = ruled(e, q4_draw, l, s, hist, pos + 1);
@@ -152,7 +156,7 @@ static size_t with_output(engine *e, float *last, int dir, void *buf, size_t n) 
 }
 
 /* ---------- Gemma 4 ---------- */
-typedef struct { gemma *m; float *rows, *last, pmin; int nd; } gme;
+typedef struct { gemma *m; float *rows, *last, pmin; int nd, plook; } gme;
 static int gm_read(engine *e, const int *ids, int n, int pos) {
     gme *g = e->m; const int B = gemma_batch(g->m);
     for (int i = 0, T; i < n; i += T) {
@@ -168,7 +172,11 @@ static int gm_sample(engine *e, sampler *s, const int *hist, int pos) {
 static int gm_step(engine *e, sampler *s, int *hist, int pos, int room, int *done) {
     if (room <= 0) return -1;
     gme *g = e->m; int ch[ENGINE_STEP] = { hist[pos] }, T = 1, nd = g->nd < room - 1 ? g->nd : room - 1;
-    if (e->spec && nd > 0 && pos + g->nd + 2 < e->n_ctx) { const double t = now(); T += gemma_draft(g->m, ch[0], pos, nd, g->pmin, ch + 1); e->draft_s += now() - t; }
+    if (nd > 0 && pos + nd + 2 < e->n_ctx) {
+        int got = (g->plook || e->spec) && prompt_draft_on() ? prompt_draft_propose(hist, pos, nd, ch + 1) : 0;
+        if (got > 0) T += got;
+        else if (e->spec) { const double t = now(); T += gemma_draft(g->m, ch[0], pos, nd, g->pmin, ch + 1); e->draft_s += now() - t; }
+    }
     if (gemma_eval(g->m, ch, T, pos, T, g->rows)) return -1;
     const int n = choose(e, s, hist, pos, ch, T, g->rows, done);
     if (n < 1) return -1;
@@ -183,6 +191,7 @@ void engine_gemma(engine *e, gemma *m, int n_ctx, int spec) {
     static gme g; const tokenizer *t = gemma_tokenizer(m); const char *pm = getenv("GEMMA_PMIN"); const int V = gemma_n_vocab(m);
     g.m = m; g.rows = malloc(sizeof(float) * (size_t)V * ENGINE_STEP); g.last = malloc(sizeof(float) * (size_t)V);
     g.nd = env_n("GEMMA_DRAFT", gemma_from_flash(m) ? 7 : 4); if (g.nd > 7) g.nd = 7;         /* a pass that reads flash costs the same for eight tokens */
+    g.plook = spec && g.nd > 0;
     g.pmin = pm && *pm ? (float)atof(pm) : gemma_from_flash(m) ? 0.4f : 0.8f;
     *e = (engine){ .m = &g, .fmt = { .kind = CHAT_GEMMA, .tok = t, .empty_thought = gemma_opens_thought(m) }, .arch = "gemma4", .kv_type = "f16", .kv_bytes = gemma_kv_bytes(m),
         .n_ctx = n_ctx, .n_vocab = V, .spec = spec && g.nd > 0 && gemma_can_draft(m), .eos = { 1, 106 }, .n_eos = 2,              /* <eos>, <turn|> */
@@ -191,7 +200,7 @@ void engine_gemma(engine *e, gemma *m, int n_ctx, int spec) {
 }
 
 /* ---------- Dory 2.0: recurrent, but the last DORY_ROLLBACK tokens stay open until `final` ---------- */
-typedef struct { dory *m; float *rows, *last, pmin; int nd, fin, dpos; } dre;       /* fin: tokens that cannot be taken back; dpos: tokens the draft has read */
+typedef struct { dory *m; float *rows, *last, pmin; int nd, fin, dpos, plook; } dre;       /* fin: tokens that cannot be taken back; dpos: tokens the draft has read */
 static int dr_read(engine *e, const int *ids, int n, int pos) {
     dre *d = e->m; const int B = dory_batch(d->m); if (!pos) dory_reset(d->m);
     for (int o = 0, T; o < n; o += T) {
@@ -206,7 +215,11 @@ static int dr_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
     if (room <= 0) return -1;
     dre *d = e->m; const int V = e->n_vocab; int ch[ENGINE_STEP] = { hist[pos] }, T = 1;
     const int nd = d->nd < room - 1 ? d->nd : room - 1;
-    if (e->spec && nd > 0 && pos + nd + 2 < e->n_ctx) {                                    /* the model itself with one loop is the draft */
+    const int pnd = (d->nd > 0 ? d->nd : 7) < room - 1 ? (d->nd > 0 ? d->nd : 7) : room - 1;
+    if ((d->plook || e->spec) && pnd > 0 && pos + pnd + 2 < e->n_ctx && prompt_draft_on()) {
+        T += prompt_draft_propose(hist, pos, pnd, ch + 1);
+    }
+    if (T == 1 && e->spec && nd > 0 && pos + nd + 2 < e->n_ctx) {                                    /* the model itself with one loop is the draft */
         const double t = now(); const int at = d->dpos;
         for (int i = 0; i < nd; i++) {
             if (dory_eval(d->m, DORY_DRAFT, i ? ch + i : hist + at, i ? 1 : pos - at + 1, i ? pos + i : at, pos + 1, 1, d->rows)) return -1;
@@ -235,6 +248,7 @@ void engine_dory(engine *e, dory *m, int n_ctx, int spec) {
     static dre d; const int V = dory_n_vocab(m); const char *pm = getenv("DORY_PMIN");
     d.m = m; d.rows = malloc(sizeof(float) * (size_t)V * ENGINE_STEP); d.last = malloc(sizeof(float) * (size_t)V);
     d.nd = env_n("DORY_DRAFT", 0); if (d.nd > 7) d.nd = 7;
+    d.plook = spec;
     d.pmin = pm && *pm ? (float)atof(pm) : 0.0f;
     *e = (engine){ .m = &d, .fmt = { .kind = CHAT_DORY, .tok = dory_tokenizer(m) }, .arch = "dory2", .kv_type = "f16", .kv_bytes = dory_kv_bytes(m),
         .n_ctx = n_ctx, .n_vocab = V, .spec = spec && d.nd > 0 && dory_loops(m) > 1, .eos = { dory_eos(m) }, .n_eos = 1,
@@ -265,7 +279,11 @@ static int ik_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
     int nd = k->fixed >= 0 ? k->fixed : 7;
     if (nd > room - 1) nd = room - 1;
     if (e->spec && nd > 0 && pos + nd + 2 < e->n_ctx) {
-        if (k->pause > 0) k->pause--;
+        int pgot = prompt_draft_on() ? prompt_draft_propose(hist, pos, nd, ch + 1) : 0;
+        if (pgot > 0) {
+            T += pgot;
+            k->idle = k->pause = 0;
+        } else if (k->pause > 0) k->pause--;
         else {
             const double t = now(); float pr[7];
             const int ask = k->fixed >= 0 ? nd : (k->ask < nd ? k->ask : nd);
