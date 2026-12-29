@@ -25,3 +25,5 @@ int    gemma_n_embd(const gemma *m);
 int    gemma_batch(const gemma *m);
 const tokenizer *gemma_tokenizer(const gemma *m);
 void   gemma_stats(gemma *m, int tokens);
+size_t gemma_state(gemma *m, int dir, int pos, void *buf);                 /* see state.h */
+size_t gemma_rows(gemma *m, int dir, int from, int to, void *buf);

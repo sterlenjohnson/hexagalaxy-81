@@ -464,7 +464,7 @@ The recurrent state cannot be cut back, so a reply that came back trimmed or wit
 
 `FOLD8_CKPT_TEST=<n>`: logits and draft after a resume are bit-identical to going on without one (n = 1001, 1003, 2302), also after unrelated tokens ran in between. A different conversation still evicts the cache.
 
-Open: in the server test (`--kv-type q8_0`), a full prefill of the same conversation gave a differently worded answer than resuming did. The cause has not been traced.
+Rechecked on 2026-12-28 with the complete two-shard model: `FOLD8_STATE_TEST=32` and `FOLD8_CKPT_TEST=32` pass with `f32` and `q8_0`, and the server restart test passes with `q8_0`. The earlier mismatch did not reproduce, so no cause is claimed.
 
 ### Packed-8 int8 multi-token kernels, Q8_0/Q5_K packing, SME prefill, and runtime optimizations (2026-12-26)
 

@@ -1,5 +1,7 @@
 #include "json.h"
 #include <ctype.h>
+#include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,6 +103,7 @@ static jval_t *j_new(jtype_t t) {
 void j_free(jval_t *v) {
     if (!v) return;
     if (v->type == J_STR) free(v->str);
+    if (v->type == J_NUM) free(v->num_text);
     if (v->type == J_ARR || v->type == J_OBJ) {
         for (size_t i = 0; i < v->count; i++) {
             if (v->keys) free(v->keys[i]);
@@ -155,7 +158,7 @@ static void sb_append_utf8(sb_t *s, uint32_t cp) {
         buf[0] = (char)(0xC0 | (cp >> 6));
         buf[1] = (char)(0x80 | (cp & 0x3F));
         sb_append_mem(s, buf, 2);
-    } else if (cp <= 0xFFFF) {
+    } else if (cp <= 0xFFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
         buf[0] = (char)(0xE0 | (cp >> 12));
         buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
         buf[2] = (char)(0x80 | (cp & 0x3F));
@@ -169,20 +172,43 @@ static void sb_append_utf8(sb_t *s, uint32_t cp) {
     }
 }
 
+/* Return the length of one valid UTF-8 sequence, without reading past end. */
+static int utf8_get(const char *p, const char *end, uint32_t *cp) {
+    const unsigned char *b = (const unsigned char *)p;
+    const size_t n = (size_t)(end - p);
+    if (!n) return 0;
+    if (b[0] < 0x80) { *cp = b[0]; return 1; }
+    int len, min;
+    if (b[0] >= 0xC2 && b[0] <= 0xDF) { len = 2; min = 0x80; }
+    else if (b[0] >= 0xE0 && b[0] <= 0xEF) { len = 3; min = 0x800; }
+    else if (b[0] >= 0xF0 && b[0] <= 0xF4) { len = 4; min = 0x10000; }
+    else return 0;
+    if (n < (size_t)len) return 0;
+    for (int i = 1; i < len; i++) if ((b[i] & 0xC0) != 0x80) return 0;
+    if (len == 2) *cp = (uint32_t)(b[0] & 0x1F) << 6 | (b[1] & 0x3F);
+    else if (len == 3) *cp = (uint32_t)(b[0] & 0x0F) << 12 | (uint32_t)(b[1] & 0x3F) << 6 | (b[2] & 0x3F);
+    else *cp = (uint32_t)(b[0] & 0x07) << 18 | (uint32_t)(b[1] & 0x3F) << 12 | (uint32_t)(b[2] & 0x3F) << 6 | (b[3] & 0x3F);
+    if (*cp < (uint32_t)min || *cp > 0x10FFFF || (*cp >= 0xD800 && *cp <= 0xDFFF)) return 0;
+    return len;
+}
+
 static char *jp_parse_raw_str(jparse_t *jp, size_t *out_len) {
+    *out_len = 0;
     if (jp->p >= jp->end || *jp->p != '"') return NULL;
     jp->p++;
     sb_t s;
     sb_init(&s);
     while (jp->p < jp->end) {
-        char c = *jp->p++;
+        const unsigned char c = (unsigned char)*jp->p;
         if (c == '"') {
+            jp->p++;
             sb_reserve(&s, 0);
             if (!s.data) { s.data = (char *)calloc(1, 1); }
             *out_len = s.len;
             return s.data;
         }
         if (c == '\\') {
+            jp->p++;
             if (jp->p >= jp->end) { sb_free(&s); return NULL; }
             char e = *jp->p++;
             switch (e) {
@@ -198,14 +224,12 @@ static char *jp_parse_raw_str(jparse_t *jp, size_t *out_len) {
                 uint32_t cp = 0;
                 if (jp_hex4(jp, &cp) != 0) { sb_free(&s); return NULL; }
                 if (cp >= 0xD800 && cp <= 0xDBFF) {
-                    if (jp->end - jp->p >= 6 && jp->p[0] == '\\' && jp->p[1] == 'u') {
-                        jp->p += 2;
-                        uint32_t lo = 0;
-                        if (jp_hex4(jp, &lo) == 0 && lo >= 0xDC00 && lo <= 0xDFFF) {
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                        }
-                    }
-                }
+                    uint32_t lo = 0;
+                    if (jp->end - jp->p < 6 || jp->p[0] != '\\' || jp->p[1] != 'u') { sb_free(&s); return NULL; }
+                    jp->p += 2;
+                    if (jp_hex4(jp, &lo) != 0 || lo < 0xDC00 || lo > 0xDFFF) { sb_free(&s); return NULL; }
+                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) { sb_free(&s); return NULL; }
                 sb_append_utf8(&s, cp);
                 break;
             }
@@ -213,12 +237,55 @@ static char *jp_parse_raw_str(jparse_t *jp, size_t *out_len) {
                 sb_free(&s);
                 return NULL;
             }
+        } else if (c < 0x20) {
+            sb_free(&s);
+            return NULL;
+        } else if (c < 0x80) {
+            sb_append_char(&s, (char)c);
+            jp->p++;
         } else {
-            sb_append_char(&s, c);
+            uint32_t cp = 0;
+            const int n = utf8_get(jp->p, jp->end, &cp);
+            if (!n) { sb_free(&s); return NULL; }
+            sb_append_mem(&s, jp->p, (size_t)n);
+            jp->p += n;
         }
     }
     sb_free(&s);
     return NULL;
+}
+
+static jval_t *jp_parse_num(jparse_t *jp) {
+    const char *start = jp->p, *p = start;
+    if (p < jp->end && *p == '-') p++;
+    if (p >= jp->end) return NULL;
+    if (*p == '0') p++;
+    else if (*p >= '1' && *p <= '9') {
+        do p++; while (p < jp->end && *p >= '0' && *p <= '9');
+    } else return NULL;
+    if (p < jp->end && *p == '.') {
+        p++;
+        if (p >= jp->end || *p < '0' || *p > '9') return NULL;
+        do p++; while (p < jp->end && *p >= '0' && *p <= '9');
+    }
+    if (p < jp->end && (*p == 'e' || *p == 'E')) {
+        p++;
+        if (p < jp->end && (*p == '+' || *p == '-')) p++;
+        if (p >= jp->end || *p < '0' || *p > '9') return NULL;
+        do p++; while (p < jp->end && *p >= '0' && *p <= '9');
+    }
+    const size_t n = (size_t)(p - start);
+    char *text = (char *)malloc(n + 1);
+    if (!text) abort();
+    memcpy(text, start, n); text[n] = 0;
+    char *ep = NULL;
+    const double d = strtod(text, &ep);
+    if (ep != text + n) { free(text); return NULL; }
+    jval_t *res = j_new(J_NUM);
+    res->num = d;
+    res->num_text = text;
+    jp->p = p;
+    return res;
 }
 
 static jval_t *jp_parse_val(jparse_t *jp) {
@@ -281,7 +348,7 @@ static jval_t *jp_parse_val(jparse_t *jp) {
                 jp_ws(jp);
                 size_t klen = 0;
                 char *k = jp_parse_raw_str(jp, &klen);
-                if (!k) { j_free(res); res = NULL; break; }
+                if (!k || memchr(k, '\0', klen)) { free(k); j_free(res); res = NULL; break; }
                 jp_ws(jp);
                 if (jp->p >= jp->end || *jp->p != ':') { free(k); j_free(res); res = NULL; break; }
                 jp->p++;
@@ -306,13 +373,7 @@ static jval_t *jp_parse_val(jparse_t *jp) {
             }
         }
     } else if (c == '-' || (c >= '0' && c <= '9')) {
-        char *ep = NULL;
-        double d = strtod(jp->p, &ep);
-        if (ep > jp->p && ep <= jp->end) {
-            jp->p = ep;
-            res = j_new(J_NUM);
-            res->num = d;
-        }
+        res = jp_parse_num(jp);
     }
     jp->depth--;
     return res;
@@ -324,6 +385,7 @@ jval_t *j_parse(const char *s, size_t len) {
     jval_t *v = jp_parse_val(&jp);
     if (!v) return NULL;
     jp_ws(&jp);
+    if (jp.p != jp.end) { j_free(v); return NULL; }
     return v;
 }
 
@@ -347,7 +409,8 @@ double j_num(const jval_t *o, const char *k, double def) {
 
 int j_int(const jval_t *o, const char *k, int def) {
     jval_t *v = j_get(o, k);
-    return (v && v->type == J_NUM) ? (int)v->num : def;
+    if (!v || v->type != J_NUM || !isfinite(v->num) || v->num < (double)INT_MIN || v->num > (double)INT_MAX || trunc(v->num) != v->num) return def;
+    return (int)v->num;
 }
 
 int j_bool(const jval_t *o, const char *k, int def) {
@@ -360,10 +423,9 @@ void sb_jval_dump(sb_t *s, const jval_t *v) {
     switch (v->type) {
     case J_BOOL: sb_append(s, v->b ? "true" : "false"); break;
     case J_NUM:
-        if (v->num == (double)(int64_t)v->num && v->num > -1e15 && v->num < 1e15)
-            sb_printf(s, "%lld", (long long)(int64_t)v->num);
-        else
-            sb_printf(s, "%.15g", v->num);
+        if (v->num_text) sb_append(s, v->num_text);
+        else if (!isfinite(v->num)) sb_append(s, "null");       /* never emit inf/nan as JSON */
+        else sb_printf(s, "%.17g", v->num);
         break;
     case J_STR: sb_json_str(s, v->str, v->slen); break;
     case J_ARR:

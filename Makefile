@@ -2,7 +2,7 @@ CC = clang
 CFLAGS ?= -O3 -march=armv8.2-a+fp16+dotprod+i8mm+bf16 -flto=thin -fno-math-errno -fno-trapping-math -funroll-loops -pthread -Isrc -Wall -Wextra
 LDFLAGS ?= -flto=thin -pthread -lm -ldl
 
-SRC = src/gguf.c src/pool.c src/tok.c src/qmat.c src/quant.c src/model.c src/qwen4.c src/gpu.c src/npu.c src/npu_mb.c src/gx.c src/npu_gdn.c src/npu_mm.c src/main.c src/server.c src/engine.c src/chat.c src/json.c \
+SRC = src/gguf.c src/pool.c src/tok.c src/qmat.c src/quant.c src/model.c src/qwen4.c src/gpu.c src/npu.c src/npu_mb.c src/gx.c src/npu_gdn.c src/npu_mm.c src/main.c src/server.c src/engine.c src/session.c src/chat.c src/json.c src/jrule.c \
       src/expert_cache.c src/async_io.c src/telemetry.c src/prefetch.c src/gq3.c src/ink2.c src/dory.c src/gemma.c \
       src/media.c src/vision.c src/audio.c src/gemma_enc.c
 TP = src/third_party/wuffs/wuffs-image.o src/third_party/wuffs/wuffs-v0.4-impl.o src/third_party/miniaudio/miniaudio.o
@@ -51,6 +51,15 @@ $(TDIR)/test_formats: tools/test_formats.c $(TDIR)/lib/quant.o
 
 $(TDIR)/%: tools/%.c $(TDIR)/lib/quant.o $(TLIB)
 	$(CC) $(TCFLAGS) -o $@ $< $(TDIR)/lib/quant.o $(TLIB) -lm -ldl
+
+# test_engine includes the engine and uses section garbage collection for its unused model backends.
+$(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c src/json.c
+	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections -lm -ldl
+
+# tests that include src/*.c directly track those implementations too.
+$(TDIR)/test_session: src/session.c src/session.h src/session_disk.h src/state.h
+$(TDIR)/test_jrule: src/jrule.c src/jrule.h src/json.c src/json.h
+$(TDIR)/test_chat: src/chat.c src/chat.h src/json.c src/json.h src/tok.c src/tok.h
 
 $(TDIR)/random.bin:
 	@mkdir -p $(@D)

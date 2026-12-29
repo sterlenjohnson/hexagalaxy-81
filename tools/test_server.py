@@ -8,10 +8,12 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -251,6 +253,134 @@ def test_client_leaves():
     assert time.time() - t < 60
 
 
+RULES = "You are the help desk of a small library. " + " ".join(
+    f"Rule {i}: shelf {i} holds the books about {t}, and they may be kept for {i + 7} days." for i, t in enumerate(
+        "ships birds stars bread clocks rivers chess glass trains maps wool volcanoes bridges tea whales radio".split(), 1))
+
+
+def ask(m, n=48):
+    r = post("/v1/chat/completions", dict(messages=m, max_tokens=n, enable_thinking=False))
+    return r["choices"][0]["message"]["content"], r["usage"]["prompt_tokens_details"]["cached_tokens"], r["usage"]["prompt_tokens"]
+
+
+def talk(*t):
+    return [{"role": "system", "content": RULES}] + msgs(*t)
+
+
+def test_system_prompt():
+    """a new chat with the same system prompt does not read it again, and answers the same"""
+    oai(COUNT, 4)
+    q = talk("On which shelf are the books about chess? Answer with the number.")
+    a, cached, total = ask(q)
+    assert cached < 100 < total and "7" in a, (a, cached, total)
+    b, cached, _ = ask(talk("How long may I keep a book about tea?"))
+    assert cached > 300 and "21" in b, (b, cached)
+    c, cached, _ = ask(q)
+    assert cached > 300 and c == a, (a, c, cached)
+
+
+def test_restart():
+    """conversations kept on disk go on after a restart; a damaged file is removed and read again"""
+    d = tempfile.mkdtemp(prefix="cache-", dir="tools/out/server")
+    try:
+        stop()
+        start(["--cache-dir", d])
+        m = talk("On which shelf are the books about chess? Answer with the number.")
+        a = ask(m)[0]
+        m2 = m + [{"role": "assistant", "content": a}, {"role": "user", "content": "And about whales?"}]
+        b, _, total = ask(m2)
+        oai(COUNT, 4)                                  # another conversation pushes it out of the model
+        again, cached, _ = ask(m2)
+        assert again == b and cached > 300, (b, again, cached)
+        stop()
+        files = [os.path.join(d, f) for f in os.listdir(d)]
+        assert files and all(os.stat(f).st_mode & 0o777 == 0o600 for f in files) and os.stat(d).st_mode & 0o777 == 0o700, files
+        start(["--cache-dir", d])
+        again, cached, _ = ask(m2)
+        assert again == b and cached == total, (b, again, cached, total)
+        stop()
+        for f in files:                                # one bit in the middle, and a file cut short
+            with open(f, "r+b") as h:
+                h.seek(os.path.getsize(f) // 2)
+                x = h.read(1)[0]
+                h.seek(-1, 1)
+                h.write(bytes([x ^ 4]))
+        os.truncate(files[0], os.path.getsize(files[0]) // 3)
+        start(["--cache-dir", d])
+        again, cached, _ = ask(m2)
+        assert again == b and cached == 0, (b, again, cached)
+        log = open(LOG).read()
+        assert "damaged" in log
+    finally:
+        stop()
+        shutil.rmtree(d)
+        start()
+
+
+def valid(v, s, root=None):
+    """does v fit the JSON schema s? Only what the schemas below use"""
+    root = root or s
+    if "$ref" in s:
+        return valid(v, root["$defs"][s["$ref"].rsplit("/", 1)[1]], root)
+    if "anyOf" in s:
+        return any(valid(v, x, root) for x in s["anyOf"])
+    if "enum" in s:
+        return v in s["enum"]
+    t = s.get("type")
+    if isinstance(t, list):
+        return any(valid(v, dict(s, type=x), root) for x in t)
+    if t == "object":
+        p = s.get("properties", {})
+        return isinstance(v, dict) and all(k in v for k in s.get("required", [])) and (not p or all(k in p for k in v)) and all(valid(x, p[k], root) for k, x in v.items() if k in p)
+    if t == "array":
+        return isinstance(v, list) and s.get("minItems", 0) <= len(v) <= s.get("maxItems", 1 << 30) and all(valid(x, s["items"], root) for x in v)
+    kinds = dict(string=str, integer=int, number=(int, float), boolean=bool, null=type(None))
+    return isinstance(v, kinds[t]) and (t in ("boolean",) or not isinstance(v, bool)) and (t != "string" or len(v) <= s.get("maxLength", 1 << 30))
+
+
+text = lambda n: {"type": "string", "maxLength": n}
+obj = lambda **p: {"type": "object", "properties": p, "required": list(p), "additionalProperties": False}
+FORMS = [
+    ("Describe the city of Rome.", obj(name=text(40), country=text(40), population=dict(type="integer"), capital=dict(type="boolean"))),
+    ("Give me three fruits with their colours.", dict(type="array", minItems=3, maxItems=3, items=obj(fruit=text(30), colour=dict(enum=["red", "green", "yellow", "orange", "blue"])))),
+    ("Is this review good or bad: 'The soup was cold and the waiter rude.'", obj(mood=dict(enum=["good", "bad", "mixed"]), score=dict(type="number"), reason=text(120))),
+    ("Tell me who wrote Faust and when they were born and died.", obj(author=text(40), born=dict(type="integer"), died=dict(type=["integer", "null"]), works=dict(type="array", maxItems=3, items=text(40)))),
+    ("Draw a small family tree with a grandmother, one child and one grandchild.",
+     {"$ref": "#/$defs/p", "$defs": {"p": obj(name=text(20), children=dict(type="array", maxItems=1, items={"$ref": "#/$defs/p"}))}}),
+    ("Pick a shape and give its size.", obj(shape={"anyOf": [obj(kind=dict(enum=["circle"]), radius=dict(type="number")), obj(kind=dict(enum=["box"]), width=dict(type="number"), height=dict(type="number"))]})),
+]
+
+
+def test_json():
+    """replies with a JSON schema always parse and fit; JSON_N = how many"""
+    n = int(os.environ.get("JSON_N", 14))
+    cut = 0
+    for i in range(n):
+        q, s = FORMS[i % len(FORMS)]
+        b = dict(messages=msgs(q), temperature=[0, 0.7, 1.2][i // len(FORMS) % 3])
+        if i % 4 < 2:
+            r = post("/v1/chat/completions", dict(b, seed=i, max_tokens=300, enable_thinking=False, response_format=dict(type="json_schema", json_schema=dict(name="x", schema=s, strict=True))))["choices"][0]
+            t, end = r["message"]["content"], r["finish_reason"]
+        elif i % 4 == 2:
+            r = post("/api/chat", dict(messages=b["messages"], think=False, stream=False, format=s, options=dict(seed=i, temperature=b["temperature"], num_predict=300)))
+            t, end = r["message"]["content"], r["done_reason"]
+        else:
+            r = post("/v1/messages", dict(b, max_tokens=300, thinking=dict(type="disabled"), output_config=dict(format=dict(type="json_schema", schema=s))))
+            t, end = r["content"][0]["text"], dict(max_tokens="length").get(r["stop_reason"], "stop")
+        if end == "length":
+            cut += 1
+            continue
+        assert valid(json.loads(t), s), (q, t)
+    assert cut * 10 <= n, f"{cut} of {n} replies did not end"
+    r = post("/v1/chat/completions", dict(messages=msgs("Name a colour and an animal."), max_tokens=120, enable_thinking=False, response_format=dict(type="json_object")))
+    assert isinstance(json.loads(r["choices"][0]["message"]["content"]), dict), r
+    r = post("/v1/chat/completions", dict(messages=msgs("What is 3 + 4?"), max_tokens=700, enable_thinking=True, response_format=dict(type="json_schema", json_schema=dict(schema=obj(sum=dict(type="integer"))))))
+    c = r["choices"][0]
+    assert c["finish_reason"] == "length" or json.loads(c["message"]["content"]) == {"sum": 7}, c
+    e = post("/v1/chat/completions", dict(messages=msgs("Hi"), response_format=dict(type="json_schema", json_schema=dict(schema=dict(type="thing")))), want=400)
+    assert "thing" in json.dumps(e), e
+
+
 def test_same_as_command_line():
     """the server's reply is the one the command line prints"""
     q = "Explain in three sentences why the sky is blue."
@@ -268,6 +398,7 @@ def test_same_as_command_line():
 
 if __name__ == "__main__":
     open(LOG, "w").close()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))      # the finally below ends the server
     tests = [(k[5:], f) for k, f in list(globals().items()) if k.startswith("test_") and only in k]
     skip = os.environ.get("SKIP", "").split()
     start()

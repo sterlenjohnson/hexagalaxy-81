@@ -30,6 +30,7 @@ struct jval {
     jtype_t type;
     int b;
     double num;
+    char *num_text;                 /* original JSON number, when parsed; NULL for a computed value */
     char *str;
     size_t slen;
     char **keys;

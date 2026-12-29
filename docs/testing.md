@@ -2,7 +2,7 @@
 
 | Command | What it checks | Needs |
 |---|---|---|
-| `make test` | 24 kernel tests; also run on every pull request | nothing |
+| `make test` | 28 tests; also run on every pull request | nothing |
 | `make test-model` | kernels on real weights | Qwen4 files, `libggml` |
 | `tools/htp/build_npu_mm.sh MODEL [reps] [seconds]` | builds the NPU library; every weight type against `src/quant.c`, sigmoid, stress run | Hexagon SDK, Qwen4 |
 | `FOLD8_NPU_CHECK=1` | the CPU repeats every NPU expert and hyper-connection step of a run | Qwen4 |

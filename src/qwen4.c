@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "qwen4.h"
+#include "state.h"
 #include "media.h"
 #include "gguf.h"
 #include "tok.h"
@@ -10266,60 +10267,36 @@ static void q4_spec_copy(qwen4_model *m, int dir, float *buf) {
  * index block and the logits are copied (~70 MB). Valid until qwen4_reset
  * or until a sequence that differs below pos is evaluated: the caller tracks
  * the token ids. */
-struct qwen4_ckpt { int pos, prev1, prev2; float *st, *h, *logits, *raw; };
-static size_t ckpt_raw_row(const qwen4_model *m) { return (size_t)(QS_KP - 1) * m->idx_d; }
-void qwen4_ckpt_free(qwen4_ckpt *k) {
-    if (!k) return;
-    free(k->st); free(k->h); free(k->logits); free(k->raw); free(k);
-}
-static void ckpt_raw(qwen4_model *m, qwen4_ckpt *k, int dir) {
-    if (!m->idx_on) return;
-    int b = k->pos / QS_KP * QS_KP;
-    size_t d = (size_t)m->idx_d;
-    for (int s = 0; s < m->n_full; s++)
-        for (int p = b; p < k->pos; p++) {
-            float *r = m->idx_raw + ((size_t)s * QS_RING + (size_t)(p % QS_RING)) * d;
-            float *q = k->raw + (size_t)s * ckpt_raw_row(m) + (size_t)(p - b) * d;
-            if (dir == 0) memcpy(q, r, d * sizeof(float));
-            else memcpy(r, q, d * sizeof(float));
-        }
-}
-/* *kp is allocated on first use; returns 0, or -1 when unavailable */
-int qwen4_ckpt_save(qwen4_model *m, qwen4_ckpt **kp, int pos) {
-    if (!m || !m->mtp_ok || !m->spec_ck_stride || pos < 1) return -1;
-    q4_cfg *c = &m->c;
-    qwen4_ckpt *k = *kp;
-    if (!k) {
-        k = (qwen4_ckpt *)calloc(1, sizeof(*k));
-        if (!k) return -1;
-        k->st = (float *)malloc(m->spec_ck_stride * sizeof(float));
-        k->h = (float *)malloc((size_t)c->hc_dim * sizeof(float));
-        k->logits = (float *)malloc((size_t)c->n_vocab * sizeof(float));
-        k->raw = (float *)calloc(m->idx_on ? (size_t)m->n_full * ckpt_raw_row(m) : 1, sizeof(float));
-        if (!k->st || !k->h || !k->logits || !k->raw) { qwen4_ckpt_free(k); return -1; }
-        *kp = k;
+size_t qwen4_state(qwen4_model *m, int dir, int pos, void *buf) {
+    if (!m || !m->mtp_ok || !m->spec_ck_stride || pos < 1) return 0;
+    const q4_cfg *c = &m->c; st_io o = { dir, buf, 0 }; const size_t hb = (size_t)c->hc_dim * sizeof(float);
+    if (dir == ST_SAVE && m->mtp_fill) mtp_flush(m, pos);   /* rows still waiting for a draft */
+    st_copy(&o, &m->prev1, sizeof(int)); st_copy(&o, &m->prev2, sizeof(int));
+    if (dir != ST_SIZE) q4_spec_copy(m, dir == ST_LOAD, (float *)(o.p + o.n));
+    o.n += m->spec_ck_stride * sizeof(float);
+    st_copy(&o, m->mtp_h, hb); st_copy(&o, m->logits, (size_t)c->n_vocab * sizeof(float));
+    /* raw keys of the index block that is still open: room for QS_KP - 1 rows per layer */
+    if (m->idx_on) for (int s = 0; s < m->n_full; s++) for (int k = 0, b = pos / QS_KP * QS_KP; k < QS_KP - 1; k++) {
+        const size_t d = (size_t)m->idx_d; float none[256] = { 0 };
+        st_copy(&o, b + k < pos ? m->idx_raw + ((size_t)s * QS_RING + (size_t)((b + k) % QS_RING)) * d : none, d * sizeof(float));
     }
-    if (m->mtp_fill) mtp_flush(m, pos);   /* rows still waiting for a draft */
-    k->pos = pos; k->prev1 = m->prev1; k->prev2 = m->prev2;
-    q4_spec_copy(m, 0, k->st);
-    memcpy(k->h, m->mtp_h, (size_t)c->hc_dim * sizeof(float));
-    memcpy(k->logits, m->logits, (size_t)c->n_vocab * sizeof(float));
-    ckpt_raw(m, k, 0);
-    return 0;
+    if (dir == ST_LOAD) {
+        for (int il = 0; il < c->n_layer; il++) m->L[il].ngl_zero = 0;
+        m->mtp_pd_n = 0; m->mtp_drafted = -1;
+        memcpy(m->mtp_st, m->mtp_h, hb);
+        m->mtp_st_pos = pos - 1; m->mtp_st_n = 1;
+        if (m->kv_hi < pos) m->kv_hi = pos;
+    }
+    return o.n;
 }
-/* back to the checkpoint; returns its position (qwen4_logits is valid too) */
-int qwen4_ckpt_load(qwen4_model *m, qwen4_ckpt *k) {
-    if (!m || !k) return -1;
-    q4_cfg *c = &m->c;
-    q4_spec_copy(m, 1, k->st);
-    m->prev1 = k->prev1; m->prev2 = k->prev2;
-    memcpy(m->mtp_h, k->h, (size_t)c->hc_dim * sizeof(float));
-    memcpy(m->logits, k->logits, (size_t)c->n_vocab * sizeof(float));
-    ckpt_raw(m, k, 1);
-    m->mtp_pd_n = 0; m->mtp_drafted = -1;
-    memcpy(m->mtp_st, k->h, (size_t)c->hc_dim * sizeof(float));
-    m->mtp_st_pos = k->pos - 1; m->mtp_st_n = 1;
-    return k->pos;
+size_t qwen4_rows(qwen4_model *m, int dir, int from, int to, void *buf) {
+    const size_t row = (size_t)m->c.n_head_kv * m->kv_row_bytes, n = to > from ? (size_t)(to - from) : 0, d = (size_t)m->idx_d; st_io o = { dir, buf, 0 };
+    for (int s = 0; s < m->n_full; s++) {
+        const size_t at = ((size_t)s * m->c.n_ctx + (size_t)from) * row;
+        st_copy(&o, m->kv_k + at, n * row); st_copy(&o, m->kv_v + at, n * row);
+        if (m->idx_on && to > from) st_copy(&o, m->idx_pool + ((size_t)s * (m->c.n_ctx / QS_KP + 1) + (size_t)(from / QS_KP)) * d, (size_t)((to + QS_KP - 1) / QS_KP - from / QS_KP) * d * sizeof(float));
+    }
+    return o.n;
 }
 
 /* FOLD8_MTP_REPROCESS=1 selects the legacy rejection path (rollback to the

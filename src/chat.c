@@ -208,7 +208,7 @@ static void call_xml(sb_t *s, const char *name, const jval_t *args) {
     }
     j_free(own); sb_append(s, "</function>\n</tool_call>");
 }
-static void qwen_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think) {
+static void qwen_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think, chat_fmt *f) {
     sb_printf(s, "<|im_start|>system\nReasoning effort is set to %s.", think ? "high" : "off");
     if (n_tools(tools)) {
         sb_append(s, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
@@ -229,6 +229,7 @@ static void qwen_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think
     sb_append(s, "<|im_end|>\n");
     for (int i = 0; i < l->n; i++) {
         const msg_t *m = &l->m[i];
+        if (m->role != SYS && !f->head) f->head = s->len;
         static const char *const role[] = { "system", "user", "assistant", "tool" };
         put(s, "<|im_start|>", role[m->role], "\n");
         if (m->role == BOT) { sb_append(s, "<think>"); put_trim(s, m->think.data); sb_append(s, "</think>"); put_trim(s, m->text.data); }
@@ -271,7 +272,7 @@ static void dory_tools(sb_t *s, const jval_t *tools) {
     }
     sb_append(s, "\n</tools>" DORY_RULES);
 }
-static void dory_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think) {
+static void dory_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think, chat_fmt *f) {
     int i = 0; const int lu = last_user(l);
     sb_append(s, "<|im_start|>system\n");
     if (l->n && l->m[0].role == SYS) sb_append(s, l->m[i++].text.data);
@@ -279,6 +280,7 @@ static void dory_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think
     sb_append(s, "<|im_end|>\n");
     for (; i < l->n; i++) {
         const msg_t *m = &l->m[i];
+        if (m->role != SYS && !f->head) f->head = s->len;
         if (m->role == TOOL) {
             if (!i || l->m[i - 1].role != TOOL) sb_append(s, "<|im_start|>user\n");
             put(s, "<tool_response>\n", m->text.data, "\n</tool_response>\n");
@@ -379,6 +381,7 @@ static void gem_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think,
     }
     for (; i < l->n; i++) {
         const msg_t *m = &l->m[i]; if (m->role == TOOL) continue;            /* written with its call */
+        if (m->role != SYS && !f->head) f->head = s->len;
         const int bot = m->role == BOT; int k = i + 1; prev = NONE;
         if (!bot || !prev_bot) put(s, "<|turn>", bot ? "model" : m->role == SYS ? "system" : "user", "\n");
         if (bot && i > lu && m->think.len) put(s, "<|channel>thought\n", m->think.data, "\n<channel|>");
@@ -414,7 +417,7 @@ static void ink_user(sb_t *s, const char *p) {
         p += n; if (z) { sb_append_mem(s, a, (size_t)(z - a) + sizeof end - 1); p = z + sizeof end - 1; } else break;
     } while (*p);
 }
-static void ink_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think) {
+static void ink_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think, chat_fmt *f) {
     if (n_tools(tools)) {
         sb_append(s, "<|message_system|>tool_declare<|content_xml|>["); tool_t t;
         for (size_t i = 0, n = 0; i < n_tools(tools); i++) if (tool_at(tools, i, &t)) {
@@ -427,7 +430,7 @@ static void ink_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think)
     int effort = 0;
     for (int i = 0; i <= l->n; i++) {
         const msg_t *m = &l->m[i];
-        if (!effort && (i == l->n || m->role != SYS)) { put(s, "<|message_system|><|content_text|>Thinking effort level: ", think ? "0.9" : "0", "<|end_message|>"); effort = 1; }
+        if (!effort && (i == l->n || m->role != SYS)) { put(s, "<|message_system|><|content_text|>Thinking effort level: ", think ? "0.9" : "0", "<|end_message|>"); effort = 1; f->head = s->len; }
         if (i == l->n) break;
         if (m->role == SYS) put(s, "<|message_system|><|content_text|>", m->text.data, "<|end_message|>");
         else if (m->role == USER) ink_user(s, m->text.data);
@@ -451,9 +454,15 @@ static void ink_prompt(sb_t *s, const msgs_t *l, const jval_t *tools, int think)
 
 char *chat_prompt(chat_fmt *f, const jval_t *sys, const jval_t *msgs, const jval_t *tools, int think) {
     msgs_t l = msgs_read(sys, msgs); sb_t s; sb_init(&s);
+    if (f->note) {
+        if (!l.n || l.m[0].role != SYS) { msg_add(&l, SYS); const msg_t t = l.m[l.n - 1]; memmove(l.m + 1, l.m, sizeof *l.m * (size_t)(l.n - 1)); l.m[0] = t; }
+        else if (l.m[0].text.len) sb_append(&l.m[0].text, "\n\n");
+        sb_append(&l.m[0].text, f->note); f->note = NULL;
+    }
+    f->head = 0;
     f->in_think = think && (f->kind == CHAT_QWEN || f->kind == CHAT_DORY);
-    if (f->kind == CHAT_GEMMA) gem_prompt(&s, &l, tools, think, f); else if (f->kind == CHAT_DORY) dory_prompt(&s, &l, tools, think);
-    else if (f->kind == CHAT_INKLING) ink_prompt(&s, &l, tools, think); else qwen_prompt(&s, &l, tools, think);
+    if (f->kind == CHAT_GEMMA) gem_prompt(&s, &l, tools, think, f); else if (f->kind == CHAT_DORY) dory_prompt(&s, &l, tools, think, f);
+    else if (f->kind == CHAT_INKLING) ink_prompt(&s, &l, tools, think, f); else qwen_prompt(&s, &l, tools, think, f);
     msgs_free(&l);
     return s.data;
 }
@@ -476,6 +485,40 @@ char *chat_turn(const chat_fmt *f, int first, const char *system, const char *pi
 }
 
 /* ---------- replies: every model's marks become <think> </think> <tool_call> </tool_call> ---------- */
+void chat_json_advance(chat_json_state *s, const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char c = (unsigned char)p[i];
+        if (!s->string) {
+            if (c == '"') s->string = 1;
+        } else if (s->escape) s->escape = 0;
+        else if (c == '\\') s->escape = 1;
+        else if (c == '"') s->string = 0;
+    }
+}
+
+/* Find tag outside JSON strings, and also report a suffix which could become
+ * tag when the next piece arrives.  The state is by value: searching does not
+ * consume input.  This bounded form deliberately does not use strstr(). */
+const char *chat_mark(const char *p, size_t n, const char *tag, int json_aware,
+                      chat_json_state state, size_t *partial) {
+    const size_t tl = strlen(tag);
+    size_t hold = 0;
+    chat_json_state q = state;
+    for (size_t i = 0; i < n; i++) {
+        if (!json_aware || !q.string) {
+            if (n - i >= tl && !memcmp(p + i, tag, tl)) {
+                if (partial) *partial = 0;
+                return p + i;
+            }
+            const size_t left = n - i;
+            if (left < tl && left > hold && !memcmp(p + i, tag, left)) hold = left;
+        }
+        if (json_aware) chat_json_advance(&q, p + i, 1);
+    }
+    if (partial) *partial = hold;
+    return NULL;
+}
+
 enum { M_TEXT, M_HEAD, M_THINK, M_TOOL };
 int chat_piece(chat_fmt *f, int id, char *out, int cap) {
     if (f->kind == CHAT_QWEN || f->kind == CHAT_DORY || id < 0 || id >= f->tok->n_vocab) return tok_decode((tokenizer *)f->tok, id, out, cap);
@@ -648,16 +691,31 @@ void parse_full_output(const chat_fmt *f, const char *raw, size_t len, parsed_ou
     memset(po, 0, sizeof(*po));
     sb_init(&po->thinking);
     sb_init(&po->text);
-    const char *p = raw, *end = raw + len; int in = f->in_think; sb_t t; sb_init(&t); sb_append(&t, "");
-    /* Qwen4 and Dory think only at the start of a reply, Gemma and Inkling where they say so */
+    const char *p = raw, *end = raw + len;
+    int in = f->in_think;
+    chat_json_state js = {0};
+    sb_t t;
+    sb_init(&t);
+    sb_append(&t, "");
+    /* Qwen4 and Dory think only at the start of a reply, Gemma and Inkling where they say so. */
     const int marks = f->kind == CHAT_GEMMA || f->kind == CHAT_INKLING;
     while (p < end) {
-        const char *q = in ? strstr(p, "</think>") : marks ? strstr(p, "<think>") : NULL;
-        sb_append_mem(in ? &po->thinking : &t, p, (size_t)((q ? q : end) - p));
+        const int aware = f->plain && !in;
+        const char *tag = in ? "</think>" : marks ? "<think>" : NULL;
+        const char *q = tag ? chat_mark(p, (size_t)(end - p), tag, aware, js, NULL) : NULL;
+        const size_t before = (size_t)((q ? q : end) - p);
+        if (in) sb_append_mem(&po->thinking, p, before);
+        else {
+            sb_append_mem(&t, p, before);
+            if (aware) chat_json_advance(&js, p, before);
+        }
         if (!q) break;
-        p = q + (in ? 8 : 7);
+        p = q + strlen(tag);
         if (in) while (p < end && (*p == '\n' || *p == '\r')) p++;
         in = !in;
+        js = (chat_json_state){0};       /* control markers are not JSON text */
     }
-    parse_tool_calls_from_text(t.data, t.len, po); sb_free(&t);
+    if (f->plain) sb_append_mem(&po->text, t.data, t.len);
+    else parse_tool_calls_from_text(t.data, t.len, po);
+    sb_free(&t);
 }

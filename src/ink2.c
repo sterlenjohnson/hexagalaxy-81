@@ -3,6 +3,7 @@
  * its own KV and convolution state ("slot"), so 48 layer visits per token. */
 #define _GNU_SOURCE
 #include "ink2.h"
+#include "state.h"
 #include "media.h"
 #include "rt.h"
 #include "expert_cache.h"
@@ -507,6 +508,29 @@ int ink2_n_vocab(const ink2 *m) { return m->n_vocab; }
 int ink2_n_embd(const ink2 *m) { return m->n_embd; }
 int ink2_n_ctx(const ink2 *m) { return m->n_ctx; }
 int ink2_batch(const ink2 *m) { return m->batch; }
+static const layer *slot_layer(const ink2 *m, int i) { return &m->L[i < m->n_layer ? i : m->lstart + (i - m->n_layer) % (m->lend - m->lstart)]; }
+size_t ink2_state(ink2 *m, int dir, int pos, void *buf) {                  /* convolution inputs and the window of the sliding layers */
+    st_io o = { dir, buf, 0 }; const size_t kv = (size_t)m->n_kv * m->hd, r = 2 * (size_t)m->hd;
+    for (int i = 0; i < m->n_slot; i++) {
+        const layer *L = slot_layer(m, i); slot_t *S = &m->S[i];
+        st_copy(&o, S->hk, 4 * HIST * kv); st_copy(&o, S->hv, 4 * HIST * kv); st_copy(&o, S->hp, 4 * (size_t)HIST * m->n_embd); st_copy(&o, S->hf, 4 * (size_t)HIST * m->n_embd);
+        if (L->swa) for (int h = 0; h < m->n_kv; h++) for (int p = pos > L->extent ? pos - L->extent : 0; p < pos; p++) {
+            const size_t at = ((size_t)h * m->ring + (size_t)(p % m->ring)) * m->hd; st_copy(&o, S->K + at, r); st_copy(&o, S->V + at, r);
+        }
+    }
+    struct ink2_draft *d = m->dr; if (d) { st_copy(&o, d->frnn, 4 * (size_t)HIST * m->n_embd); st_copy(&o, d->frnn_pos, sizeof d->frnn_pos); if (dir == ST_LOAD) d->inj = pos; }
+    return o.n;
+}
+size_t ink2_rows(ink2 *m, int dir, int from, int to, void *buf) {
+    st_io o = { dir, buf, 0 }; const size_t b = 2 * (size_t)(to - from) * m->hd; struct ink2_draft *d = m->dr;
+    for (int i = 0; i < m->n_slot; i++) if (!slot_layer(m, i)->swa) for (int h = 0; h < m->n_kv; h++) { const size_t at = ((size_t)h * m->n_ctx + (size_t)from) * m->hd; st_copy(&o, m->S[i].K + at, b); st_copy(&o, m->S[i].V + at, b); }
+    for (int i = 0; d && i < d->nl; i++) for (int h = 0; h < m->n_kv; h++) { const size_t at = ((size_t)h * m->n_ctx + (size_t)from) * m->hd; st_copy(&o, d->L[i].K + at, b); st_copy(&o, d->L[i].V + at, b); }
+    return o.n;
+}
+size_t ink2_kv_bytes(const ink2 *m) {
+    size_t b = 0; for (int i = 0; i < m->n_slot; i++) { const layer *L = slot_layer(m, i); b += 4 * (size_t)m->n_kv * m->hd * (size_t)(L->swa ? m->ring : m->n_ctx); }
+    return b;
+}
 int ink2_eos(const ink2 *m) { return m->eos; }
 const tokenizer *ink2_tokenizer(const ink2 *m) { return &m->tok; }
 /* print and reset the counters */

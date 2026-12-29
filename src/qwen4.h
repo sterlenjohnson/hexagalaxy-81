@@ -67,7 +67,5 @@ void qwen4_spec_reprocess_row0(qwen4_model *m, int tok, int pos);
 double qwen4_spec_state_sum(const qwen4_model *m);
 /* State after `pos` tokens, to return to later in the same sequence (see
    qwen4.c). The caller must know that the first pos token ids still match. */
-typedef struct qwen4_ckpt qwen4_ckpt;
-int qwen4_ckpt_save(qwen4_model *m, qwen4_ckpt **k, int pos);
-int qwen4_ckpt_load(qwen4_model *m, qwen4_ckpt *k);
-void qwen4_ckpt_free(qwen4_ckpt *k);
+size_t qwen4_state(qwen4_model *m, int dir, int pos, void *buf);      /* see state.h; 0 = unavailable */
+size_t qwen4_rows(qwen4_model *m, int dir, int from, int to, void *buf);

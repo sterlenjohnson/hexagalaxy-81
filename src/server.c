@@ -21,13 +21,16 @@
  */
 #include "server.h"
 #include "chat.h"
+#include "jrule.h"
 #include "media.h"
+#include "session.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -358,10 +361,7 @@ static uint64_t g_req_seq = 1;
 typedef struct {
     engine *e;
     const server_opts *o;
-    int *cached_ids;         /* the conversation the model has evaluated */
-    int cached_n;
-    void *ck;                /* state at the end of the last prompt */
-    int *ck_ids, ck_n;
+    session s;               /* the conversation the model has evaluated */
     int *prompt_ids;
 } srv_state_t;
 
@@ -410,11 +410,33 @@ typedef struct {
     int raw; /* /v1/completions or /api/generate raw prompt */
     uint64_t seed; /* 0 = none given */
     int want_usage;
+    jrule *rule;   /* the reply is JSON of this form */
+    sb_t note;     /* and this tells the model so */
 } gen_params_t;
 
 static void gen_params_free(gen_params_t *gp) {
     for (int i = 0; i < gp->n_stops; i++) free(gp->stops[i]);
     gp->n_stops = 0;
+    jrule_free(gp->rule); gp->rule = NULL; sb_free(&gp->note);
+}
+
+/* A wanted form of the reply: OpenAI response_format, Ollama format ("json" or a schema), Anthropic
+ * output_config.format. Answers the request and returns -1 when it cannot be used. */
+static int gen_params_set_format(srv_state_t *st, int fd, gen_params_t *gp, const jval_t *f, const jval_t *tools) {
+    st->e->fmt.note = NULL;
+    if (!f || f->type == J_NULL || (f->type == J_STR && !f->slen)) return 0;
+    const char *t = f->type == J_STR ? f->str : f->type == J_OBJ ? j_str(f, "type", "") : "?"; const jval_t *schema = NULL; char err[256] = "";
+    if (!strcmp(t, "text")) return 0;
+    if (!strcmp(t, "json_schema")) { schema = j_get(f, "json_schema"); schema = j_get(schema ? schema : f, "schema"); if (!schema) snprintf(err, sizeof err, "json_schema without a schema"); }
+    else if (f->type == J_OBJ && strcmp(t, "json_object")) schema = f;              /* Ollama: the schema itself */
+    else if (strcmp(t, "json") && strcmp(t, "json_object")) snprintf(err, sizeof err, "Unknown format");
+    if (tools && tools->type == J_ARR && tools->count) snprintf(err, sizeof err, "A JSON format cannot be combined with tools");
+    if (!err[0]) gp->rule = jrule_new(schema, err, sizeof err);
+    if (!gp->rule) { send_json_error(fd, 400, "Bad Request", "invalid_request_error", err); gen_params_free(gp); return -1; }
+    sb_init(&gp->note);
+    if (schema) { sb_append(&gp->note, "Answer only with JSON that fits this JSON schema: "); sb_jval_dump(&gp->note, schema); } else sb_append(&gp->note, "Answer only with a JSON object.");
+    if (!gp->raw) st->e->fmt.note = gp->note.data;                               /* chat_prompt() takes it */
+    return 0;
 }
 
 static void gen_params_add_stop(gen_params_t *gp, const jval_t *sv) {
@@ -459,36 +481,43 @@ typedef struct {
     int in_think;
     int in_tool;
     int marks;               /* <think> may come anywhere in the reply */
+    int plain;               /* JSON: no tool calls in it */
+    chat_json_state json;    /* lexical state of bytes already handed to cb */
     sb_t pend;
     emit_cb_t cb;
     void *cb_ctx;
     int dead;
 } stream_filt_t;
 
+static void sf_advance(stream_filt_t *sf, const char *p, size_t n) {
+    if (sf->plain && !sf->in_think) chat_json_advance(&sf->json, p, n);
+}
+
 static void sf_flush_safe(stream_filt_t *sf, int force) {
     if (sf->dead || sf->in_tool || !sf->cb || sf->pend.len == 0) return;
     if (force) {
-        if (sf->pend.len > 0) {
-            if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, sf->pend.len) != 0) sf->dead = 1;
-            sf->pend.len = 0;
-            sf->pend.data[0] = '\0';
-        }
+        sf_advance(sf, sf->pend.data, sf->pend.len);
+        if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, sf->pend.len) != 0) sf->dead = 1;
+        sf->pend.len = 0;
+        sf->pend.data[0] = '\0';
         return;
     }
     while (!sf->dead && !sf->in_tool && sf->pend.len > 0) {
         const char *tag = sf->in_think ? "</think>" : "<tool_call>";
-        const char *hit = strstr(sf->pend.data, tag);
-        size_t hold = partial_tag_len(sf->pend.data, sf->pend.len, tag);
+        const int look = sf->in_think || !sf->plain;
+        size_t hold = 0, k = 0;
+        const char *hit = look ? chat_mark(sf->pend.data, sf->pend.len, tag,
+                                           sf->plain && !sf->in_think, sf->json, &k) : NULL;
+        if (look) hold = k;
         if (sf->marks && !sf->in_think) {
-            const char *th = strstr(sf->pend.data, "<think>");
-            const size_t k = partial_tag_len(sf->pend.data, sf->pend.len, "<think>");
+            const char *th = chat_mark(sf->pend.data, sf->pend.len, "<think>", sf->plain, sf->json, &k);
             if (k > hold) hold = k;
             if (th && (!hit || th < hit)) { hit = th; tag = "<think>"; }
         }
-        size_t tlen = strlen(tag);
         if (hit) {
             size_t before = (size_t)(hit - sf->pend.data);
             if (before > 0) {
+                sf_advance(sf, sf->pend.data, before);
                 if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, before) != 0) {
                     sf->dead = 1;
                     return;
@@ -496,11 +525,12 @@ static void sf_flush_safe(stream_filt_t *sf, int force) {
             }
             if (sf->in_think || !strcmp(tag, "<think>")) {
                 sf->in_think = !sf->in_think;
-                size_t skip = before + tlen;
+                size_t skip = before + strlen(tag);
                 while (skip < sf->pend.len && (sf->pend.data[skip] == '\n' || sf->pend.data[skip] == '\r'))
                     skip++;
                 memmove(sf->pend.data, sf->pend.data + skip, sf->pend.len - skip + 1);
                 sf->pend.len -= skip;
+                sf->json = (chat_json_state){0};
                 continue;
             } else {
                 sf->in_tool = 1;
@@ -512,6 +542,7 @@ static void sf_flush_safe(stream_filt_t *sf, int force) {
         size_t safe = sf->pend.len - hold;
         safe = complete_utf8_len(sf->pend.data, safe);
         if (safe == 0) break;
+        sf_advance(sf, sf->pend.data, safe);
         if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, safe) != 0) {
             sf->dead = 1;
             return;
@@ -558,7 +589,7 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     sb_init(&gr->raw_out);
     engine *e = st->e;
     const int n_ctx = e->n_ctx;
-    int *hist = st->cached_ids;
+    int *hist = st->s.ids;
 
     int np;
     if (gp->raw && e->fmt.kind == CHAT_GEMMA && strncmp(prompt_text, "<bos>", 5)) {
@@ -573,35 +604,18 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
 
     gr->prompt_tok = np;
 
-    /* Go on from what is evaluated already, as far as it is the same text and the model can
-     * go back to that place; at least one token must be read to get an output. */
-    int common = 0;
-    while (common < st->cached_n && common < np - 1 && hist[common] == st->prompt_ids[common]) common++;
-    if (common && !e->back(e, st->cached_n, common)) common = 0;
-    /* The last reply may come back re-rendered (trimmed, thinking dropped) or
-     * be regenerated: a recurrent state cannot be cut, so fall back to the
-     * checkpoint taken at the end of the last prompt. */
-    int from_ck = 0;
-    if (common == 0 && st->ck_n > 0 && np >= st->ck_n &&
-        memcmp(st->ck_ids, st->prompt_ids, (size_t)st->ck_n * sizeof(int)) == 0) {
-        common = st->ck_n;
-        from_ck = 1;
+    /* length of the system prompt in tokens; it ends in front of a control token, so it can be counted alone */
+    int head = 0;
+    if (!gp->raw && e->fmt.head > 0 && e->fmt.head < strlen(prompt_text)) {
+        int *t = (int *)malloc(sizeof(int) * (size_t)(np + 16)); char *p = strndup(prompt_text, e->fmt.head);
+        if (t && p) { head = media_encode((tokenizer *)e->fmt.tok, p, t, np + 16, 1); if (head < 1 || head >= np || memcmp(t, st->prompt_ids, sizeof(int) * (size_t)head)) head = 0; }
+        free(t); free(p);
     }
-    gr->prefix_reused = common;
-
     double t0 = srv_now_sec();
-    if (common == 0) st->ck_n = 0;
-    st->cached_n = 0;                        /* nothing is known if reading fails */
-    if ((from_ck && e->load(e, st->ck)) || (common < np && e->read(e, st->prompt_ids + common, np - common, common))) { st->ck_n = 0; return -2; }
-    if (e->save && e->save(e, &st->ck, np) == 0) {
-        memcpy(st->ck_ids, st->prompt_ids, (size_t)np * sizeof(int));
-        st->ck_n = np;
-    } else st->ck_n = 0;
+    const int common = session_read(&st->s, st->prompt_ids, np, head);
+    if (common < 0) return -2;
+    gr->prefix_reused = common;
     gr->prefill_s = srv_now_sec() - t0;
-
-    /* All np prompt tokens are now evaluated in model state */
-    memcpy(hist, st->prompt_ids, (size_t)np * sizeof(int));
-    st->cached_n = np;
 
     sampler s;
     s.temp = gp->temp;
@@ -614,7 +628,9 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     memset(&sf, 0, sizeof(sf));
     if (gp->raw) e->fmt.in_think = 0;
     e->fmt.mode = 0;
+    e->fmt.plain = gp->rule != NULL;
     sf.in_think = e->fmt.in_think;
+    sf.plain = e->fmt.plain;
     sf.marks = e->fmt.kind == CHAT_GEMMA || e->fmt.kind == CHAT_INKLING;
     sf.cb = cb;
     sf.cb_ctx = cb_ctx;
@@ -622,9 +638,12 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
 
     double t1 = srv_now_sec();
     size_t fed = 0;   /* bytes of raw_out handed to the filter */
-    int gen = 0, fresh = 1, at = np;       /* hist[at .. at+fresh) is chosen but not shown */
+    int gen = 0, fresh = 1, at = np, gen_err = 0;       /* hist[at .. at+fresh) is chosen but not shown */
+    e->rule = gp->rule;
+    e->rule_wait = !gp->rule || gp->raw ? 0 : e->fmt.in_think ? 1 : gp->think && sf.marks ? 2 : 0;
     hist[np] = e->sample(e, &s, hist, np);
-    for (;;) {
+    if (hist[np] < 0) { gen_err = 1; session_drop(&st->s); }
+    for (; !gen_err;) {
         for (int i = 0; i < fresh && !gr->hit_stop_seq && !sf.dead && gen < max_new; i++) {
             if (engine_stops(e, hist[at + i])) { gr->hit_eos = 1; break; }
             char piece[512];
@@ -635,12 +654,19 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
         if (gr->hit_eos || gr->hit_stop_seq || sf.dead || gen >= max_new || g_stop) break;
         const int pos = at + fresh - 1;    /* the last chosen token is the one to evaluate */
         if (pos + 1 >= n_ctx) { gr->hit_length = 1; break; }
-        const int k = e->step(e, &s, hist, pos, max_new - gen, &st->cached_n);
-        if (k < 1) { st->cached_n = st->ck_n = 0; break; }
+        const int k = e->step(e, &s, hist, pos, max_new - gen, &st->s.n);
+        if (k < 1) { gen_err = 1; session_drop(&st->s); break; }
         at = pos + 1;
         fresh = k;
     }
 
+    e->rule = NULL;
+    if (gen_err) {
+        gr->gen_tok = gen;
+        gr->decode_s = srv_now_sec() - t1;
+        sb_free(&sf.pend);
+        return -4;
+    }
     if (!gr->hit_eos && !gr->hit_stop_seq && !sf.dead && gen >= max_new) gr->hit_length = 1;
     if (!sf.dead && gr->raw_out.len > fed) sf_push(&sf, gr->raw_out.data + fed, gr->raw_out.len - fed);
     if (!sf.dead) sf_flush_safe(&sf, 1);
@@ -650,7 +676,7 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     sb_free(&sf.pend);
     fprintf(stderr, "srv: prefill %d (reused %d) in %.2fs | gen %d in %.2fs (%.2f tok/s) | ctx %d/%d\n",
             np, common, gr->prefill_s, gen, gr->decode_s,
-            gr->decode_s > 0 ? (double)gen / gr->decode_s : 0.0, st->cached_n, n_ctx);
+            gr->decode_s > 0 ? (double)gen / gr->decode_s : 0.0, st->s.n, n_ctx);
     return 0;
 }
 
@@ -703,6 +729,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
     if (so && so->type == J_OBJ) gp.want_usage = j_bool(so, "include_usage", 0);
     gen_params_add_stop(&gp, j_get(req, "stop"));
     gen_params_set_seed(&gp, req);
+    if (gen_params_set_format(st, fd, &gp, j_get(req, "response_format"), j_get(req, "tools"))) return;
 
     const jval_t *msgs = j_get(req, "messages");
     const jval_t *tools = j_get(req, "tools");
@@ -724,7 +751,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
         free(prompt);
         if (rc != 0) {
             sb_t e; sb_init(&e);
-            sb_append(&e, "{\"error\":{\"message\":\"context_length_exceeded\"}}");
+            sb_printf(&e, "{\"error\":{\"message\":\"%s\"}}", rc == -3 ? "context_length_exceeded" : "generation_failed");
             send_sse_data(fd, e.data, e.len);
             sb_free(&e);
             send_chunk_end(fd);
@@ -766,8 +793,8 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
                 s.len = 0; s.data[0] = '\0';
                 sb_printf(&s, "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":", id, (long long)created);
                 sb_json_cstr(&s, model);
-                sb_printf(&s, ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                          gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok);
+                sb_printf(&s, ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+                          gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok, gr.prefix_reused);
                 send_sse_data(fd, s.data, s.len);
             }
             sb_free(&s);
@@ -818,8 +845,8 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
         }
         sb_append_char(&b, ']');
     }
-    sb_printf(&b, "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-              fr, gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok);
+    sb_printf(&b, "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+              fr, gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok, gr.prefix_reused);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
     parsed_out_free(&po);
@@ -891,8 +918,8 @@ static void handle_oai_completions(srv_state_t *st, int fd, const jval_t *req) {
     sb_json_cstr(&b, st->o->model_name);
     sb_append(&b, ",\"choices\":[{\"index\":0,\"text\":");
     sb_json_str(&b, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len);
-    sb_printf(&b, ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-              gr.hit_length ? "length" : "stop", gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok);
+    sb_printf(&b, ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+              gr.hit_length ? "length" : "stop", gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok, gr.prefix_reused);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b); sb_free(&gr.raw_out); gen_params_free(&gp);
 }
@@ -957,6 +984,8 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
         else if (strcmp(tp, "disabled") == 0) gp.think = 0;
     }
     gen_params_add_stop(&gp, j_get(req, "stop_sequences"));
+    const jval_t *oc = j_get(req, "output_config");
+    if (gen_params_set_format(st, fd, &gp, oc && oc->type == J_OBJ ? j_get(oc, "format") : j_get(req, "output_format"), j_get(req, "tools"))) return;
 
     const char *model = j_str(req, "model", st->o->model_name);
     char *prompt = chat_prompt(&st->e->fmt, j_get(req, "system"), j_get(req, "messages"),
@@ -981,7 +1010,9 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
         free(prompt);
         if (rc != 0) {
             sb_t e; sb_init(&e);
-            sb_append(&e, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"context_length_exceeded\"}}");
+            sb_printf(&e, "{\"type\":\"error\",\"error\":{\"type\":\"%s\",\"message\":\"%s\"}}",
+                      rc == -3 ? "invalid_request_error" : "api_error",
+                      rc == -3 ? "context_length_exceeded" : "generation_failed");
             send_sse_event(fd, "error", e.data, e.len);
             sb_free(&e);
             send_chunk_end(fd);
@@ -1139,6 +1170,7 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
     gp.think = j_bool(req, "think", st->o->think);
     if (opt) gen_params_add_stop(&gp, j_get(opt, "stop"));
     gen_params_set_seed(&gp, opt);
+    if (gen_params_set_format(st, fd, &gp, j_get(req, "format"), j_get(req, "tools"))) return;
 
     const char *model = j_str(req, "model", st->o->model_name);
     char *prompt = chat_prompt(&st->e->fmt, NULL, j_get(req, "messages"), j_get(req, "tools"), gp.think);
@@ -1238,6 +1270,7 @@ static void handle_ollama_generate(srv_state_t *st, int fd, const jval_t *req) {
     gp.think = j_bool(req, "think", st->o->think);
     if (opt) gen_params_add_stop(&gp, j_get(opt, "stop"));
     gen_params_set_seed(&gp, opt);
+    if (gen_params_set_format(st, fd, &gp, j_get(req, "format"), NULL)) return;
 
     const char *model = j_str(req, "model", st->o->model_name);
     const char *pstr = j_str(req, "prompt", "");
@@ -1310,7 +1343,7 @@ static void handle_health(srv_state_t *st, int fd) {
     sb_json_cstr(&b, st->o->model_name);
     sb_printf(&b, ",\"ctx\":%d,\"kv_type\":\"%s\",\"kv_mb\":%.1f,\"cached_tokens\":%d}",
               st->e->n_ctx, st->e->kv_type,
-              (double)st->e->kv_bytes / 1048576.0, st->cached_n);
+              (double)st->e->kv_bytes / 1048576.0, st->s.n);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
 }
@@ -1428,14 +1461,9 @@ int fold8_serve(engine *e, const server_opts *o) {
     memset(&st, 0, sizeof(st));
     st.e = e;
     st.o = o;
-    st.cached_ids = (int *)calloc((size_t)cap, sizeof(int));
     st.prompt_ids = (int *)calloc((size_t)cap, sizeof(int));
-    st.ck_ids = (int *)calloc((size_t)cap, sizeof(int));
-    if (!st.cached_ids || !st.prompt_ids || !st.ck_ids) {
-        free(st.cached_ids); free(st.prompt_ids); free(st.ck_ids);
-        close(lfd);
-        return 1;
-    }
+    if (session_init(&st.s, e) || !st.prompt_ids) { free(st.prompt_ids); session_free(&st.s); close(lfd); return 1; }
+    if (o->cache_dir && session_disk(&st.s, o->cache_dir, o->cache_bytes, o->model_id)) { free(st.prompt_ids); session_free(&st.s); close(lfd); return 1; }
 
     fprintf(stderr,
         "fold8 server listening on http://%s:%d\n"
@@ -1449,6 +1477,8 @@ int fold8_serve(engine *e, const server_opts *o) {
     while (!g_stop) {
         struct sockaddr_in cli;
         socklen_t clen = sizeof(cli);
+        /* nothing to do for a while: write the conversation down, Android may end the process at any time */
+        if (o->cache_dir) { struct pollfd pf = { lfd, POLLIN, 0 }; const int r = poll(&pf, 1, 10000); if (r < 0) continue; if (!r) { session_flush(&st.s); if (poll(&pf, 1, -1) < 0) continue; } }
         int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
         if (cfd < 0) {
             if (errno == EINTR) continue;
@@ -1456,8 +1486,9 @@ int fold8_serve(engine *e, const server_opts *o) {
             break;
         }
         {
-            struct timeval tv = { 15, 0 };
-            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            struct timeval rtv = { 15, 0 }, stv = { 30, 0 };
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
         }
         http_req_t req;
         if (read_http_req(cfd, &req) != 0) {
@@ -1525,11 +1556,9 @@ int fold8_serve(engine *e, const server_opts *o) {
         close(cfd);
     }
 
-    free(st.cached_ids);
+    session_flush(&st.s);
     free(st.prompt_ids);
-    free(st.ck_ids);
-    if (st.ck) e->drop(st.ck);
-   
+    session_free(&st.s);
     close(lfd);
     return 0;
 }
