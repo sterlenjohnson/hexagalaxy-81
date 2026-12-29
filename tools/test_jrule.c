@@ -24,6 +24,7 @@ static void no(const char *s, const char *d) { if (accepts(s, d) != 0) { printf(
 
 static uint64_t rng = 1; static unsigned rnd(unsigned n) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (unsigned)(rng >> 20) % n; }
 static void wander(const char *schema) {
+    fprintf(stderr, "WANDER start %s\\n", schema ? schema : "(any)");
     char err[200]; jval_t *s = schema ? j_parse(schema, strlen(schema)) : NULL;
     if (schema && !s) { printf("FAIL invalid wander schema: %s\n", schema); bad_n++; return; }
     static const char *const base[] = { "{", "}", "[", "]", "\"", ",", ":", " ", "\n", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "-", ".", "e", "true", "false", "null", "name", "age", "kind", "cat", "fish", "dog", "\"v\":", "\"kids\":[", "7", "5", "\\", "u00e9", "n", "\xc3", "\xa9", "\xe2\x82", "\xac", "\"}", "x", "\"x\":\"one\"", "\"two\"", "\"y\":", "a\\\"b", "p", "\xed\xa0\x80", "\xff", "\t", "/", "a", "b", "c", "d", "f", "g", "h", "i", "k", "l", "m", "o", "r", "s", "t", "u", "v", "w", "y", "z" };
