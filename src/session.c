@@ -19,6 +19,19 @@ int session_init(session *s, engine *e) {
     return s->ids ? 0 : -1;
 }
 void session_drop(session *s) { s->n = 0; for (int i = 0; i < SESSION_CKPTS; i++) s->ck[i].pos = 0; }
+size_t session_trim(session *s, int keep_start) {
+    if (!s) return 0;
+    if (s->dir) session_flush(s);
+    size_t freed = 0;
+    for (int i = 0; i < SESSION_CKPTS; i++) {
+        session_ck *k = &s->ck[i];
+        if (keep_start && k->pos && k->start) continue;
+        freed += k->cap;
+        free(k->buf);
+        k->buf = NULL; k->cap = k->n = 0; k->pos = k->start = 0; k->used = 0;
+    }
+    return freed;
+}
 void session_free(session *s) { while (s->n_file) free(s->file[--s->n_file].ids); free(s->file); free(s->dir); for (int i = 0; i < SESSION_CKPTS; i++) free(s->ck[i].buf); free(s->ids); memset(s, 0, sizeof *s); }
 
 /* A slot for a new checkpoint: the one with the same position, an unused one, or the one that was

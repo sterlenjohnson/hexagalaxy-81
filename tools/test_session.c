@@ -136,6 +136,17 @@ int main(void) {
         fprintf(stderr, "session: short checkpoint save left pos=%d\n", s.ck[0].pos); bad = 1;
     }
     session_free(&s);
+    /* session_trim frees non-start checkpoints first, then start checkpoints when keep_start=0. */
+    setenv("FOLD8_CKPTS", "3", 1); reset_mock(&m);
+    if (session_init(&s, &e)) return 1;
+    if (session_read(&s, extended, 100, 70) != 0) bad = 1;
+    if (!session_trim(&s, 1) || !s.ck[0].pos || !s.ck[0].start) {
+        fprintf(stderr, "session: trim(keep_start=1) did not preserve start checkpoint\n"); bad = 1;
+    }
+    if (!session_trim(&s, 0) || s.ck[0].pos || s.ck[0].buf) {
+        fprintf(stderr, "session: trim(keep_start=0) did not free start checkpoint\n"); bad = 1;
+    }
+    session_free(&s);
     if (!bad) printf("session: ok\n");
     return bad != 0;
 }

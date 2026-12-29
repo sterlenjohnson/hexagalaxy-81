@@ -369,6 +369,31 @@ static int srv_encode(srv_state_t *st, const char *prompt) {
     return media_encode((tokenizer *)st->e->fmt.tok, prompt, st->prompt_ids, st->e->n_ctx + 16, 1);
 }
 
+static long srv_avail_mb(void) {
+    long kb = -1; char l[128]; FILE *f = fopen("/proc/meminfo", "r"); if (!f) return -1;
+    while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld", &kb) == 1) break;
+    fclose(f); return kb < 0 ? -1 : kb / 1024;
+}
+
+/* Under memory pressure, drop spare checkpoints and shrink the expert cache before lmkd kills Termux. */
+static void srv_mem_guard(srv_state_t *st) {
+    static long thr = -2;
+    if (thr == -2) { const char *v = getenv("FOLD8_MEM_GUARD_MB"); thr = v && *v ? atol(v) : 1300; }
+    if (thr <= 0) return;
+    long mb = srv_avail_mb();
+    if (mb < 0 || mb >= thr) return;
+    size_t freed = session_trim(&st->s, 1);
+    if (st->e->trim) {
+        long lack = thr - mb + 256;
+        if (lack < 256) lack = 256;
+        freed += st->e->trim(st->e, (size_t)lack << 20);
+    }
+    mb = srv_avail_mb();
+    if (mb >= 0 && mb < thr) freed += session_trim(&st->s, 0);
+    if (freed) fprintf(stderr, "srv: low memory guard released %.0f MB (avail %ld MB)\n",
+                       (double)freed / 1048576.0, srv_avail_mb());
+}
+
 /* Find longest trailing prefix of `buf` that matches a prefix of `tag` */
 static size_t partial_tag_len(const char *buf, size_t blen, const char *tag) {
     size_t tlen = strlen(tag);
@@ -612,6 +637,7 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
         free(t); free(p);
     }
     double t0 = srv_now_sec();
+    srv_mem_guard(st);
     const int common = session_read(&st->s, st->prompt_ids, np, head);
     if (common < 0) return -2;
     gr->prefix_reused = common;
@@ -677,6 +703,7 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     fprintf(stderr, "srv: prefill %d (reused %d) in %.2fs | gen %d in %.2fs (%.2f tok/s) | ctx %d/%d\n",
             np, common, gr->prefill_s, gen, gr->decode_s,
             gr->decode_s > 0 ? (double)gen / gr->decode_s : 0.0, st->s.n, n_ctx);
+    srv_mem_guard(st);
     return 0;
 }
 

@@ -28,5 +28,6 @@ int   ink2_draft_load(ink2 *m, const char *path);
 void  ink2_draft_inject(ink2 *m, int pos, int n);
 int   ink2_draft_propose(ink2 *m, int last, int pos, int n, int *out, float *prob);
 size_t ink2_kv_bytes(const ink2 *m);
+size_t ink2_cache_shrink(ink2 *m, size_t release_bytes);
 size_t ink2_state(ink2 *m, int dir, int pos, void *buf);                 /* see state.h */
 size_t ink2_rows(ink2 *m, int dir, int from, int to, void *buf);

@@ -113,12 +113,13 @@ static int q4_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
 static int q4_back(engine *e, int from, int to) { (void)e; return from == to; }
 static size_t q4_state(engine *e, int dir, int pos, void *b) { return qwen4_state(((q4e *)e->m)->m, dir, pos, b); }
 static size_t q4_rows(engine *e, int dir, int from, int to, void *b) { return qwen4_rows(((q4e *)e->m)->m, dir, from, to, b); }
+static size_t q4_trim(engine *e, size_t bytes) { return qwen4_cache_shrink(((q4e *)e->m)->m, bytes); }
 void engine_qwen4(engine *e, qwen4_model *m, int spec) {
     static q4e q; const tokenizer *t = qwen4_tokenizer(m);
     q.m = m; q.row0 = malloc(sizeof(float) * (size_t)qwen4_n_vocab(m));
     *e = (engine){ .m = &q, .fmt = { .kind = CHAT_QWEN, .tok = t }, .arch = "qwen4exp", .kv_type = qwen4_kv_type_name(m), .kv_bytes = qwen4_kv_bytes(m),
         .n_ctx = qwen4_n_ctx(m), .n_vocab = qwen4_n_vocab(m), .spec = spec && qwen4_spec_ok(m), .eos = { t->id_im_end, t->id_eot }, .n_eos = 2,
-        .read = q4_read, .sample = q4_sample, .step = q4_step, .back = q4_back, .state = q4_state, .rows = q4_rows };
+        .read = q4_read, .sample = q4_sample, .step = q4_step, .back = q4_back, .state = q4_state, .rows = q4_rows, .trim = q4_trim };
 }
 
 /* ---------- models whose state is addressed by position: guesses of any length are checked in one pass ---------- */
@@ -288,11 +289,12 @@ static int ik_back(engine *e, int from, int to) { (void)e; return from - to <= I
 static size_t ik_state(engine *e, int dir, int pos, void *b) { ike *k = e->m; return with_output(e, k->last, dir, b, ink2_state(k->m, dir, pos, b)); }
 static size_t ik_rows(engine *e, int dir, int from, int to, void *b) { return ink2_rows(((ike *)e->m)->m, dir, from, to, b); }
 static void ik_stats(engine *e, int n) { ink2_stats(((ike *)e->m)->m, n); }
+static size_t ik_trim(engine *e, size_t bytes) { return ink2_cache_shrink(((ike *)e->m)->m, bytes); }
 void engine_ink2(engine *e, ink2 *m, int spec) {
     static ike k; const int V = ink2_n_vocab(m);
     k.m = m; k.rows = malloc(sizeof(float) * (size_t)V * ENGINE_STEP); k.last = malloc(sizeof(float) * (size_t)V);
     k.fixed = env_n("INK2_DRAFT", -1); if (k.fixed > 7) k.fixed = 7;
     *e = (engine){ .m = &k, .fmt = { .kind = CHAT_INKLING, .tok = ink2_tokenizer(m) }, .arch = "inkling2", .kv_type = "f16", .kv_bytes = ink2_kv_bytes(m),
         .n_ctx = ink2_n_ctx(m), .n_vocab = V, .spec = spec, .eos = { ink2_eos(m) }, .n_eos = 1,
-        .read = ik_read, .sample = ik_sample, .step = ik_step, .back = ik_back, .state = ik_state, .rows = ik_rows, .stats = ik_stats };
+        .read = ik_read, .sample = ik_sample, .step = ik_step, .back = ik_back, .state = ik_state, .rows = ik_rows, .stats = ik_stats, .trim = ik_trim };
 }

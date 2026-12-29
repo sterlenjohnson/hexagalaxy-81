@@ -531,6 +531,19 @@ size_t ink2_kv_bytes(const ink2 *m) {
     size_t b = 0; for (int i = 0; i < m->n_slot; i++) { const layer *L = slot_layer(m, i); b += 4 * (size_t)m->n_kv * m->hd * (size_t)(L->swa ? m->ring : m->n_ctx); }
     return b;
 }
+size_t ink2_cache_shrink(ink2 *m, size_t release_bytes) {
+    if (!m || !m->ec) return 0;
+    expert_cache_stats st;
+    expert_cache_stats_get(m->ec, &st);
+    const size_t floor_b = 256ULL << 20;
+    size_t target = st.budget;
+    if (release_bytes && target > floor_b)
+        target = target - floor_b > release_bytes ? target - release_bytes : floor_b;
+    size_t freed = expert_cache_shrink(m->ec, target);
+    if (freed) fprintf(stderr, "ink2: memory pressure, shrank expert cache to %.0f MB (released %.0f MB)\n",
+                       (double)target / 1048576.0, (double)freed / 1048576.0);
+    return freed;
+}
 int ink2_eos(const ink2 *m) { return m->eos; }
 const tokenizer *ink2_tokenizer(const ink2 *m) { return &m->tok; }
 /* print and reset the counters */

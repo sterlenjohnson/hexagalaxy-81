@@ -10298,6 +10298,19 @@ size_t qwen4_rows(qwen4_model *m, int dir, int from, int to, void *buf) {
     }
     return o.n;
 }
+size_t qwen4_cache_shrink(qwen4_model *m, size_t release_bytes) {
+    if (!m || !m->ecache) return 0;
+    expert_cache_stats st;
+    expert_cache_stats_get(m->ecache, &st);
+    const size_t floor_b = 256ULL << 20;
+    size_t target = st.budget;
+    if (release_bytes && target > floor_b)
+        target = target - floor_b > release_bytes ? target - release_bytes : floor_b;
+    size_t freed = expert_cache_shrink(m->ecache, target);
+    if (freed) fprintf(stderr, "qwen4: memory pressure, shrank expert cache to %.0f MB (released %.0f MB)\n",
+                       (double)target / 1048576.0, (double)freed / 1048576.0);
+    return freed;
+}
 
 /* FOLD8_MTP_REPROCESS=1 selects the legacy rejection path (rollback to the
    pre-batch state + one sequential re-forward of row 0). Default rejection

@@ -69,3 +69,4 @@ double qwen4_spec_state_sum(const qwen4_model *m);
    qwen4.c). The caller must know that the first pos token ids still match. */
 size_t qwen4_state(qwen4_model *m, int dir, int pos, void *buf);      /* see state.h; 0 = unavailable */
 size_t qwen4_rows(qwen4_model *m, int dir, int from, int to, void *buf);
+size_t qwen4_cache_shrink(qwen4_model *m, size_t release_bytes);

@@ -32,6 +32,7 @@ struct engine {
     struct jrule *rule; int rule_wait;    /* replies must follow this JSON rule; wait: not before the thinking has ended (2 = no token yet) */
     float *spare;                         /* the output as it was, for choosing again */
     void (*stats)(engine *e, int tokens); /* prints what the model measured; may be NULL */
+    size_t (*trim)(engine *e, size_t release_bytes); /* shrink optional caches under memory pressure; may be NULL */
     int steps, guessed, accepted[ENGINE_STEP]; double draft_s;      /* since the last sample() */
 };
 static inline int engine_stops(const engine *e, int id) { for (int i = 0; i < e->n_eos; i++) if (e->eos[i] == id) return 1; return 0; }

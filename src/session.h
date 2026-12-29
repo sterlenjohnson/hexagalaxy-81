@@ -20,3 +20,6 @@ void session_drop(session *s);   /* forget everything */
 /* keep conversations in dir, at most max_bytes; model: a number that changes with the model file. 0 = ok */
 int  session_disk(session *s, const char *dir, int64_t max_bytes, uint64_t model);
 void session_flush(session *s);  /* write what is not on disk yet */
+/* free in-memory checkpoint buffers under memory pressure (flushing to disk first if --cache-dir is set).
+ * keep_start = 1 keeps system-prompt checkpoints; 0 drops all. Returns bytes freed. */
+size_t session_trim(session *s, int keep_start);
