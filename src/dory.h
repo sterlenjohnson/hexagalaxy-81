@@ -24,3 +24,5 @@ void  dory_stats(dory *m, int tokens);
 size_t dory_kv_bytes(const dory *m);
 size_t dory_state(dory *m, int dir, int pos, int draft, void *buf);       /* see state.h; draft: with the draft stream */
 size_t dory_rows(dory *m, int dir, int from, int to, int draft, void *buf);
+struct pool;
+struct pool *dory_pool(dory *m);

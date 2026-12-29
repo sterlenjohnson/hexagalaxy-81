@@ -10466,6 +10466,7 @@ size_t qwen4_cache_shrink(qwen4_model *m, size_t release_bytes) {
                        (double)target / 1048576.0, (double)freed / 1048576.0);
     return freed;
 }
+struct pool *qwen4_pool(qwen4_model *m) { return m ? m->pool : NULL; }
 
 /* FOLD8_MTP_REPROCESS=1 selects the legacy rejection path (rollback to the
    pre-batch state + one sequential re-forward of row 0). Default rejection
