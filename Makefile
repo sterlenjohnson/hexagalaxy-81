@@ -60,6 +60,7 @@ $(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c s
 $(TDIR)/test_session: src/session.c src/session.h src/session_disk.h src/state.h
 $(TDIR)/test_jrule: src/jrule.c src/jrule.h src/json.c src/json.h
 $(TDIR)/test_chat: src/chat.c src/chat.h src/json.c src/json.h src/tok.c src/tok.h
+$(TDIR)/test_route_cache: src/route_cache.h
 
 $(TDIR)/random.bin:
 	@mkdir -p $(@D)
