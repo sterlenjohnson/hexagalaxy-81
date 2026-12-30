@@ -110,16 +110,26 @@ static void gdp_heads(void *a, int tid, int nt, int n_) {
                 float *r = W + j * sk, d[8], s[8]; float32x4_t a0[4], a1[4];
                 const float *kq[4] = { kk[0], kk[1 % M], kk[2 % M], q };
                 if (M == 3) {
+                    /* Pass 1: read-only dot against r (factor scalar decay g out of dot),
+                     * avoiding an extra write pass over the recurrent state. */
                     for (int i = 0; i < 4; i++) a0[i] = a1[i] = vdupq_n_f32(0);
                     for (int i = 0; i < sk; i += 8) {
-                        float32x4_t x = vmulq_n_f32(vld1q_f32(r + i), g), y = vmulq_n_f32(vld1q_f32(r + i + 4), g); vst1q_f32(r + i, x); vst1q_f32(r + i + 4, y);
+                        float32x4_t x = vld1q_f32(r + i), y = vld1q_f32(r + i + 4);
                         for (int l = 0; l < 4; l++) { a0[l] = vfmaq_f32(a0[l], x, vld1q_f32(kq[l] + i)); a1[l] = vfmaq_f32(a1[l], y, vld1q_f32(kq[l] + i + 4)); }
                     }
-                    for (int l = 0; l < 4; l++) s[l] = vaddvq_f32(vaddq_f32(a0[l], a1[l]));
+                    for (int l = 0; l < 4; l++) s[l] = vaddvq_f32(vaddq_f32(a0[l], a1[l])) * g;
                 } else { for (int i = 0; i < sk; i++) r[i] *= g; for (int l = 0; l < M; l++) s[l] = dotf(r, kk[l], sk); s[M] = dotf(r, q, sk); }
                 for (int i = 0; i < M; i++) { float p = s[i]; for (int l = 0; l < i; l++) p += d[l] * gr[i][l]; d[i] = (U[i * m->vd + h * sv + j] - p) * bb[i]; }
-                if (M == 3) for (int i = 0; i < sk; i += 4) vst1q_f32(r + i, vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(vld1q_f32(r + i), vld1q_f32(kk[0] + i), d[0]), vld1q_f32(kk[1] + i), d[1]), vld1q_f32(kk[2] + i), d[2]));
-                else for (int l = 0; l < M; l++) for (int i = 0; i < sk; i++) r[i] += d[l] * kk[l][i];
+                if (M == 3) {
+                    const float d0 = d[0], d1 = d[1], d2 = d[2];
+                    for (int i = 0; i < sk; i += 8) {
+                        float32x4_t r0 = vmulq_n_f32(vld1q_f32(r + i), g);
+                        float32x4_t r1 = vmulq_n_f32(vld1q_f32(r + i + 4), g);
+                        r0 = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(r0, vld1q_f32(kk[0] + i), d0), vld1q_f32(kk[1] + i), d1), vld1q_f32(kk[2] + i), d2);
+                        r1 = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(r1, vld1q_f32(kk[0] + i + 4), d0), vld1q_f32(kk[1] + i + 4), d1), vld1q_f32(kk[2] + i + 4), d2);
+                        vst1q_f32(r + i, r0); vst1q_f32(r + i + 4, r1);
+                    }
+                } else for (int l = 0; l < M; l++) for (int i = 0; i < sk; i++) r[i] += d[l] * kk[l][i];
                 if (u >= first) { float o = s[M]; for (int l = 0; l < M; l++) o += d[l] * gr[M][l]; J->out[(size_t)(u - first) * m->vd + h * sv + j] = o * sc; }
             }
         }
@@ -161,7 +171,9 @@ typedef struct { dory *m; slot_t *S; const float *q; float *o; int pos, T; atomi
 __attribute__((target("fp16fml"))) static void attn_worker(void *a, int tid, int nt, int n) {
     (void)tid; (void)nt; (void)n;
     ajob *J = a; dory *m = J->m; const int D = m->hd, G = m->H / m->KV, C = m->n_ctx; const float sc = 1.0f / sqrtf((float)D);
-    float *s = malloc(sizeof(float) * (size_t)(J->pos + J->T + 8)); int g;
+    float sbuf[4096];
+    const size_t sneed = (size_t)(J->pos + J->T + 8);
+    float *s = sneed <= 4096 ? sbuf : malloc(sizeof(float) * sneed); int g;
     while ((g = atomic_fetch_add(&J->next, 1)) < m->KV * J->T) {
         const int t = g / m->KV, kh = g % m->KV, cnt = J->pos + t + 1; const float16_t *K = J->S->K + (size_t)kh * C * D, *V = J->S->V + (size_t)kh * C * D;
         for (int h = 0; h < G; h++) {
@@ -186,7 +198,7 @@ __attribute__((target("fp16fml"))) static void attn_worker(void *a, int tid, int
             for (int i = 0; i < D / 4; i++) vst1q_f32(o + 4 * i, acc[i]);
         }
     }
-    free(s);
+    if (s != sbuf) free(s);
 }
 static void attention(dory *m, const layer *L, slot_t *S, const act *a, float *y, int pos, int T) {
     const int D = m->hd, H = m->H, KV = m->KV, C = m->n_ctx; double t0 = now();
@@ -308,8 +320,9 @@ dory *dory_load(const char *path, int n_ctx, int threads, int batch, int loops, 
     m->H = U("attention.head_count"); m->KV = U("attention.head_count_kv"); m->hd = U("attention.key_length"); m->eps = gguf_f32(g, "dory2.attention.layer_norm_rms_epsilon", 1e-5f);
     m->hv = U("ssm.time_step_rank"); m->hk = U("ssm.group_count"); m->sk = U("ssm.state_size"); m->vd = U("ssm.inner_size"); m->m = U("ssm.householder_count"); m->nc = U("loop_conditioning.hidden_size"); m->maxl = U("loop_conditioning.max_loops");
     m->loops = loops ? loops : 2;              /* the file says 4; 2 scored the same on 40 questions (35) and is recommended by the makers */ m->last_loop = last_loop; m->pat = strdup(gguf_str(g, "dory2.layer_pattern", ""));
-    if (U("ssm.conv_kernel") != DC + 1 || m->m < 1 || m->m > 7 || m->sk % 8 || m->hd > 256 || m->hd % 16 || !m->hv || m->hv % m->hk || (int)strlen(m->pat) != m->n_phys || m->n_phys > MAXL || m->maxl != MAXLOOP) { fprintf(stderr, "dory: unsupported model dimensions\n"); return NULL; }
+    if (U("ssm.conv_kernel") != DC + 1 || m->E <= 0 || m->H <= 0 || m->KV <= 0 || m->H % m->KV || m->m < 1 || m->m > 7 || m->sk <= 0 || m->sk % 8 || m->hd <= 0 || m->hd > 256 || m->hd % 16 || m->hk <= 0 || m->hv <= 0 || m->hv % m->hk || m->nc <= 0 || m->nin < 0 || m->nrec < 0 || m->nout < 0 || (int)strlen(m->pat) != m->n_phys || m->n_phys > MAXL || m->maxl != MAXLOOP) { fprintf(stderr, "dory: unsupported model dimensions\n"); return NULL; }
     if (m->loops < 1 || m->loops > MAXLOOP) { fprintf(stderr, "dory: loops must be 1 to %d\n", MAXLOOP); return NULL; }
+    if (m->nin + (m->loops + 1) * m->nrec + 2 * m->nout > MAXSLOT) { fprintf(stderr, "dory: too many layer slots\n"); return NULL; }
     m->sv = m->vd / m->hv; m->kd = m->hk * m->sk; m->cd = m->m * m->vd + (m->m + 1) * m->kd; m->ulen = m->cd + m->hv + m->m * m->hv;
     if (m->sv * m->sk > 4096) { fprintf(stderr, "dory: unsupported state size\n"); return NULL; }
     gguf_kv *mx = gguf_find_kv(g, "dory2.loop_input_mixing"); m->mixing = !mx || gguf_u64(g, "dory2.loop_input_mixing", 1) != 0;
@@ -337,6 +350,7 @@ dory *dory_load(const char *path, int n_ctx, int threads, int batch, int loops, 
     m->hr = m->batch > 2 * PR ? m->batch : 2 * PR; m->hin = malloc(sizeof(float) * (size_t)m->hr * (size_t)m->E); m->hid = calloc((size_t)m->hr, 4); m->hpos = malloc(4 * (size_t)m->hr); for (int i = 0; i < m->hr; i++) m->hpos[i] = -1;
     m->scap = ((size_t)m->ulen * 4 + (size_t)m->cd * 6 + (size_t)m->E * 200 + 12288 * 16) * (size_t)m->batch + (32u << 20);
     m->sbuf = mmap(NULL, m->scap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m->sbuf == MAP_FAILED) { m->sbuf = NULL; fprintf(stderr, "dory: out of memory allocating scratch buffer\n"); return NULL; }
     int nm = 0, na = 0; for (int p = 0; p < m->n_phys; p++) { int v = p >= m->nin && p < m->nin + m->nrec ? m->loops : 1; nm += m->pat[p] == 'M' ? v : 0; na += m->pat[p] == '*' ? (m->last_loop ? 1 : v) : 0; }
     fprintf(stderr, "loaded %s: dory2 %d+%d+%d layers, %d loop%s (%s KV), embd %d | %d threads, ctx %d, batch %d\n  weights %.2f GB pinned, states %.0f MB, KV up to %.0f MB, %.1f s\n", path, m->nin, m->nrec, m->nout, m->loops, m->loops > 1 ? "s" : "", m->last_loop ? "last-loop" : "per-loop", m->E, threads, n_ctx, m->batch,
             pinned * 1e-9, nm * (double)m->hv * m->sv * m->sk * 4e-6, na * 4e-6 * m->KV * m->hd * n_ctx, now() - t0);

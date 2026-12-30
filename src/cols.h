@@ -47,10 +47,11 @@ static __attribute__((unused)) colmat cols_load(rt *m, const gguf_tensor *t) {
 }
 
 /* ---- y [T][n_out] = W x, x >= 0 and mostly 0 ---- */
-typedef struct { int *first, *cnt; uint16_t *idx; int16_t *v; float *s; int n_in, nb; } colact;
+typedef struct { int *first, *cnt; uint16_t *idx; int16_t *v; float *s; int32_t *gs; int n_in, nb; } colact;
 typedef struct { const colmat *c; const float *x; colact *a; float lim; } cijob;
 static void cols_in_worker(void *a, int tid, int nt, int n_) {
     cijob *J = a; colact *A = J->a; const int nb = A->nb, n_in = A->n_in;
+    const int need_gs = J->c->type != Q4_T_Q6_K;
     for (int t = n_ * tid / nt; t < n_ * (tid + 1) / nt; t++) {
         uint16_t *ix = A->idx + (size_t)t * n_in; int16_t *vv = A->v + (size_t)t * n_in; int pos = 0;
         for (int b = 0; b < nb; b++) {
@@ -58,12 +59,18 @@ static void cols_in_worker(void *a, int tid, int nt, int n_) {
             float32x4_t mx = vdupq_n_f32(0), sm = mx;
             for (int i = 0; i < 256; i += 4) { float32x4_t q = vld1q_f32(p + i); mx = vmaxq_f32(mx, q); sm = vaddq_f32(sm, q); }
             const float s = fmaxf(vmaxvq_f32(mx) / 16256.0f, vaddvq_f32(sm) / J->lim), iv = s > 0 ? 1.0f / s : 0;
-            A->first[t * nb + b] = t * n_in + pos; A->s[t * nb + b] = s;
+            const int f0 = t * n_in + pos;
+            A->first[t * nb + b] = f0; A->s[t * nb + b] = s;
+            int32_t *gs = need_gs ? A->gs + ((size_t)t * nb + b) * 8 : NULL;
+            if (gs) memset(gs, 0, sizeof(int32_t) * 8);
             if (s > 0) for (int i = 0; i < 256; i += 4) {
                 if (vmaxvq_f32(vld1q_f32(p + i)) <= 0) continue;
-                for (int j = i; j < i + 4; j++) if (p[j] > 0) { const int v = (int)(p[j] * iv + 0.5f); if (v) { ix[pos] = (uint16_t)j; vv[pos++] = (int16_t)v; } }
+                for (int j = i; j < i + 4; j++) if (p[j] > 0) {
+                    const int v = (int)(p[j] * iv + 0.5f);
+                    if (v) { ix[pos] = (uint16_t)j; vv[pos++] = (int16_t)v; if (gs) gs[j >> 5] += v; }
+                }
             }
-            A->cnt[t * nb + b] = (t * n_in + pos) - A->first[t * nb + b];
+            A->cnt[t * nb + b] = (t * n_in + pos) - f0;
         }
     }
 }
@@ -75,6 +82,7 @@ static __attribute__((unused)) colact cols_inputs(rt *m, const colmat *c, const 
         rt_sget(m, 2 * (size_t)T * c->n_in),
         rt_sget(m, 2 * (size_t)T * c->n_in),
         rt_sgetf(m, (size_t)T * nb),
+        c->type != Q4_T_Q6_K ? rt_sget(m, sizeof(int32_t) * 8 * (size_t)T * nb) : NULL,
         c->n_in, nb
     };
     cijob J = { c, x, &a, lim };
@@ -137,6 +145,7 @@ static inline __attribute__((always_inline)) void cols_strip_mt(int q6, const ui
         for (int t = 0; t < nt; t++) {
             if (p_[t] >= nn[t] || ix[t][p_[t]] != col) continue;
             const int16_t x = vv[t][p_[t]++]; int32_t *o = out[t];
+            if (!s && p_[t] + 1 < nn[t]) __builtin_prefetch(q + (size_t)ix[t][p_[t] + 1] * (COLS_CR / 64) * cs);
             for (int i = 0; i < 4; i++) {
                 vst1q_s32(o + 16 * i,      vmlal_n_s16(vld1q_s32(o + 16 * i),      vget_low_s16(wlo[i]), x));
                 vst1q_s32(o + 16 * i + 4,  vmlal_high_n_s16(vld1q_s32(o + 16 * i + 4),  wlo[i], x));
@@ -166,6 +175,8 @@ static void cols_worker(void *a, int tid, int nt_, int n_) {
                     for (int j = 0; j < nt; j++) if (nn[j]) {
                         for (int h = 0; h < COLS_CR / 64; h++) if (q6) cols_strip(1, sc, q, ix[j], vv[j], nn[j], h, s[j] + 64 * h); else cols_strip(0, sc, q, ix[j], vv[j], nn[j], h, s[j] + 64 * h);
                     }
+                } else if (COLS_CR == 64) {
+                    if (q6) cols_strip_mt(1, sc, q, ix, vv, nn, nt, 0, s); else cols_strip_mt(0, sc, q, ix, vv, nn, nt, 0, s);
                 } else {
                     for (int h = 0; h < COLS_CR / 64; h++) {
                         int32_t st[4][64];
@@ -177,7 +188,7 @@ static void cols_worker(void *a, int tid, int nt_, int n_) {
                     const int t = t0 + j; float *y = J->y + (size_t)t * c->n_out + k * COLS_CR; const float sx = A->s[t * nb + b];
                     int32_t mm[COLS_CR];
                     if (!q6) {
-                        int32_t gs[8] = { 0 }; for (int u = 0; u < nn[j]; u++) gs[ix[j][u] >> 5] += vv[j][u];
+                        const int32_t *gs = A->gs + ((size_t)t * nb + b) * 8;
                         memset(mm, 0, sizeof mm);
                         for (int g = 0; g < 8; g++) if (gs[g]) {
                             const uint8_t *mn = sc + (8 + g) * COLS_CR;

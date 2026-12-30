@@ -34,6 +34,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,15 +95,13 @@ static int send_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
-/* Browser access is limited to pages served from this device. Programs outside a
- * browser send no Origin header and are not affected. */
-static int origin_is_local(const char *o) {
-    if (!strncasecmp(o, "http://", 7)) o += 7;
-    else if (!strncasecmp(o, "https://", 8)) o += 8;
-    else return 0; /* also "null", which any site can produce with a sandboxed frame */
+/* Check whether a bare host[:port] (as in Origin or Host header) refers to
+ * this device's loopback interface. */
+static int host_is_local(const char *o) {
+    if (!o || !*o) return 0;
     size_t n = *o == '[' ? strcspn(o, "]") + 1 : strcspn(o, ":");
     char host[256];
-    if (n >= sizeof(host) || n > strlen(o)) return 0;
+    if (n == 0 || n >= sizeof(host) || n > strlen(o)) return 0;
     memcpy(host, o, n);
     host[n] = '\0';
     const char *port = o + n;
@@ -115,6 +114,15 @@ static int origin_is_local(const char *o) {
     for (size_t i = 0; i < n; i++)
         if (!isalnum((unsigned char)host[i]) && host[i] != '-' && host[i] != '.') return 0;
     return 1;
+}
+
+/* Browser access is limited to pages served from this device. Programs outside a
+ * browser send no Origin header and are not affected. */
+static int origin_is_local(const char *o) {
+    if (!strncasecmp(o, "http://", 7)) o += 7;
+    else if (!strncasecmp(o, "https://", 8)) o += 8;
+    else return 0; /* also "null", which any site can produce with a sandboxed frame */
+    return host_is_local(o);
 }
 
 /* Local origin of the request being answered, or "". The server handles one
@@ -214,10 +222,31 @@ static int send_sse_event(int fd, const char *ev, const char *json, size_t len) 
     return rc;
 }
 
+/* Headers may already have been sent when generation fails.  Tell streaming
+ * clients about the failure instead of ending the response as a clean EOF. */
+static void send_stream_generation_error(int fd, int rc, int sse) {
+    const char *msg = rc == -3 ? "context_length_exceeded" : "generation_failed";
+    sb_t e;
+    sb_init(&e);
+    if (sse) {
+        sb_append(&e, "{\"error\":{\"message\":");
+        sb_json_cstr(&e, msg);
+        sb_append(&e, "}}");
+        send_sse_data(fd, e.data, e.len);
+    } else {
+        sb_append(&e, "{\"error\":");
+        sb_json_cstr(&e, msg);
+        sb_append(&e, "}\n");
+        send_chunk(fd, e.data, e.len);
+    }
+    sb_free(&e);
+}
+
 typedef struct {
     char method[16];
     char path[512];
     char origin[320]; /* Origin header, "" if absent */
+    char host[320];   /* Host header, "" if absent */
     char *body;
     size_t body_len;
 } http_req_t;
@@ -239,8 +268,143 @@ static const char *find_header_ci(const char *hdrs, size_t hlen, const char *nam
     return NULL;
 }
 
+/* Framing headers are security-sensitive: looking only at the first occurrence
+ * lets a second Content-Length or Transfer-Encoding change the interpretation
+ * of the request.  Validate every occurrence before using either value. */
+static int srv_framing_headers(const char *hdrs, size_t hlen,
+                               const char **te, const char **cl) {
+    const char *p = hdrs, *end = hdrs + hlen;
+    int n_te = 0, n_cl = 0;
+    *te = *cl = NULL;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *lend = nl ? nl : end;
+        const char *colon = (const char *)memchr(p, ':', (size_t)(lend - p));
+        if (colon) {
+            const size_t n = (size_t)(colon - p);
+            if (n == sizeof("Content-Length") - 1 &&
+                !strncasecmp(p, "Content-Length", n)) {
+                n_cl++;
+                *cl = colon + 1;
+            } else if (n == sizeof("Transfer-Encoding") - 1 &&
+                       !strncasecmp(p, "Transfer-Encoding", n)) {
+                n_te++;
+                *te = colon + 1;
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+    /* Reject duplicates even when their values happen to agree.  Multiple
+     * transfer codings are unsupported as well as TE+CL ambiguity. */
+    return n_te <= 1 && n_cl <= 1 && !(n_te && n_cl) ? 0 : -1;
+}
+
+static const char *srv_header_end(const char *p, const char *end) {
+    while (p < end && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static int srv_header_is(const char *p, const char *end, const char *want) {
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    const size_t n = strlen(want);
+    return (size_t)(end - p) == n && !strncasecmp(p, want, n);
+}
+
+static int srv_parse_decimal(const char *p, const char *end, size_t *out) {
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p == end || !isdigit((unsigned char)*p)) return -1;
+    size_t v = 0;
+    do {
+        const unsigned d = (unsigned)(*p - '0');
+        if (v > (SIZE_MAX - d) / 10) return -1;
+        v = v * 10 + d;
+        p++;
+    } while (p < end && isdigit((unsigned char)*p));
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p != end) return -1;
+    *out = v;
+    return 0;
+}
+
+static int srv_parse_chunk_size(const char *p, const char *end, size_t *out) {
+    size_t v = 0;
+    int digits = 0;
+    while (p < end) {
+        const unsigned char c = (unsigned char)*p;
+        const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0) break;
+        if (v > (SIZE_MAX - (size_t)d) / 16) return -1;
+        v = v * 16 + (size_t)d;
+        digits = 1;
+        p++;
+    }
+    if (!digits) return -1;
+    if (p < end && *p == ';') {                 /* chunk extensions are not needed here */
+        for (p++; p < end; p++) if (!*p) return -1;
+    }
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p != end) return -1;
+    *out = v;
+    return 0;
+}
+
+static const char *srv_find_crlf(const char *p, size_t n) {
+    for (size_t i = 0; i + 1 < n; i++) if (p[i] == '\r' && p[i + 1] == '\n') return p + i;
+    return NULL;
+}
+
+#define SRV_REQ_DEADLINE_S 30.0
+
+static ssize_t srv_recv_until(int fd, void *buf, size_t n, double deadline) {
+    for (;;) {
+        double rem = deadline - srv_now_sec();
+        if (rem <= 0.0) return -1;
+        struct pollfd pf = { fd, POLLIN, 0 };
+        int ms = (int)(rem * 1000.0);
+        if (ms < 1) ms = 1;
+        int pr = poll(&pf, 1, ms);
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        if (pr == 0) return -1;
+        ssize_t r = recv(fd, buf, n, 0);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        return r;
+    }
+}
+
+static int srv_recv_raw(int fd, sb_t *raw, double deadline) {
+    char tmp[4096];
+    const ssize_t r = srv_recv_until(fd, tmp, sizeof(tmp), deadline);
+    if (r <= 0) return -1;
+    const size_t cap = SRV_MAX_BODY + 65536u;
+    if (raw->len > cap || (size_t)r > cap - raw->len) return -1;
+    sb_append_mem(raw, tmp, (size_t)r);
+    return 0;
+}
+
+/* Consume the optional trailer section after the zero-sized chunk.  The last
+ * chunk line is followed by zero or more trailer fields and an empty line;
+ * requiring an immediately empty line rejects valid HTTP/1.1 requests. */
+static int srv_consume_trailers(int fd, sb_t *raw, size_t *pos, double deadline) {
+    size_t used = 0;
+    for (;;) {
+        if (*pos > raw->len) return -1;
+        const char *crlf = NULL;
+        while (!(crlf = srv_find_crlf(raw->data + *pos, raw->len - *pos))) {
+            if (raw->len - *pos > SRV_MAX_HDR) return -1;
+            if (srv_recv_raw(fd, raw, deadline)) return -1;
+        }
+        const size_t line = (size_t)(crlf - (raw->data + *pos));
+        if (line > SRV_MAX_HDR - 2 || used > SRV_MAX_HDR - 2 - line) return -1;
+        used += line + 2;
+        *pos += line + 2;
+        if (!line) return 0;
+    }
+}
+
 static int read_http_req(int fd, http_req_t *req) {
     memset(req, 0, sizeof(*req));
+    const double deadline = srv_now_sec() + SRV_REQ_DEADLINE_S;
     size_t cap = 8192, len = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) return -1;
@@ -253,18 +417,14 @@ static int read_http_req(int fd, http_req_t *req) {
             if (!nb) { free(buf); return -1; }
             buf = nb;
         }
-        ssize_t r = recv(fd, buf + len, 4096, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            return -1;
-        }
-        if (r == 0) { free(buf); return -1; }
+        ssize_t r = srv_recv_until(fd, buf + len, 4096, deadline);
+        if (r <= 0) { free(buf); return -1; }
         len += (size_t)r;
         buf[len] = '\0';
-        hend = strstr(buf, "\r\n\r\n");
+        hend = (char *)memmem(buf, len, "\r\n\r\n", 4);
     }
     size_t hlen = (size_t)(hend - buf);
+    if (memchr(buf, '\0', hlen)) { free(buf); return -1; }
     const char *sp1 = (const char *)memchr(buf, ' ', hlen);
     if (!sp1) { free(buf); return -1; }
     size_t mlen = (size_t)(sp1 - buf);
@@ -291,13 +451,24 @@ static int read_http_req(int fd, http_req_t *req) {
         else memcpy(req->origin, og, n); /* zero-filled above */
     }
 
-    const char *te = find_header_ci(buf, hlen, "Transfer-Encoding");
-    const char *cl = find_header_ci(buf, hlen, "Content-Length");
+    const char *ho = find_header_ci(buf, hlen, "Host");
+    if (ho) {
+        size_t n = 0, max = (size_t)(buf + hlen - ho);
+        while (n < max && ho[n] != '\r' && ho[n] != '\n') n++;
+        while (n > 0 && (ho[n - 1] == ' ' || ho[n - 1] == '\t')) n--;
+        if (n == 0 || n >= sizeof(req->host)) snprintf(req->host, sizeof(req->host), "invalid");
+        else memcpy(req->host, ho, n);
+    }
+
+    const char *te = NULL, *cl = NULL;
+    if (srv_framing_headers(buf, hlen, &te, &cl)) { free(buf); return -1; }
+    const char *hdr_end = buf + hlen;
     char *body_start = hend + 4;
     size_t have = len - (size_t)(body_start - buf);
 
-    if (te && strncasecmp(te, "chunked", 7) == 0) {
-        /* Read raw chunked stream into raw buffer until "0\r\n\r\n" */
+    if (te && !srv_header_is(te, srv_header_end(te, hdr_end), "chunked")) { free(buf); return -1; }
+    if (te) {
+        /* Read raw chunked stream into raw buffer until "0\r\n\r\n". */
         sb_t raw;
         sb_init(&raw);
         sb_append_mem(&raw, body_start, have);
@@ -306,36 +477,40 @@ static int read_http_req(int fd, http_req_t *req) {
         sb_init(&out);
         size_t pos = 0;
         for (;;) {
-            /* Find chunk size line */
+            if (pos > raw.len) goto chunk_fail;
             const char *crlf = NULL;
-            while (!(crlf = (pos < raw.len) ? strstr(raw.data + pos, "\r\n") : NULL)) {
-                char tmp[4096];
-                ssize_t r = recv(fd, tmp, sizeof(tmp), 0);
-                if (r <= 0) { if (r < 0 && errno == EINTR) continue; sb_free(&raw); sb_free(&out); return -1; }
-                sb_append_mem(&raw, tmp, (size_t)r);
-                if (raw.len > SRV_MAX_BODY + 65536) { sb_free(&raw); sb_free(&out); return -1; }
+            while (!(crlf = srv_find_crlf(raw.data + pos, raw.len - pos))) {
+                if (srv_recv_raw(fd, &raw, deadline)) goto chunk_fail;
+                if (pos > raw.len) goto chunk_fail;
             }
-            size_t csz = (size_t)strtoul(raw.data + pos, NULL, 16);
+            size_t csz;
+            if (srv_parse_chunk_size(raw.data + pos, crlf, &csz) || csz > SRV_MAX_BODY) goto chunk_fail;
             pos = (size_t)(crlf - raw.data) + 2;
-            if (csz == 0) break;
-            if (out.len + csz > SRV_MAX_BODY) { sb_free(&raw); sb_free(&out); return -1; }
-            while (raw.len - pos < csz + 2) {
-                char tmp[4096];
-                ssize_t r = recv(fd, tmp, sizeof(tmp), 0);
-                if (r <= 0) { if (r < 0 && errno == EINTR) continue; sb_free(&raw); sb_free(&out); return -1; }
-                sb_append_mem(&raw, tmp, (size_t)r);
+            if (csz == 0) {
+                if (srv_consume_trailers(fd, &raw, &pos, deadline)) goto chunk_fail;
+                break;
             }
+            if (out.len > SRV_MAX_BODY || csz > SRV_MAX_BODY - out.len) goto chunk_fail;
+            const size_t need = csz + 2;       /* csz is bounded by SRV_MAX_BODY */
+            if (pos > raw.len) goto chunk_fail;
+            while (raw.len - pos < need) if (srv_recv_raw(fd, &raw, deadline)) goto chunk_fail;
+            if (raw.data[pos + csz] != '\r' || raw.data[pos + csz + 1] != '\n') goto chunk_fail;
             sb_append_mem(&out, raw.data + pos, csz);
-            pos += csz + 2;
+            pos += need;
         }
         sb_free(&raw);
         req->body = out.data ? out.data : (char *)calloc(1, 1);
+        if (!req->body) { sb_free(&out); return -1; }
         req->body_len = out.len;
         return 0;
+chunk_fail:
+        sb_free(&raw);
+        sb_free(&out);
+        return -1;
     }
 
-    size_t need = cl ? (size_t)strtoul(cl, NULL, 10) : 0;
-    if (need > SRV_MAX_BODY) { free(buf); return -1; }
+    size_t need = 0;
+    if (cl && (srv_parse_decimal(cl, srv_header_end(cl, hdr_end), &need) || need > SRV_MAX_BODY)) { free(buf); return -1; }
     char *body = (char *)malloc(need + 1);
     if (!body) { free(buf); return -1; }
     size_t copy = have < need ? have : need;
@@ -343,9 +518,8 @@ static int read_http_req(int fd, http_req_t *req) {
     free(buf);
     size_t got = copy;
     while (got < need) {
-        ssize_t r = recv(fd, body + got, need - got, 0);
-        if (r < 0) { if (errno == EINTR) continue; free(body); return -1; }
-        if (r == 0) { free(body); return -1; }
+        ssize_t r = srv_recv_until(fd, body + got, need - got, deadline);
+        if (r <= 0) { free(body); return -1; }
         got += (size_t)r;
     }
     body[need] = '\0';
@@ -395,8 +569,8 @@ static void srv_mem_guard(srv_state_t *st) {
 }
 
 /* Find longest trailing prefix of `buf` that matches a prefix of `tag` */
-static size_t partial_tag_len(const char *buf, size_t blen, const char *tag) {
-    size_t tlen = strlen(tag);
+static size_t partial_tag_len(const char *buf, size_t blen, const char *tag, size_t tlen) {
+    if (!tlen) return 0;
     size_t maxk = blen < tlen - 1 ? blen : tlen - 1;
     for (size_t k = maxk; k > 0; k--) {
         if (memcmp(buf + blen - k, tag, k) == 0) return k;
@@ -430,6 +604,7 @@ typedef struct {
     int max_tokens;
     int think;
     char *stops[SRV_MAX_STOPS];
+    size_t stop_len[SRV_MAX_STOPS];
     int n_stops;
     int stream;
     int raw; /* /v1/completions or /api/generate raw prompt */
@@ -438,6 +613,42 @@ typedef struct {
     jrule *rule;   /* the reply is JSON of this form */
     sb_t note;     /* and this tells the model so */
 } gen_params_t;
+
+/* Prompt templates and tokenizers use C strings.  Reject embedded NULs instead
+ * of silently truncating a request at the first one. */
+static int srv_json_has_nul_except(const jval_t *v, const jval_t *const *allow, size_t na) {
+    if (!v) return 0;
+    for (size_t i = 0; i < na; i++) if (allow[i] && v == allow[i]) return 0;
+    if (v->type == J_STR)
+        return !v->str || (v->slen && memchr(v->str, '\0', v->slen) != NULL);
+    if (v->type == J_ARR) {
+        for (size_t i = 0; i < v->count; i++)
+            if (srv_json_has_nul_except(v->items[i], allow, na)) return 1;
+    } else if (v->type == J_OBJ) {
+        for (size_t i = 0; i < v->count; i++) {
+            if (!v->keys[i]) return 1;
+            if (srv_json_has_nul_except(v->items[i], allow, na)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int srv_json_has_nul(const jval_t *v) {
+    return srv_json_has_nul_except(v, NULL, 0);
+}
+
+/* Stop sequences are matched with explicit lengths, so they may contain NUL.
+ * Every other string can reach prompt/template/tokenizer C-string APIs and is
+ * rejected at the request boundary.  Only the actual top-level stop fields and
+ * Ollama's options.stop are exempt; a schema property named "stop" is not. */
+static int srv_json_request_has_nul(const jval_t *v) {
+    const jval_t *options = j_get(v, "options");
+    const jval_t *allow[] = {
+        j_get(v, "stop"), j_get(v, "stop_sequences"),
+        options && options->type == J_OBJ ? j_get(options, "stop") : NULL
+    };
+    return srv_json_has_nul_except(v, allow, sizeof allow / sizeof allow[0]);
+}
 
 static void gen_params_free(gen_params_t *gp) {
     for (int i = 0; i < gp->n_stops; i++) free(gp->stops[i]);
@@ -464,23 +675,34 @@ static int gen_params_set_format(srv_state_t *st, int fd, gen_params_t *gp, cons
     return 0;
 }
 
+static void gen_params_add_stop_one(gen_params_t *gp, const jval_t *sv) {
+    if (!sv || sv->type != J_STR || !sv->str || !sv->slen || sv->slen == SIZE_MAX ||
+        gp->n_stops >= SRV_MAX_STOPS) return;
+    const int i = gp->n_stops;
+    char *copy = (char *)malloc(sv->slen + 1);
+    if (!copy) abort();                 /* the rest of the JSON builder has the same policy */
+    memcpy(copy, sv->str, sv->slen);
+    copy[sv->slen] = '\0';
+    gp->stops[i] = copy;
+    gp->stop_len[i] = sv->slen;
+    gp->n_stops++;
+}
+
 static void gen_params_add_stop(gen_params_t *gp, const jval_t *sv) {
     if (!sv) return;
-    if (sv->type == J_STR && sv->slen > 0 && gp->n_stops < SRV_MAX_STOPS) {
-        gp->stops[gp->n_stops++] = strdup(sv->str);
-    } else if (sv->type == J_ARR) {
-        for (size_t i = 0; i < sv->count && gp->n_stops < SRV_MAX_STOPS; i++) {
-            const jval_t *it = sv->items[i];
-            if (it && it->type == J_STR && it->slen > 0)
-                gp->stops[gp->n_stops++] = strdup(it->str);
-        }
+    if (sv->type == J_STR) gen_params_add_stop_one(gp, sv);
+    else if (sv->type == J_ARR) {
+        for (size_t i = 0; i < sv->count && gp->n_stops < SRV_MAX_STOPS; i++)
+            gen_params_add_stop_one(gp, sv->items[i]);
     }
 }
 
 /* "seed" of a request (Ollama: in options): the same request then gives the same text */
 static void gen_params_set_seed(gen_params_t *gp, const jval_t *o) {
     const jval_t *v = o ? j_get(o, "seed") : NULL;
-    if (!v || v->type != J_NUM) return;
+    /* The parser deliberately retains overflowing JSON numbers.  Do not cast
+     * one to int64_t until its value is known to be representable. */
+    if (!v || v->type != J_NUM || !isfinite(v->num) || v->num < -0x1p63 || v->num >= 0x1p63) return;
     uint64_t x = (uint64_t)(int64_t)v->num + 0x9e3779b97f4a7c15ull;   /* splitmix64: 0, 1, 2 .. must not look alike */
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull; x = (x ^ (x >> 27)) * 0x94d049bb133111ebull; x ^= x >> 31;
     gp->seed = x ? x : 1;
@@ -495,6 +717,7 @@ typedef struct {
     double decode_s;
     int hit_stop_seq;
     const char *stop_seq;    /* the one that was hit, belongs to the gen_params_t */
+    size_t stop_seq_len;
     int hit_length;
     int hit_eos;
     int client_gone;
@@ -592,19 +815,24 @@ static void emit_piece(gen_res_t *gr, const gen_params_t *gp, stream_filt_t *sf,
     size_t cut = o->len, hold = 0;
     for (int i = 0; i < gp->n_stops; i++) {
         const char *st = gp->stops[i];
-        const size_t sl = strlen(st), from = old >= sl ? old - sl + 1 : 0;   /* a match must end in the new piece */
+        const size_t sl = gp->stop_len[i], from = old >= sl ? old - sl + 1 : 0;   /* a match must end in the new piece */
         const char *hit = o->len >= sl ? memmem(o->data + from, o->len - from, st, sl) : NULL;
         if (hit) {
             const size_t at = (size_t)(hit - o->data);
-            if (!gr->hit_stop_seq || at < cut) { cut = at; gr->stop_seq = st; }
+            if (!gr->hit_stop_seq || at < cut) { cut = at; gr->stop_seq = st; gr->stop_seq_len = sl; }
             gr->hit_stop_seq = 1;
         } else {
-            const size_t k = partial_tag_len(o->data, o->len, st);
+            const size_t k = partial_tag_len(o->data, o->len, st, sl);
             if (k > hold) hold = k;
         }
     }
     if (gr->hit_stop_seq) { o->len = cut; o->data[cut] = '\0'; hold = 0; }
     if (o->len > *fed + hold) { sf_push(sf, o->data + *fed, o->len - hold - *fed); *fed = o->len - hold; }
+}
+
+static int srv_clamp_max_new(int np, int max_new, int n_ctx) {
+    const int64_t end = (int64_t)np + max_new + 2;
+    return end > n_ctx ? n_ctx - np - 2 : max_new;
 }
 
 static int run_generate(srv_state_t *st, const char *prompt_text,
@@ -624,7 +852,7 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
     if (np >= n_ctx - 4) return -3; /* context length exceeded */
 
     int max_new = gp->max_tokens > 0 ? gp->max_tokens : st->o->default_max_tokens;
-    if (np + max_new + 2 > n_ctx) max_new = n_ctx - np - 2;
+    max_new = srv_clamp_max_new(np, max_new, n_ctx);
     if (max_new < 1) return -3;
 
     gr->prompt_tok = np;
@@ -777,10 +1005,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
         int rc = run_generate(st, prompt, &gp, oai_chat_emit, &ctx, &gr);
         free(prompt);
         if (rc != 0) {
-            sb_t e; sb_init(&e);
-            sb_printf(&e, "{\"error\":{\"message\":\"%s\"}}", rc == -3 ? "context_length_exceeded" : "generation_failed");
-            send_sse_data(fd, e.data, e.len);
-            sb_free(&e);
+            send_stream_generation_error(fd, rc, 1);
             send_chunk_end(fd);
             sb_free(&gr.raw_out);
             gen_params_free(&gp);
@@ -933,6 +1158,8 @@ static void handle_oai_completions(srv_state_t *st, int fd, const jval_t *req) {
             send_sse_data(fd, s.data, s.len);
             sb_free(&s);
             send_chunk(fd, "data: [DONE]\n\n", 14);
+        } else if (rc != 0) {
+            send_stream_generation_error(fd, rc, 1);
         }
         send_chunk_end(fd);
         sb_free(&gr.raw_out); gen_params_free(&gp); return;
@@ -1073,7 +1300,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
             const char *sr = po.n_tcs > 0 ? "tool_use" : (gr.hit_length ? "max_tokens" : (gr.hit_stop_seq ? "stop_sequence" : "end_turn"));
             sb_t md; sb_init(&md);
             sb_printf(&md, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":", sr);
-            if (gr.stop_seq) sb_json_cstr(&md, gr.stop_seq); else sb_append(&md, "null");
+            if (gr.stop_seq) sb_json_str(&md, gr.stop_seq, gr.stop_seq_len); else sb_append(&md, "null");
             sb_printf(&md, "},\"usage\":{\"output_tokens\":%d}}", gr.gen_tok);
             send_sse_event(fd, "message_delta", md.data, md.len);
             sb_free(&md);
@@ -1123,7 +1350,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
         first = 0;
     }
     sb_printf(&b, "],\"stop_reason\":\"%s\",\"stop_sequence\":", sr);
-    if (gr.stop_seq) sb_json_cstr(&b, gr.stop_seq); else sb_append(&b, "null");
+    if (gr.stop_seq) sb_json_str(&b, gr.stop_seq, gr.stop_seq_len); else sb_append(&b, "null");
     sb_printf(&b, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}", gr.prompt_tok, gr.gen_tok);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
@@ -1237,6 +1464,8 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
             send_chunk(fd, s.data, s.len);
             sb_free(&s);
             parsed_out_free(&po);
+        } else if (rc != 0) {
+            send_stream_generation_error(fd, rc, 0);
         }
         send_chunk_end(fd);
         sb_free(&gr.raw_out); gen_params_free(&gp); return;
@@ -1332,6 +1561,8 @@ static void handle_ollama_generate(srv_state_t *st, int fd, const jval_t *req) {
                       gr.prompt_tok, (long long)pe_ns, gr.gen_tok, (long long)ev_ns);
             send_chunk(fd, s.data, s.len);
             sb_free(&s);
+        } else if (rc != 0) {
+            send_stream_generation_error(fd, rc, 0);
         }
         send_chunk_end(fd);
         sb_free(&gr.raw_out); gen_params_free(&gp); return;
@@ -1523,7 +1754,9 @@ int fold8_serve(engine *e, const server_opts *o) {
             continue;
         }
 
-        const int allowed = !req.origin[0] || origin_is_local(req.origin);
+        const int loopback_bind = (ntohl(addr.sin_addr.s_addr) >> 24) == 127;
+        const int host_ok = !loopback_bind || !req.host[0] || host_is_local(req.host);
+        const int allowed = host_ok && (!req.origin[0] || origin_is_local(req.origin));
         snprintf(g_cors_origin, sizeof(g_cors_origin), "%s", allowed ? req.origin : "");
 
         if (!allowed) {
@@ -1559,6 +1792,8 @@ int fold8_serve(engine *e, const server_opts *o) {
             jval_t *json = j_parse(req.body, req.body_len);
             if (!json || json->type != J_OBJ) {
                 send_json_error(cfd, 400, "Bad Request", "invalid_request_error", "Invalid JSON body");
+            } else if (srv_json_request_has_nul(json)) {
+                send_json_error(cfd, 400, "Bad Request", "invalid_request_error", "String values may not contain NUL characters");
             } else if (strcmp(req.path, "/v1/chat/completions") == 0) {
                 handle_oai_chat(&st, cfd, json);
             } else if (strcmp(req.path, "/v1/completions") == 0) {

@@ -269,7 +269,8 @@ int gemma_eval(gemma *m, const int *ids, int T, int pos, int rows, float *out) {
     /* the models without per-layer inputs were trained to see a picture as a whole: in the sliding layers its tokens look ahead to its end */
     int *hi = NULL;
     if (!m->P) for (int t = 0, w, h; t < T; t++) if (ids[t] >= MEDIA_ID) {
-        const int k = media_place(ids[t] - MEDIA_ID, &w, &h); if (h < 2) continue;                       /* sound has one row */
+        if (!media_is_picture(ids[t] - MEDIA_ID)) continue;       /* sound is not a picture */
+        const int k = media_place(ids[t] - MEDIA_ID, &w, &h);
         if (!hi) { hi = sget(m, sizeof(int) * (size_t)T); for (int i = 0; i < T; i++) hi[i] = pos + i; }
         const int e = t + w * h - 1 - k; hi[t] = pos + (e < T ? e : T - 1);
     }
@@ -340,7 +341,14 @@ int gemma_draft(gemma *m, int id, int pos, int n, float pmin, int *out) {
         for (int l = 0; l < m->a.nl; l++) run_layer(m, &m->a.L[l], &m->L[m->a.L[l].src], e, x, &pos, NULL, 1, 0, NULL, 0, NULL);
         rmsnorm(x, m->a.onorm, x, e, m->eps); a = quantize(m, x, NULL, 1, e); task t2[2] = { mk(m, &m->a.head, &a, lg), mk(m, &m->a.post, &a, h) }; run_tasks(m, t2, 2); m->sused = mark;
         int b = 0; for (int i = 1; i < m->V; i++) if (lg[i] > lg[b]) b = i;
-        if (pmin > 0) { float32x4_t z = vdupq_n_f32(0), mx = vdupq_n_f32(lg[b]); for (int i = 0; i < m->V; i += 4) z = vaddq_f32(z, vexp(vsubq_f32(vld1q_f32(lg + i), mx))); if (1.0f / vaddvq_f32(z) < pmin) break; }
+        if (pmin > 0) {
+            float32x4_t z = vdupq_n_f32(0), mx = vdupq_n_f32(lg[b]);
+            int i = 0;
+            for (; i + 4 <= m->V; i += 4) z = vaddq_f32(z, vexp(vsubq_f32(vld1q_f32(lg + i), mx)));
+            float sum = vaddvq_f32(z);
+            for (; i < m->V; i++) sum += expf(lg[i] - lg[b]);
+            if (1.0f / sum < pmin) break;
+        }
         out[k] = id = b;
     }
     memcpy(m->t, save, sizeof save); return k;
@@ -405,7 +413,10 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
         if (S->n) {
             S->fd = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT); if (S->fd < 0) S->fd = open(path, O_RDONLY | O_CLOEXEC);
             for (int i = 0; i < S->n; i++) { size_t c = 0; for (int p = 0; p < 3; p++) { const gguf_tensor *t = ten(m, S->order[i], nm[p], 1); const size_t o = (size_t)((const uint8_t *)t->data - (const uint8_t *)g->maps[0]), h = o & 4095; S->part[S->order[i]][p].off = (off_t)(o - h); S->part[S->order[i]][p].head = h; S->part[S->order[i]][p].len = h + q4_row_bytes(t->type, t->dims[0]) * t->dims[1]; c += (S->part[S->order[i]][p].len + 4095) & ~(size_t)4095; } if (c > S->cap) S->cap = c; }
-            for (int b2 = 0; b2 < NBUF; b2++) S->buf[b2] = mmap(NULL, S->cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            for (int b2 = 0; b2 < NBUF; b2++) {
+                S->buf[b2] = mmap(NULL, S->cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (S->buf[b2] == MAP_FAILED) { S->buf[b2] = NULL; fprintf(stderr, "gemma: out of memory allocating stream buffer\n"); return NULL; }
+            }
             pthread_mutex_init(&S->mu, NULL); pthread_cond_init(&S->cv, NULL);
             fprintf(stderr, "gemma: %.1f GB of weights, %.1f GB free: the MLPs of %d of %d layers are read from flash in every pass (%.1f GB)\n", all * 1e-9, avail * 1e-9, S->n, m->nl, S->n * lay * 1e-9);
         }
@@ -434,6 +445,7 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
     }
     m->scap = ((size_t)m->E * 48 + (size_t)HD * 24 + (size_t)FF * 24 + (size_t)m->P * m->nl * 12) * (size_t)m->batch + (size_t)n_ctx * 4 * 16 * 24 + (96u << 20);
     m->sbuf = mmap(NULL, m->scap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m->sbuf == MAP_FAILED) { m->sbuf = NULL; fprintf(stderr, "gemma: out of memory allocating scratch buffer\n"); return NULL; }
     if (m->S.n) {
         int io = envi("GEMMA_IO_THREADS", 2); if (io < 1) io = 1; if (io > 4) io = 4; m->S.nth = io;
         for (int i = 0; i < m->S.nth; i++) pthread_create(&m->S.th[i], NULL, st_reader, &m->S);

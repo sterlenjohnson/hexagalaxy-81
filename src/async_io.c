@@ -63,6 +63,9 @@ struct afio {
     void *dst[AFIO_NBUFS];
 
     pthread_mutex_t mu;
+    /* Multiple workers may pread concurrently; fallback takes the write side
+     * before replacing or closing the shared descriptor. */
+    pthread_rwlock_t fd_mu;
     pthread_cond_t cv_work;
     pthread_cond_t cv_done;
     pthread_t th[8];
@@ -74,7 +77,8 @@ struct afio {
 
     atomic_int direct;
     atomic_int last_errno;
-    uint64_t file_size;      /* fstat at open; 0 = unknown (no EOF clamp) */
+    uint64_t file_size;      /* fstat at open; valid when file_size_known */
+    int file_size_known;
     char errmsg[160];
 
     atomic_uint_fast64_t n_bytes;
@@ -89,19 +93,25 @@ static void afio_set_errno(afio_t *a, int e) {
 }
 
 /* Reopen the file without O_DIRECT after the filesystem rejected a direct
- * read. Called by the worker with mu unlocked and no other user of fd.
- * With multiple IO threads exactly one worker may perform the swap (CAS);
- * losers retry the pread on the new fd. */
+ * read. The write-side fd lock waits for every active pread before the old
+ * descriptor is closed. With multiple IO threads exactly one worker may
+ * perform the swap (CAS); losers retry the pread on the new fd. */
 static int afio_drop_direct(afio_t *a) {
-    int expected = 0;
-    if (!atomic_compare_exchange_strong(&a->dropping, &expected, 1))
-        return 0; /* another worker is/was swapping; just retry */
+    pthread_rwlock_wrlock(&a->fd_mu);
+    if (!atomic_load(&a->direct)) {
+        pthread_rwlock_unlock(&a->fd_mu);
+        return 0; /* already switched by another worker */
+    }
     int nfd = open(a->path, O_RDONLY | O_CLOEXEC);
-    if (nfd < 0) { atomic_store(&a->dropping, 0); return -1; }
+    if (nfd < 0) {
+        pthread_rwlock_unlock(&a->fd_mu);
+        return -1;
+    }
     int old = a->fd;
     a->fd = nfd;
-    close(old);
     atomic_store(&a->direct, 0);
+    close(old);
+    pthread_rwlock_unlock(&a->fd_mu);
     atomic_fetch_add(&a->n_fallbacks, 1);
     return 0;
 }
@@ -139,21 +149,26 @@ static void *afio_worker(void *arg) {
         size_t got = 0;
         int err = 0;
         while (got < alen) {
-            ssize_t r = pread(a->fd, dstx + got, alen - got,
-                              (off_t)(aoff + got));
+            pthread_rwlock_rdlock(&a->fd_mu);
+            int fd = a->fd;
+            int direct = atomic_load_explicit(&a->direct, memory_order_relaxed);
+            ssize_t r = pread(fd, dstx + got, alen - got, (off_t)(aoff + got));
             if (r < 0 && errno == EFAULT)
-                r = pread_bounce(a->fd, dstx + got, alen - got, (off_t)(aoff + got));
+                r = pread_bounce(fd, dstx + got, alen - got, (off_t)(aoff + got));
+            int read_errno = errno;
+            pthread_rwlock_unlock(&a->fd_mu);
 
             if (r < 0) {
-                if (errno == EINTR) continue;
-                if (atomic_load_explicit(&a->direct, memory_order_relaxed) &&
-                    (errno == EINVAL || errno == ENOTSUP)) {
+                if (read_errno == EINTR) continue;
+                if (direct && (read_errno == EINVAL || read_errno == ENOTSUP)) {
                     if (afio_drop_direct(a) == 0) continue;
+                    read_errno = errno;
                 }
-                err = errno;
+                err = read_errno;
                 break;
             }
             if (r == 0) break; /* EOF / short read */
+            if ((size_t)r > alen - got) { err = EIO; break; }
             got += (size_t)r;
         }
 
@@ -210,8 +225,24 @@ afio_t *afio_open(const char *path, size_t buf_size, unsigned flags) {
     }
     {
         struct stat st;
-        a->file_size = (fstat(fd, &st) == 0 && st.st_size > 0)
-                           ? (uint64_t)st.st_size : 0;
+        a->file_size_known = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                             st.st_size >= 0;
+        if (a->file_size_known) {
+            a->file_size = (uint64_t)st.st_size;
+            if (st.st_size == 0) {
+                /* procfs and sysfs can report a regular mode with st_size=0
+                 * while pread returns data.  Probe an aligned block so a
+                 * genuinely empty regular file still gets EOF rejection. */
+                void *probe = NULL;
+                if (posix_memalign(&probe, AFIO_ALIGN, AFIO_ALIGN) == 0) {
+                    ssize_t n = pread(fd, probe, AFIO_ALIGN, 0);
+                    if (n != 0) a->file_size_known = 0;
+                    free(probe);
+                } else {
+                    a->file_size_known = 0;
+                }
+            }
+        }
     }
     a->buf_size = buf_size;
     /* two pages of headroom: aligned_len = align4k((off&4095) + len) can
@@ -236,6 +267,7 @@ afio_t *afio_open(const char *path, size_t buf_size, unsigned flags) {
     }
 
     pthread_mutex_init(&a->mu, NULL);
+    pthread_rwlock_init(&a->fd_mu, NULL);
     pthread_cond_init(&a->cv_work, NULL);
     pthread_cond_init(&a->cv_done, NULL);
     atomic_init(&a->direct, direct);
@@ -265,6 +297,7 @@ afio_t *afio_open(const char *path, size_t buf_size, unsigned flags) {
     if (started == 0) {
         pthread_cond_destroy(&a->cv_done);
         pthread_cond_destroy(&a->cv_work);
+        pthread_rwlock_destroy(&a->fd_mu);
         pthread_mutex_destroy(&a->mu);
         for (int i = 0; i < AFIO_NBUFS; i++) free(a->buf[i]);
         close(fd);
@@ -289,10 +322,14 @@ void afio_close(afio_t *a) {
 
     for (int i = 0; i < a->n_started; i++) pthread_join(a->th[i], NULL);
 
+    pthread_rwlock_wrlock(&a->fd_mu);
     close(a->fd);
+    a->fd = -1;
+    pthread_rwlock_unlock(&a->fd_mu);
     for (int i = 0; i < AFIO_NBUFS; i++) free(a->buf[i]);
     pthread_cond_destroy(&a->cv_done);
     pthread_cond_destroy(&a->cv_work);
+    pthread_rwlock_destroy(&a->fd_mu);
     pthread_mutex_destroy(&a->mu);
     free(a->path);
     free(a);
@@ -335,20 +372,47 @@ int afio_submit_dst(afio_t *a, uint64_t off, size_t len, void *dst) {
 
     const uint64_t aoff = off & ~(uint64_t)(AFIO_ALIGN - 1);
     const size_t delta = (size_t)(off - aoff);
+    if (len > SIZE_MAX - delta) {
+        pthread_mutex_unlock(&a->mu);
+        afio_set_errno(a, EOVERFLOW);
+        return -1;
+    }
     const size_t need = delta + len;
+    if (need > SIZE_MAX - (AFIO_ALIGN - 1)) {
+        pthread_mutex_unlock(&a->mu);
+        afio_set_errno(a, EOVERFLOW);
+        return -1;
+    }
     size_t alen = (need + AFIO_ALIGN - 1) & ~(size_t)(AFIO_ALIGN - 1);
+    if (alen == 0 || alen - 1 > UINT64_MAX - aoff) {
+        pthread_mutex_unlock(&a->mu);
+        afio_set_errno(a, EOVERFLOW);
+        return -1;
+    }
     /* EOF clamp: align4k(pad+len) can round up to 4095 bytes past EOF for
-     * slices ending near the file tail (step-4a zc-wait short reads; the
-     * legacy staging path hit this silently too). Clamp to the remainder;
-     * a genuinely-past-EOF request still fails. */
-    if (a->file_size && aoff + alen > a->file_size) {
-        size_t avail = (size_t)(a->file_size - aoff);
-        if (avail < need) {
+     * slices ending near the file tail.  Clamp only the alignment padding;
+     * never subtract from a file size when aoff is already past EOF. */
+    if (a->file_size_known) {
+        if (aoff > a->file_size) {
             pthread_mutex_unlock(&a->mu);
             afio_set_errno(a, EIO);
             return -1;
         }
-        alen = avail;
+        uint64_t avail = a->file_size - aoff;
+        if (avail < (uint64_t)need) {
+            pthread_mutex_unlock(&a->mu);
+            afio_set_errno(a, EIO);
+            return -1;
+        }
+        if ((uint64_t)alen > avail) alen = (size_t)avail;
+    }
+    uint64_t last = aoff + (uint64_t)alen - 1;
+    off_t first_off = (off_t)aoff, last_off = (off_t)last;
+    if (first_off < 0 || (uint64_t)first_off != aoff ||
+        last_off < 0 || (uint64_t)last_off != last) {
+        pthread_mutex_unlock(&a->mu);
+        afio_set_errno(a, EOVERFLOW);
+        return -1;
     }
     if (alen > a->buf_cap) {
         pthread_mutex_unlock(&a->mu);
@@ -367,7 +431,7 @@ int afio_submit_dst(afio_t *a, uint64_t off, size_t len, void *dst) {
     a->seq[s] = a->next_seq++;
     a->state[s] = SLOT_QUEUED;
 
-    pthread_cond_broadcast(&a->cv_work); /* N workers: any may take it */
+    pthread_cond_signal(&a->cv_work); /* wake one idle IO worker */
     pthread_mutex_unlock(&a->mu);
     return s;
 }
@@ -434,7 +498,6 @@ void afio_release(afio_t *a, int slot) {
     pthread_mutex_lock(&a->mu);
     if (a->state[slot] == SLOT_HELD) {
         a->state[slot] = SLOT_FREE;
-        pthread_cond_broadcast(&a->cv_work);
     }
     pthread_mutex_unlock(&a->mu);
 }
@@ -480,6 +543,14 @@ const char *afio_strerror(afio_t *a) {
     if (!a) return "invalid argument";
     int e = atomic_load(&a->last_errno);
     if (!e) return "no error";
-    snprintf(a->errmsg, sizeof(a->errmsg), "%s (errno %d)", strerror(e), e);
+    char tmp[128];
+    tmp[0] = '\0';
+#if defined(_GNU_SOURCE) && !defined(__ANDROID__)
+    const char *msg = strerror_r(e, tmp, sizeof(tmp));
+#else
+    if (strerror_r(e, tmp, sizeof(tmp)) != 0) snprintf(tmp, sizeof(tmp), "error %d", e);
+    const char *msg = tmp;
+#endif
+    snprintf(a->errmsg, sizeof(a->errmsg), "%s (errno %d)", msg, e);
     return a->errmsg;
 }

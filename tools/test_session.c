@@ -52,6 +52,17 @@ static void clean_dir(const char *dir) {
     }
     closedir(d); rmdir(dir);
 }
+static int copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb"), *out = fopen(dst, "wb");
+    if (!in || !out) { if (in) fclose(in); if (out) fclose(out); return -1; }
+    char buf[4096]; size_t n; int ok = 1;
+    while ((n = fread(buf, 1, sizeof buf, in)) != 0)
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    if (ferror(in)) ok = 0;
+    if (fclose(out)) ok = 0;
+    fclose(in); if (!ok) unlink(dst);
+    return ok ? 0 : -1;
+}
 
 int main(void) {
     int bad = 0; char dir[] = "tools/out/test/session-XXXXXX";
@@ -145,6 +156,213 @@ int main(void) {
     }
     if (!session_trim(&s, 0) || s.ck[0].pos || s.ck[0].buf) {
         fprintf(stderr, "session: trim(keep_start=0) did not free start checkpoint\n"); bad = 1;
+    }
+    session_free(&s);
+
+    /* Several damaged copies of a cache entry must be discarded without
+     * recursively retrying session_read. */
+    mkdir(dir, 0700);
+    setenv("FOLD8_CKPTS", "0", 1); reset_mock(&m);
+    if (session_init(&s, &e) || session_disk(&s, dir, 1 << 20, 1234)) return 1;
+    if (session_read(&s, ids, 80, 0) != 0 || s.n_file != 1) bad = 1;
+    session_free(&s);
+
+    char original[1200] = { 0 };
+    DIR *d = opendir(dir);
+    if (!d) return 1;
+    for (struct dirent *x = readdir(d); x; x = readdir(d)) {
+        const size_t l = strlen(x->d_name);
+        if (l >= 4 && !strcmp(x->d_name + l - 4, ".f8c")) {
+            snprintf(original, sizeof original, "%s/%s", dir, x->d_name);
+            break;
+        }
+    }
+    closedir(d);
+    if (!original[0]) { fprintf(stderr, "session: no cache entry for retry test\n"); return 1; }
+    const int copies = 24;
+    for (int i = 0; i < copies; i++) {
+        char p[1200]; snprintf(p, sizeof p, "%s/damaged-%02d.f8c", dir, i);
+        if (copy_file(original, p)) { perror("copy cache"); bad = 1; break; }
+    }
+
+    setenv("FOLD8_CKPTS", "0", 1); reset_mock(&m);
+    if (session_init(&s, &e) || session_disk(&s, dir, 1 << 20, 1234)) return 1;
+    if (s.n_file != copies + 1) { fprintf(stderr, "session: retry test loaded %d entries\n", s.n_file); bad = 1; }
+    for (int i = -1; i < copies; i++) {
+        char p[1200];
+        if (i < 0) snprintf(p, sizeof p, "%s", original);
+        else snprintf(p, sizeof p, "%s/damaged-%02d.f8c", dir, i);
+        int fd = open(p, O_WRONLY);
+        if (fd < 0 || write(fd, "", 1) != 1) { perror("damage cache"); bad = 1; }
+        if (fd >= 0) close(fd);
+    }
+    s.max_ck = 1; reset_mock(&m);
+    from = session_read(&s, ids, 80, 0);
+    if (from != 0 || m.calls != 1 || s.n_file != 0 || !rows_match(&m, ids, 80)) {
+        fprintf(stderr, "session: damaged cache retry: from=%d, reads=%d, files=%d\n", from, m.calls, s.n_file);
+        bad = 1;
+    }
+    session_free(&s); clean_dir(dir);
+
+    /* A missing in-memory ids copy must not disable the payload checksum. */
+    mkdir(dir, 0700);
+    setenv("FOLD8_CKPTS", "0", 1); reset_mock(&m);
+    if (session_init(&s, &e) || session_disk(&s, dir, 1 << 20, 1234)) return 1;
+    if (session_read(&s, ids, 80, 0) != 0 || s.n_file != 1) {
+        fprintf(stderr, "session: checksum setup checkpoint failed\n");
+        bad = 1;
+    } else {
+        char p[1200];
+        snprintf(p, sizeof p, "%s/%s", dir, s.file[0].name);
+        int *metadata_ids = s.file[0].ids;
+        s.file[0].ids = NULL;
+        int fd = open(p, O_WRONLY);
+        if (fd < 0 || pwrite(fd, "X", 1, (off_t)sizeof(sd_head)) != 1) {
+            perror("checksum damage");
+            bad = 1;
+        }
+        if (fd >= 0) close(fd);
+        void *buf = NULL;
+        size_t bytes = 0;
+        if (sd_load(&s, 0, &buf, &bytes) == 0) {
+            fprintf(stderr, "session: corrupted payload accepted without metadata ids\n");
+            bad = 1;
+        }
+        free(buf);
+        free(metadata_ids);
+    }
+    session_free(&s); clean_dir(dir);
+
+    /* A transient open failure must not permanently discard the cache entry.
+     * The first read falls back to a fresh evaluation; after restoring the
+     * file, the next read must be able to load the checkpoint again. */
+    mkdir(dir, 0700);
+    setenv("FOLD8_CKPTS", "0", 1); reset_mock(&m);
+    if (session_init(&s, &e) || session_disk(&s, dir, 1 << 20, 1234)) return 1;
+    if (session_read(&s, ids, 80, 0) != 0 || s.n_file != 1) {
+        fprintf(stderr, "session: transient-test setup failed\n");
+        bad = 1;
+    } else {
+        char p[1200], offline[1200];
+        snprintf(p, sizeof p, "%s/%s", dir, s.file[0].name);
+        snprintf(offline, sizeof offline, "%s.offline", p);
+        if (rename(p, offline)) { perror("transient rename"); bad = 1; }
+        else {
+            reset_mock(&m);
+            from = session_read(&s, ids, 80, 0);
+            if (from != 0 || m.calls != 1 || s.n_file != 1 || s.file[0].skip) {
+                fprintf(stderr, "session: transient failure lost or retained the wrong state: from=%d reads=%d files=%d skip=%u\n",
+                        from, m.calls, s.n_file, s.file[0].skip);
+                bad = 1;
+            }
+            if (rename(offline, p)) { perror("transient restore"); bad = 1; }
+            else {
+                reset_mock(&m);
+                from = session_read(&s, ids, 80, 0);
+                if (from != 80 || m.calls != 0 || m.loads != 1 || s.n_file != 1) {
+                    fprintf(stderr, "session: restored cache was not retried: from=%d reads=%d loads=%d files=%d\n",
+                            from, m.calls, m.loads, s.n_file);
+                    bad = 1;
+                }
+            }
+        }
+    }
+    session_free(&s); clean_dir(dir);
+
+    /* A missing checkpoint must be recreated by the no-memory-slot fallback,
+     * rather than leaving retained metadata that suppresses every save. */
+    mkdir(dir, 0700);
+    setenv("FOLD8_CKPTS", "0", 1); reset_mock(&m);
+    if (session_init(&s, &e) || session_disk(&s, dir, 1 << 20, 1234)) return 1;
+    if (session_read(&s, ids, 80, 0) != 0 || s.n_file != 1) {
+        fprintf(stderr, "session: missing-file test setup failed\n");
+        bad = 1;
+    } else {
+        char p[1200];
+        snprintf(p, sizeof p, "%s/%s", dir, s.file[0].name);
+        if (unlink(p)) { perror("missing-file unlink"); bad = 1; }
+        reset_mock(&m);
+        from = session_read(&s, ids, 80, 0);
+        struct stat st;
+        int stat_rc = stat(p, &st);
+        if (from != 0 || m.calls != 1 || s.n_file != 1 || stat_rc != 0 ||
+            !S_ISREG(st.st_mode)) {
+            fprintf(stderr, "session: missing checkpoint was not recreated: from=%d reads=%d files=%d stat=%d\n",
+                    from, m.calls, s.n_file, stat_rc);
+            bad = 1;
+        }
+        reset_mock(&m);
+        from = session_read(&s, ids, 80, 0);
+        if (from != 80 || m.calls != 0 || m.loads != 1 || s.n_file != 1) {
+            fprintf(stderr, "session: recreated checkpoint was not loadable: from=%d reads=%d loads=%d files=%d\n",
+                    from, m.calls, m.loads, s.n_file);
+            bad = 1;
+        }
+    }
+    session_free(&s); clean_dir(dir);
+
+    /* With in-memory checkpoints enabled, a later flush must also recreate a
+     * missing file after fresh evaluation, before trim discards the only copy. */
+    mkdir(dir, 0700);
+    setenv("FOLD8_CKPTS", "3", 1); reset_mock(&m);
+    if (session_init(&s, &e) || session_disk(&s, dir, 1 << 20, 1234)) return 1;
+    if (session_read(&s, ids, 80, 0) != 0) {
+        fprintf(stderr, "session: default-checkpoint setup read failed\n");
+        bad = 1;
+    } else {
+        session_flush(&s);
+        if (s.n_file != 1) {
+            fprintf(stderr, "session: default-checkpoint setup saved %d files\n", s.n_file);
+            bad = 1;
+        } else {
+            char p[1200];
+            snprintf(p, sizeof p, "%s/%s", dir, s.file[0].name);
+            if (unlink(p)) { perror("default-checkpoint unlink"); bad = 1; }
+            else {
+                session_drop(&s);
+                reset_mock(&m);
+                from = session_read(&s, ids, 80, 0);
+                if (from != 0 || m.calls != 1) {
+                    fprintf(stderr, "session: default-checkpoint missing-file read: from=%d reads=%d\n",
+                            from, m.calls);
+                    bad = 1;
+                }
+                session_trim(&s, 0);
+                struct stat st;
+                int stat_rc = stat(p, &st);
+                if (stat_rc != 0 || !S_ISREG(st.st_mode)) {
+                    fprintf(stderr, "session: default-checkpoint flush did not recreate file: stat=%d\n",
+                            stat_rc);
+                    bad = 1;
+                }
+                session_drop(&s);
+                reset_mock(&m);
+                from = session_read(&s, ids, 80, 0);
+                if (from != 80 || m.calls != 0 || m.loads != 1 || s.n_file != 1) {
+                    fprintf(stderr, "session: default-checkpoint recreated file was not loadable: from=%d reads=%d loads=%d files=%d\n",
+                            from, m.calls, m.loads, s.n_file);
+                    bad = 1;
+                }
+            }
+        }
+    }
+    session_free(&s); clean_dir(dir);
+
+    /* Invalid public arguments are rejected before touching the engine or history. */
+    engine invalid_e; mock invalid_m = { 0 };
+    init_engine(&invalid_e, &invalid_m); invalid_e.n_ctx = 16;
+    setenv("FOLD8_CKPTS", "3", 1);
+    if (session_init(&s, &invalid_e)) return 1;
+    if (session_read(NULL, ids, 80, 0) != -1 ||
+        session_read(&s, NULL, 80, 0) != -1 ||
+        session_read(&s, ids, -1, 0) != -1 ||
+        session_read(&s, ids, 0, 0) != -1 ||
+        session_read(&s, ids, 16, 0) != -1 ||
+        session_read(&s, ids, 17, 0) != -1 ||
+        session_read(&s, ids, 49, 0) != -1 ||
+        invalid_m.calls != 0 || s.n != 0) {
+        fprintf(stderr, "session: invalid argument was accepted: reads=%d, n=%d\n", invalid_m.calls, s.n);
+        bad = 1;
     }
     session_free(&s);
     if (!bad) printf("session: ok\n");

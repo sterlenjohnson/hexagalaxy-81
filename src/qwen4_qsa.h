@@ -422,11 +422,17 @@ static void sa_worker(void *arg, int tid, int nt, int n) {
 static void sa_attention(qwen4_model *m, q4_layer *L, int pos0, int T, const int *sel,
                          const float *q, const float *gate, float *out) {
     static float *kb, *vb, *ks, *vm; static size_t kc, vc, sc, mc;
-    static sme_attn_state *st;
+    static sme_attn_state *st; static int st_cap;
     const int kv = m->c.n_head_kv, keys = pos0 + T, np = (keys + SA_PAN - 1) / SA_PAN;
     const int nth = m->pool ? pool_size(m->pool) : 1;
+    const int need_th = m->pool ? pool_max_size(m->pool) : 1;
+    const int want = need_th > nth ? need_th : nth;
     const size_t pan = (size_t)kv * np;
-    if (!st && !(st = (sme_attn_state *)malloc((size_t)nth * SA_TG * sizeof(*st)))) abort();
+    if (want > st_cap) {
+        sme_attn_state *nst = (sme_attn_state *)realloc(st, (size_t)want * SA_TG * sizeof(*st));
+        if (!nst) abort();
+        st = nst; st_cap = want;
+    }
     sa_job j = { .m = m, .L = L, .T = T, .pos0 = pos0, .keys = keys, .np = np, .sel = sel, .q = q, .gate = gate,
                  .out = out, .st = st };
     j.kp = (uint16_t *)qs_buf(&kb, &kc, pan * SA_PANEL_ELEMS(m->c.head_dim) / 2);

@@ -5,23 +5,88 @@
 #define MA_NO_ENCODING
 #define MA_NO_GENERATION
 #include "third_party/miniaudio/miniaudio.h"
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
+#include <errno.h>
 #define SR 16000
+#define AUD_MAX_SAMPLES (SR * 3600ULL) /* 60 minutes @ 16 kHz (~230 MiB f32) */
+#define AUD_FF_TIMEOUT_S 60.0
 
 /* ---- samples ---- */
 static float *ma_read(ma_decoder *d, size_t *n) {
     size_t cap = SR * 30, k = 0; float *x = malloc(cap * 4);
-    for (;;) { if (cap - k < SR) { cap *= 2; x = realloc(x, cap * 4); } ma_uint64 g = 0; ma_result r = ma_decoder_read_pcm_frames(d, x + k, SR, &g); k += (size_t)g; if (r != MA_SUCCESS || !g) break; }
+    if (!x) { ma_decoder_uninit(d); *n = 0; return NULL; }
+    for (;;) {
+        if (k >= AUD_MAX_SAMPLES) break;
+        if (cap - k < SR) {
+            size_t ncap = cap * 2;
+            if (ncap > AUD_MAX_SAMPLES + SR) ncap = (size_t)AUD_MAX_SAMPLES + SR;
+            float *nx = realloc(x, ncap * 4);
+            if (!nx) { free(x); ma_decoder_uninit(d); *n = 0; return NULL; }
+            x = nx; cap = ncap;
+        }
+        ma_uint64 g = 0;
+        ma_uint64 want = SR;
+        if (AUD_MAX_SAMPLES - k < want) want = AUD_MAX_SAMPLES - k;
+        ma_result r = ma_decoder_read_pcm_frames(d, x + k, want, &g);
+        k += (size_t)g;
+        if (r != MA_SUCCESS || !g) break;
+    }
     ma_decoder_uninit(d); *n = k; return x;
 }
 /* other formats (AAC, Opus, video sound): ffmpeg when it is installed */
 static float *ff_read(const char *path, size_t *n) {
     int p[2]; if (pipe(p)) return NULL;
     pid_t c = fork();
-    if (!c) { dup2(p[1], 1); close(p[0]); close(p[1]); char src[1100]; snprintf(src, sizeof src, "file:%s", path); execlp("ffmpeg", "ffmpeg", "-v", "error", "-nostdin", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-", (char *)NULL); _exit(127); }
-    close(p[1]); size_t cap = 1 << 20, k = 0; char *b = malloc(cap); ssize_t r;
-    while ((r = read(p[0], b + k, cap - k)) > 0) { k += (size_t)r; if (k == cap) b = realloc(b, cap *= 2); }
-    close(p[0]); int st = 0; waitpid(c, &st, 0); if (k < 400 * 4) { free(b); if (WIFEXITED(st) && WEXITSTATUS(st) == 127) fprintf(stderr, "this sound format needs ffmpeg (pkg install ffmpeg); WAV, MP3 and FLAC work without it\n"); return NULL; }
+    if (c < 0) { close(p[0]); close(p[1]); return NULL; }
+    if (!c) {
+        dup2(p[1], 1); close(p[0]); close(p[1]);
+        char src[1100];
+        int sn = snprintf(src, sizeof src, "file:%s", path);
+        if (sn < 0 || (size_t)sn >= sizeof src) _exit(126);
+        /* Restrict protocols to local file/pipe to prevent SSRF via playlist/HLS demuxers. */
+        execlp("ffmpeg", "ffmpeg", "-v", "error", "-nostdin",
+               "-protocol_whitelist", "file,pipe",
+               "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-", (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    const size_t max_bytes = (size_t)AUD_MAX_SAMPLES * 4u;
+    size_t cap = 1 << 20, k = 0; char *b = malloc(cap);
+    if (!b) { close(p[0]); kill(c, SIGKILL); waitpid(c, NULL, 0); return NULL; }
+    const double deadline = now() + AUD_FF_TIMEOUT_S;
+    int killed = 0;
+    for (;;) {
+        double rem = deadline - now();
+        if (rem <= 0) { kill(c, SIGKILL); killed = 1; break; }
+        struct pollfd pf = { p[0], POLLIN, 0 };
+        int ms = (int)(rem * 1000.0); if (ms < 1) ms = 1;
+        int pr = poll(&pf, 1, ms);
+        if (pr < 0) { if (errno == EINTR) continue; kill(c, SIGKILL); killed = 1; break; }
+        if (pr == 0) { kill(c, SIGKILL); killed = 1; break; }
+        if (k >= max_bytes) { kill(c, SIGKILL); killed = 1; break; }
+        if (k == cap) {
+            size_t ncap = cap * 2;
+            if (ncap > max_bytes) ncap = max_bytes;
+            char *nb = realloc(b, ncap);
+            if (!nb) { free(b); close(p[0]); kill(c, SIGKILL); waitpid(c, NULL, 0); return NULL; }
+            b = nb; cap = ncap;
+        }
+        size_t want = cap - k;
+        if (want > max_bytes - k) want = max_bytes - k;
+        ssize_t r = read(p[0], b + k, want);
+        if (r < 0) { if (errno == EINTR) continue; kill(c, SIGKILL); killed = 1; break; }
+        if (r == 0) break;
+        k += (size_t)r;
+    }
+    close(p[0]); int st = 0; waitpid(c, &st, 0);
+    if (killed || k < 400 * 4) {
+        free(b);
+        if (!killed && WIFEXITED(st) && WEXITSTATUS(st) == 127)
+            fprintf(stderr, "this sound format needs ffmpeg (pkg install ffmpeg); WAV, MP3 and FLAC work without it\n");
+        return NULL;
+    }
     *n = k / 4; return (float *)(void *)b;
 }
 float *aud_load(const char *path, size_t *n) {
@@ -32,8 +97,15 @@ float *aud_load(const char *path, size_t *n) {
 float *aud_load_mem(const unsigned char *b, size_t len, size_t *n) {
     ma_decoder_config c = ma_decoder_config_init(ma_format_f32, 1, SR); ma_decoder d; *n = 0;
     if (ma_decoder_init_memory(b, len, &c, &d) == MA_SUCCESS) { float *x = ma_read(&d, n); if (*n) return x; free(x); }
-    const char *td = getenv("TMPDIR"); char t[512]; snprintf(t, sizeof t, "%s/fold8-snd-XXXXXX", td ? td : "/tmp"); int fd = mkstemp(t); if (fd < 0) return NULL;
-    size_t k = 0; while (k < len) { ssize_t r = write(fd, b + k, len - k); if (r <= 0) break; k += (size_t)r; } close(fd); float *x = ff_read(t, n); unlink(t); return x;
+    const char *td = getenv("TMPDIR"); char t[512];
+    int sn = snprintf(t, sizeof t, "%s/fold8-snd-XXXXXX", td ? td : "/tmp");
+    if (sn < 0 || (size_t)sn >= sizeof t) return NULL;
+    int fd = mkstemp(t); if (fd < 0) return NULL;
+    size_t k = 0; int werr = 0;
+    while (k < len) { ssize_t r = write(fd, b + k, len - k); if (r < 0) { if (errno == EINTR) continue; werr = 1; break; } if (r == 0) { werr = 1; break; } k += (size_t)r; }
+    close(fd);
+    float *x = werr ? NULL : ff_read(t, n);
+    unlink(t); return x;
 }
 
 /* ---- spectrum: [T][mel] powers; win samples per frame, nf = transform length ---- */
@@ -99,11 +171,26 @@ whisper *whi_load(const char *path, int threads) {
     whisper *w = calloc(1, sizeof *w); gguf_file *g = &w->g; if (gguf_open(g, path)) { fprintf(stderr, "cannot open %s\n", path); free(w); return NULL; }
     if (strcmp(gguf_str(g, "general.architecture", ""), "whisper")) { fprintf(stderr, "%s is not a speech model\n", path); gguf_close(g); free(w); return NULL; }
 #define U(k) (int)gguf_u64(g, "whisper." k, 0)
-    w->E = U("d_model"); w->L = U("encoder_layers"); w->D = U("decoder_layers"); w->H = U("encoder_attention_heads"); w->mel = U("num_mel_bins"); w->V = U("vocab_size"); w->C = U("max_target_positions"); enc_init(&w->e, threads);
+    w->E = U("d_model"); w->L = U("encoder_layers"); w->D = U("decoder_layers"); w->H = U("encoder_attention_heads"); w->mel = U("num_mel_bins"); w->V = U("vocab_size"); w->C = U("max_target_positions");
     /* the control tokens follow the languages; v3 has one language more than v2 */
     w->nlang = w->V - 51865 + 99; w->transcribe = LANG0 + w->nlang + 1; w->nospeech = w->transcribe + 3; w->notime = w->nospeech + 1; w->t0 = w->notime + 1;
-    gguf_kv *k = gguf_find_kv(g, "whisper.tokens"); w->tok = k->data; k = gguf_find_kv(g, "whisper.suppress"); w->sup = k->data; w->nsup = (int)k->n; k = gguf_find_kv(g, "whisper.begin_suppress"); w->bsup = k->data; w->nbsup = (int)k->n;
+    gguf_kv *kt = gguf_find_kv(g, "whisper.tokens");
+    gguf_kv *ks = gguf_find_kv(g, "whisper.suppress");
+    gguf_kv *kb = gguf_find_kv(g, "whisper.begin_suppress");
+    if (w->E <= 0 || w->E > 2048 || w->H <= 0 || w->E % w->H != 0 ||
+        w->L <= 0 || w->L > 128 || w->D <= 0 || w->D > 128 ||
+        w->mel <= 0 || w->mel > 1024 || w->C <= 4 || w->C > 4096 ||
+        w->nlang <= 0 || w->t0 <= SOT || w->V <= w->t0 ||
+        !kt || kt->type != 9 || kt->etype != 8 || kt->n < (uint64_t)w->V ||
+        !ks || ks->type != 9 || (ks->etype != 4 && ks->etype != 5) ||
+        !kb || kb->type != 9 || (kb->etype != 4 && kb->etype != 5)) {
+        fprintf(stderr, "%s: invalid whisper metadata\n", path);
+        gguf_close(g); free(w); return NULL;
+    }
+    enc_init(&w->e, threads);
+    w->tok = kt->data; w->sup = ks->data; w->nsup = (int)ks->n; w->bsup = kb->data; w->nbsup = (int)kb->n;
     w->enc = calloc((size_t)w->L, sizeof(tlayer)); w->dec = calloc((size_t)w->D, sizeof(tlayer)); char b[128];
+    if (!w->enc || !w->dec) { whi_free(w); return NULL; }
 #define P(s) (snprintf(b, sizeof b, "%s.layers.%d." s, d ? "decoder" : "encoder", i), b)
     for (int d = 0; d < 2; d++) for (int i = 0; i < (d ? w->D : w->L); i++) {
         tlayer *l = d ? &w->dec[i] : &w->enc[i]; l->self = (attn){ gm(g, P("self_attn.q_proj")), gm(g, P("self_attn.k_proj")), gm(g, P("self_attn.v_proj")), gm(g, P("self_attn.out_proj")), gn(g, P("self_attn_layer_norm")) };
@@ -163,9 +250,9 @@ static int whi_window(whisper *w, int lang, int *out, double *avg, double *nosp,
     const int V = w->V, t0 = w->t0; float *l = w->logits; int pre[4] = { SOT, lang, w->transcribe, w->notime }, np = times ? 3 : 4, n = 0, last = -1; double sum = 0;
     for (int i = 0; i < np; i++) { whi_step(w, pre[i], i); if (!i) *nosp = exp(l[w->nospeech] - lse(l, 0, V)); }
     for (; np + n < w->C - 1 && n < 224;) {
-        for (int i = 0; i < w->nsup; i++) l[w->sup[i]] = -INFINITY;
-        for (int i = SOT; i < t0; i++) l[i] = -INFINITY;
-        if (!n) for (int i = 0; i < w->nbsup; i++) l[w->bsup[i]] = -INFINITY;
+        for (int i = 0; i < w->nsup; i++) { int id = w->sup[i]; if (id >= 0 && id < V) l[id] = -INFINITY; }
+        for (int i = SOT; i < t0 && i < V; i++) l[i] = -INFINITY;
+        if (!n) for (int i = 0; i < w->nbsup; i++) { int id = w->bsup[i]; if (id >= 0 && id < V) l[id] = -INFINITY; }
         if (times) {
             const int a = n > 0 && out[n - 1] >= t0, b = n < 2 || out[n - 2] >= t0;
             if (a) { if (b) for (int i = t0; i < V; i++) l[i] = -INFINITY; else for (int i = 0; i < EOT; i++) l[i] = -INFINITY; }
@@ -212,8 +299,17 @@ sounds *snd_load(const char *path, int threads) {
     if (strcmp(gguf_str(g, "general.architecture", ""), "ast")) { fprintf(stderr, "%s is not a sound label model\n", path); gguf_close(g); free(s); return NULL; }
 #undef U
 #define U(k) (int)gguf_u64(g, "ast." k, 0)
-    s->E = U("hidden_size"); s->L = U("num_hidden_layers"); s->H = U("num_attention_heads"); s->mel = U("num_mel_bins"); s->T = U("max_length"); s->sf = U("frequency_stride"); s->st = U("time_stride"); s->ps = U("patch_size"); enc_init(&s->e, threads);
-    gguf_kv *k = gguf_find_kv(g, "ast.labels"); s->lab = k->data; s->nl = (int)k->n; s->l = calloc((size_t)s->L, sizeof(tlayer)); char b[128];
+    s->E = U("hidden_size"); s->L = U("num_hidden_layers"); s->H = U("num_attention_heads"); s->mel = U("num_mel_bins"); s->T = U("max_length"); s->sf = U("frequency_stride"); s->st = U("time_stride"); s->ps = U("patch_size");
+    gguf_kv *k = gguf_find_kv(g, "ast.labels");
+    if (s->E <= 0 || s->E > 4096 || s->H <= 0 || s->E % s->H != 0 ||
+        s->L <= 0 || s->L > 128 || s->sf <= 0 || s->st <= 0 || s->ps <= 0 ||
+        s->mel < s->ps || s->T < s->ps || !k || k->type != 9 || k->etype != 8 || k->n == 0) {
+        fprintf(stderr, "%s: invalid ast metadata\n", path);
+        gguf_close(g); free(s); return NULL;
+    }
+    enc_init(&s->e, threads);
+    s->lab = k->data; s->nl = (int)k->n; s->l = calloc((size_t)s->L, sizeof(tlayer)); char b[128];
+    if (!s->l) { snd_free(s); return NULL; }
 #undef P
 #define P(q) (snprintf(b, sizeof b, "encoder.layer.%d." q, i), b)
     for (int i = 0; i < s->L; i++) { tlayer *l = &s->l[i]; l->self = (attn){ gm(g, P("attention.attention.query")), gm(g, P("attention.attention.key")), gm(g, P("attention.attention.value")), gm(g, P("attention.output.dense")), gn(g, P("layernorm_before")) }; l->up = gm(g, P("intermediate.dense")); l->down = gm(g, P("output.dense")); l->n = gn(g, P("layernorm_after")); }

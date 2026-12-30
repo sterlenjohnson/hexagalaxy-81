@@ -24,9 +24,15 @@ void sb_free(sb_t *s) {
 }
 
 static void sb_reserve(sb_t *s, size_t add) {
-    if (s->len + add + 1 <= s->cap) return;
+    if (s->len == SIZE_MAX || add > SIZE_MAX - s->len - 1) abort();
+    const size_t need = s->len + add + 1;
+    if (need <= s->cap) return;
     size_t ncap = s->cap ? s->cap * 2 : 256;
-    while (ncap < s->len + add + 1) ncap *= 2;
+    if (s->cap && ncap < s->cap) ncap = need;       /* doubling overflow */
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+        ncap *= 2;
+    }
     char *p = (char *)realloc(s->data, ncap);
     if (!p) abort();
     s->data = p;
@@ -404,7 +410,7 @@ const char *j_str(const jval_t *o, const char *k, const char *def) {
 
 double j_num(const jval_t *o, const char *k, double def) {
     jval_t *v = j_get(o, k);
-    return (v && v->type == J_NUM) ? v->num : def;
+    return (v && v->type == J_NUM && isfinite(v->num)) ? v->num : def;
 }
 
 int j_int(const jval_t *o, const char *k, int def) {

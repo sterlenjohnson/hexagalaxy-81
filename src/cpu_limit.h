@@ -66,6 +66,7 @@ static inline void cpu_lim_pace(cpu_limiter *l, int force) {
             req.tv_sec = (time_t)sl;
             req.tv_nsec = (long)((sl - (double)req.tv_sec) * 1e9);
             if (req.tv_nsec < 0) req.tv_nsec = 0;
+            if (req.tv_nsec >= 1000000000L) { req.tv_sec++; req.tv_nsec = 0; }
             clock_nanosleep(CLOCK_MONOTONIC, 0, &req, NULL);
             double w_after = cpu_lim_wall_s();
             double c_after = cpu_lim_proc_s();

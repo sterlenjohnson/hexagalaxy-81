@@ -2,6 +2,7 @@
 
 #include <float.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -328,6 +329,115 @@ static void test_ring(void) {
 }
 
 /* ---------------------------------------------------------------- */
+/* Non-finite, extreme and subnormal quantization                    */
+/* ---------------------------------------------------------------- */
+
+static void test_extreme_values(void) {
+    enum { DIM = 16, PATTERNS = 7 };
+    const float tiny = 0x1p-149f; /* smallest positive binary32 subnormal */
+
+    for (int st = 0; st < 2; st++) {
+        for (int mode = 0; mode < 2; mode++) {
+            kv_cache_config cfg;
+            kv_cache_config_defaults(&cfg);
+            cfg.n_ctx = PATTERNS;
+            cfg.n_kv_head = 1;
+            cfg.head_dim = DIM;
+            cfg.group = DIM;
+            cfg.mode = (kv_quant_mode)mode;
+            cfg.scale_type = (kv_scale_type)st;
+            kv_cache *c = kv_cache_create(&cfg);
+            CHECK(c != NULL, "extreme/%d/%d: create", mode, st);
+            if (!c) continue;
+
+            for (int p = 0; p < PATTERNS; p++) {
+                float k[DIM], v[DIM], ok[DIM], ov[DIM];
+                for (int i = 0; i < DIM; i++) {
+                    switch (p) {
+                    case 0:
+                        k[i] = NAN;
+                        break;
+                    case 1: {
+                        static const float special[] = {
+                            NAN, INFINITY, -INFINITY, FLT_MAX, -FLT_MAX,
+                            0x1p-149f, -0x1p-149f, 0.0f
+                        };
+                        k[i] = special[i % (int)(sizeof special / sizeof special[0])];
+                        break;
+                    }
+                    case 2:
+                        k[i] = FLT_MAX;
+                        break;
+                    case 3:
+                        k[i] = -FLT_MAX;
+                        break;
+                    case 4:
+                        k[i] = (i & 1) ? tiny : 0.0f;
+                        break;
+                    case 5:
+                        k[i] = (i & 1) ? tiny : -tiny;
+                        break;
+                    default:
+                        k[i] = (i & 1) ? FLT_MAX : -FLT_MAX;
+                        break;
+                    }
+                    v[i] = k[i];
+                }
+                CHECK(kv_cache_append(c, k, v) == p,
+                      "extreme/%d/%d: append %d", mode, st, p);
+                CHECK(kv_cache_read(c, p, ok, ov) == 0,
+                      "extreme/%d/%d: read %d", mode, st, p);
+                for (int i = 0; i < DIM; i++) {
+                    CHECK(is_finite(ok[i]) && is_finite(ov[i]),
+                          "extreme/%d/%d: non-finite output at %d/%d",
+                          mode, st, p, i);
+                }
+            }
+            kv_cache_free(c);
+        }
+    }
+}
+
+static void test_extreme_asymmetric_range(void) {
+    /* The float subtraction mx-mn overflows for this group.  The quantized
+     * representation must not turn both endpoints into zero. */
+    for (int st = 0; st < 2; st++) {
+        kv_cache_config cfg;
+        kv_cache_config_defaults(&cfg);
+        cfg.n_ctx = 1;
+        cfg.n_kv_head = 1;
+        cfg.head_dim = 2;
+        cfg.group = 2;
+        cfg.mode = KV_QUANT_ASYMMETRIC;
+        cfg.scale_type = (kv_scale_type)st;
+        kv_cache *c = kv_cache_create(&cfg);
+        CHECK(c != NULL, "extreme asymmetric/%d: create", st);
+        if (!c) continue;
+
+        float input[2] = {FLT_MAX, -FLT_MAX};
+        float output[2] = {0.0f, 0.0f};
+        CHECK(kv_cache_append(c, input, input) == 0,
+              "extreme asymmetric/%d: append", st);
+        CHECK(kv_cache_read(c, 0, output, NULL) == 0,
+              "extreme asymmetric/%d: read", st);
+        for (int i = 0; i < 2; i++) {
+            CHECK(is_finite(output[i]), "extreme asymmetric/%d/%d: finite", st, i);
+            if (st == KV_SCALE_F32) {
+                double error = fabs((double)output[i] - (double)input[i]);
+                CHECK(error <= (double)FLT_MAX * 0.02,
+                      "extreme asymmetric/%d/%d: endpoint error %.6g", st, i, error);
+            } else {
+                CHECK((input[i] < 0.0f && output[i] < 0.0f) ||
+                          (input[i] > 0.0f && output[i] > 0.0f),
+                      "extreme asymmetric/%d/%d: endpoint sign lost (got %.6g)",
+                      st, i, (double)output[i]);
+            }
+        }
+        kv_cache_free(c);
+    }
+}
+
+/* ---------------------------------------------------------------- */
 /* Configuration validation, byte sizes and NULL handling            */
 /* ---------------------------------------------------------------- */
 
@@ -416,6 +526,8 @@ int main(void) {
             for (int g = 0; g <= 32; g += 32)
                 test_error_case((kv_quant_mode)mode, (kv_scale_type)st, g);
     test_ring();
+    test_extreme_values();
+    test_extreme_asymmetric_range();
     test_api_edges();
     if (failures) {
         printf("%d failure(s)\n", failures);

@@ -20,6 +20,7 @@
 #include "sme.h"
 #include "prefetch.h"
 #include "kv_quant.h"
+#include <math.h>
 
 static int g_kv_type = -1;
 
@@ -1649,9 +1650,13 @@ static inline float32x4_t vsigmoid4(float32x4_t x) {
     return vdivq_f32(vdupq_n_f32(1.0f), vaddq_f32(vdupq_n_f32(1.0f), vexpf4(vnegq_f32(x))));
 }
 static int vsig_on(void) {
-    static int v = -1;
-    if (v < 0) v = q4_env_flag("FOLD8_VSIGMOID", 1);
-    return v;
+    static _Atomic int v = -1;
+    int cur = atomic_load_explicit(&v, memory_order_relaxed);
+    if (cur < 0) {
+        cur = q4_env_flag("FOLD8_VSIGMOID", 1);
+        atomic_store_explicit(&v, cur, memory_order_relaxed);
+    }
+    return cur;
 }
 /* HC gate mix, shared by the decode and batched paths (same numerics):
  * out[i] = (1/hc) * sum_s xn[s][i] * sigmoid(hg[s][i]) */
@@ -4683,8 +4688,16 @@ static void attn_worker(void *arg, int tid, int nt, int n) {
                 if (s > mx) mx = s;
             }
         }
-        float sum = 0.0f;
-        for (int t = 0; t <= j->pos; t++) {
+        float32x4_t vsum = vdupq_n_f32(0.0f), vmx = vdupq_n_f32(mx);
+        int t = 0;
+        const int npos = j->pos + 1;
+        for (; t + 4 <= npos; t += 4) {
+            float32x4_t e = vexpf4(vsubq_f32(vld1q_f32(scores + t), vmx));
+            vst1q_f32(scores + t, e);
+            vsum = vaddq_f32(vsum, e);
+        }
+        float sum = vaddvq_f32(vsum);
+        for (; t < npos; t++) {
             float e = expf(scores[t] - mx);
             scores[t] = e;
             sum += e;
@@ -4694,26 +4707,37 @@ static void attn_worker(void *arg, int tid, int nt, int n) {
         memset(acc, 0, (size_t)c->head_dim * sizeof(float));
         if (m->kv_type == Q4_KV_F32) {
             const float *kvv_f = (const float *)m->kv_v;
-            for (int t = 0; t <= j->pos; t++) {
-                float w = scores[t] * inv;
+            for (int ti = 0; ti <= j->pos; ti++) {
+                float w = scores[ti] * inv;
                 const float *vt = kvv_f +
-                    (((size_t)slot * c->n_ctx + t) * c->n_head_kv + kvh) * c->head_dim;
-                for (int i = 0; i < c->head_dim; i++) acc[i] += w * vt[i];
+                    (((size_t)slot * c->n_ctx + ti) * c->n_head_kv + kvh) * c->head_dim;
+                int i = 0;
+                for (; i + 4 <= c->head_dim; i += 4)
+                    vst1q_f32(acc + i, vfmaq_n_f32(vld1q_f32(acc + i), vld1q_f32(vt + i), w));
+                for (; i < c->head_dim; i++) acc[i] += w * vt[i];
             }
         } else {
             size_t rb = m->kv_row_bytes;
             size_t pstr = (size_t)c->n_head_kv * rb;
             const uint8_t *vb = m->kv_v + (size_t)slot * c->n_ctx * pstr + (size_t)kvh * rb;
             float tmp[256];
-            for (int t = 0; t <= j->pos; t++) {
-                float w = scores[t] * inv;
-                q4_kv_dequant_vec(m->kv_type, vb + (size_t)t * pstr, tmp, c->head_dim);
-                for (int i = 0; i < c->head_dim; i++) acc[i] += w * tmp[i];
+            for (int ti = 0; ti <= j->pos; ti++) {
+                float w = scores[ti] * inv;
+                q4_kv_dequant_vec(m->kv_type, vb + (size_t)ti * pstr, tmp, c->head_dim);
+                int i = 0;
+                for (; i + 4 <= c->head_dim; i += 4)
+                    vst1q_f32(acc + i, vfmaq_n_f32(vld1q_f32(acc + i), vld1q_f32(tmp + i), w));
+                for (; i < c->head_dim; i++) acc[i] += w * tmp[i];
             }
         }
         const float *gh = j->gate + (size_t)h * c->head_dim;
         float *o = j->out + (size_t)h * c->head_dim;
-        for (int i = 0; i < c->head_dim; i++) o[i] = acc[i] * sigmoid_f(gh[i]);
+        int i = 0;
+        if (vsig_on()) {
+            for (; i + 4 <= c->head_dim; i += 4)
+                vst1q_f32(o + i, vmulq_f32(vld1q_f32(acc + i), vsigmoid4(vld1q_f32(gh + i))));
+        }
+        for (; i < c->head_dim; i++) o[i] = acc[i] * sigmoid_f(gh[i]);
     }
 }
 
@@ -10779,23 +10803,36 @@ static inline uint64_t rng_next(uint64_t *s) {
  * gives one entry. Overwrites logits. */
 int qwen4_dist(qwen4_model *m, float *logits, const sampler *s, const int *recent, int n_recent,
                int *ids, float *w, float *mass) {
-    int V = m->c.n_vocab;
-    if (s->rep_pen != 1.0f) {
+    if (!m || !logits || !ids || !w || !mass) return 0;
+    const int V = m->c.n_vocab;
+    if (V <= 0) { *mass = 0; return 0; }
+    if (n_recent > 0 && !recent) n_recent = 0;
+    /* Invalid numeric options must not turn a logit into NaN or leave the
+     * candidate heap empty.  Treat them as no penalty, as elsewhere in the
+     * engine invalid sampling options fall back to a safe distribution. */
+    const float rep_pen = isfinite(s->rep_pen) && s->rep_pen > 0.0f ? s->rep_pen : 1.0f;
+    if (rep_pen != 1.0f) {
         uint64_t *seen = (uint64_t *)calloc((size_t)V / 64 + 1, 8);
         if (!seen) abort();
         for (int i = 0; i < n_recent; i++) {
             int id = recent[i];
             if (id < 0 || id >= V || (seen[id >> 6] >> (id & 63) & 1)) continue;
             seen[id >> 6] |= 1ull << (id & 63);   /* once per distinct token */
-            if (logits[id] > 0) logits[id] /= s->rep_pen;
-            else logits[id] *= s->rep_pen;
+            if (logits[id] > 0) logits[id] /= rep_pen;
+            else logits[id] *= rep_pen;
         }
         free(seen);
     }
     int best = 0;
-    for (int i = 1; i < V; i++) if (logits[i] > logits[best]) best = i;
-    if (s->temp <= 0.0f) { ids[0] = best; w[0] = 1.0f; *mass = 1.0f; return 1; }
-    const float mx = logits[best], invt = 1.0f / s->temp;
+    for (int i = 1; i < V; i++)
+        if (isnan(logits[best]) || logits[i] > logits[best]) best = i;
+    const int greedy = s->temp <= 0.0f || !isfinite(s->temp);
+    if (greedy) { ids[0] = best; w[0] = 1.0f; *mass = 1.0f; return 1; }
+    const float mx = logits[best];
+    /* Infinite or all-NaN logits have no meaningful softmax.  A one-hot
+     * fallback is deterministic and, importantly, keeps sample() in bounds. */
+    if (!isfinite(mx)) { ids[0] = best; w[0] = 1.0f; *mass = 1.0f; return 1; }
+    const float invt = 1.0f / s->temp;
     /* more than 24 nats below the top: together < V * e^-24 = 1e-5 of the
      * top token's own weight, so they are dropped before the exp */
     const float cut = mx - 24.0f * s->temp;
@@ -10823,6 +10860,9 @@ int qwen4_dist(qwen4_model *m, float *logits, const sampler *s, const int *recen
         } else continue;
         w[i] = val; ids[i] = v;
     }
+    if (hs == 0 || !(sum > 0.0f) || !isfinite(sum)) {
+        ids[0] = best; w[0] = 1.0f; *mass = 1.0f; return 1;
+    }
     for (int i = 1; i < hs; i++) {   /* descending; ties by id */
         float tv = w[i]; int ti = ids[i], q = i;
         while (q > 0 && (w[q - 1] < tv || (w[q - 1] == tv && ids[q - 1] > ti))) { w[q] = w[q - 1]; ids[q] = ids[q - 1]; q--; }
@@ -10843,7 +10883,9 @@ int qwen4_sample(qwen4_model *m, float *logits, sampler *s, const int *recent, i
     static __thread float w[Q4_DIST_MAX];
     float cum;
     int last = qwen4_dist(m, logits, s, recent, n_recent, ids, w, &cum);
-    if (s->temp <= 0.0f) return ids[0];
+    if (last <= 0) return 0;
+    if (s->temp <= 0.0f || !isfinite(s->temp)) return ids[0];
+    if (!(cum > 0.0f) || !isfinite(cum)) return ids[0];
     float r = (float)((rng_next(&s->rng) >> 11) * (1.0 / 9007199254740992.0)) * cum;
     for (int i = 0; i < last; i++) {
         if (r < w[i]) return ids[i];

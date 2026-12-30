@@ -7,6 +7,9 @@
 #include "cpu_limit.h"
 #include "pool.h"
 #include "thermal.h"
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,21 +42,35 @@ typedef struct cpu_gov {
     cpu_limiter lim;
 } cpu_gov;
 
-/* Parse "--cpu-limit 50%" (sets *pct) or "--cpu-limit 4.37" (sets *cpus). Returns 0 ok. */
+/* Parse "--cpu-limit 50%" (sets *pct) or "--cpu-limit 4.37" (sets *cpus).
+ * The complete value must be numeric, finite, and positive; trailing junk is
+ * not silently ignored.  Returns 0 ok. */
 static inline int cpu_gov_parse_limit(const char *s, double *pct, double *cpus) {
-    if (!s || !*s) return -1;
+    if (!s || !pct || !cpus) return -1;
+    while (isspace((unsigned char)*s)) s++;
+    if (!*s) return -1;
     char *end = NULL;
+    errno = 0;
     double v = strtod(s, &end);
-    if (end == s || v <= 0.0) return -1;
-    while (*end == ' ') end++;
-    if (*end == '%') {
-        if (v > 100.0) v = 100.0;
-        *pct = v / 100.0;
-        *cpus = 0.0;
-        return 0;
+    if (end == s || errno == ERANGE || !isfinite(v) || v <= 0.0) return -1;
+    while (isspace((unsigned char)*end)) end++;
+    const int percent = *end == '%';
+    if (percent) {
+        end++;
+        while (isspace((unsigned char)*end)) end++;
     }
-    *cpus = v;
-    *pct = 0.0;
+    if (*end) return -1;
+    if (percent) {
+        if (v > 100.0) v = 100.0;
+        const double scaled = v / 100.0;
+        /* A positive percentage must not become zero after scaling. */
+        if (!(scaled > 0.0) || !isfinite(scaled)) return -1;
+        *pct = scaled;
+        *cpus = 0.0;
+    } else {
+        *cpus = v;
+        *pct = 0.0;
+    }
     return 0;
 }
 
@@ -83,9 +100,36 @@ static inline double cpu_gov_interp(double x, const double *xs, const double *ys
 }
 
 static inline double cpu_gov_round01(double v) {
+    if (!isfinite(v) || v <= 0.0) return 0.01;
+    /* Keep the subsequent thread-count conversion bounded even for a
+     * programmatically supplied extreme value. */
+    if (v >= (double)INT_MAX) return (double)INT_MAX;
     v = floor(v * 100.0 + 0.5) / 100.0;
     if (v < 0.01) v = 0.01;
     return v;
+}
+
+/* Round a target without letting cent rounding exceed a hard cap.  Very small
+ * positive caps are retained rather than being raised to the usual .01 floor. */
+static inline double cpu_gov_round_cap(double v, double cap) {
+    if (cap > 0.0 && v > cap) v = cap;
+    double r = cpu_gov_round01(v);
+    if (cap > 0.0 && r > cap) r = cap;
+    if (r < 0.01 && cap >= 0.01) r = 0.01;
+    if (cap > 0.0 && r > cap) r = cap;
+    return r;
+}
+
+/* Smallest explicit hard cap for this phase.  Keep the cap even when it is
+ * above the unrounded target: rounding can otherwise move above it. */
+static inline double cpu_gov_hard_cap(const cpu_gov *g, double base) {
+    double cap = g->limit_cpus > 0.0 ? g->limit_cpus : 0.0;
+    if (g->limit_pct > 0.0) {
+        double capped = base * g->limit_pct;
+        if (capped <= 0.0) capped = 0.000001; /* avoid underflow disabling the limiter */
+        if (cap == 0.0 || capped < cap) cap = capped;
+    }
+    return cap;
 }
 
 static inline void cpu_gov_pace_cb(void *ctx, int force) {
@@ -99,22 +143,26 @@ static inline void cpu_gov_init(cpu_gov *g, int max_nt, double req_t, double pre
                                 double thermal_target, int period_ms) {
     memset(g, 0, sizeof(*g));
     if (max_nt < 1) max_nt = 1;
+    if (max_nt > POOL_MAX_THREADS) max_nt = POOL_MAX_THREADS;
     g->max_nt = max_nt;
     g->mode = mode;
     g->style = style;
     g->period_ms = period_ms > 0 ? period_ms : 25;
-    g->prefill_t = prefill_t > 0.0 ? prefill_t : (req_t > 0.0 ? req_t : (double)max_nt);
-    g->decode_t = decode_t > 0.0 ? decode_t : (req_t > 0.0 ? req_t : (double)max_nt);
+    if (!isfinite(req_t) || req_t <= 0.0) req_t = (double)max_nt;
+    if (!isfinite(prefill_t) || prefill_t <= 0.0) prefill_t = req_t;
+    if (!isfinite(decode_t) || decode_t <= 0.0) decode_t = req_t;
+    g->prefill_t = prefill_t;
+    g->decode_t = decode_t;
     if (g->prefill_t < 0.01) g->prefill_t = 0.01;
     if (g->decode_t < 0.01) g->decode_t = 0.01;
     if (g->prefill_t > (double)max_nt) g->prefill_t = (double)max_nt;
     if (g->decode_t > (double)max_nt) g->decode_t = (double)max_nt;
-    g->limit_pct = (limit_pct > 0.0 && limit_pct < 1.0) ? limit_pct : 0.0;
-    g->limit_cpus = limit_cpus > 0.0 ? limit_cpus : 0.0;
-    g->dyn_min = dyn_min >= 0.01 ? dyn_min : (max_nt >= 2 ? 1.50 : 0.50);
-    g->dyn_max = (dyn_max >= 0.01 && dyn_max <= (double)max_nt) ? dyn_max : (double)max_nt;
+    g->limit_pct = (isfinite(limit_pct) && limit_pct > 0.0 && limit_pct < 1.0) ? limit_pct : 0.0;
+    g->limit_cpus = (isfinite(limit_cpus) && limit_cpus > 0.0) ? limit_cpus : 0.0;
+    g->dyn_min = (isfinite(dyn_min) && dyn_min >= 0.01) ? dyn_min : (max_nt >= 2 ? 1.50 : 0.50);
+    g->dyn_max = (isfinite(dyn_max) && dyn_max >= 0.01 && dyn_max <= (double)max_nt) ? dyn_max : (double)max_nt;
     if (g->dyn_min > g->dyn_max) g->dyn_min = g->dyn_max;
-    g->thermal_target = (thermal_target >= 0.30 && thermal_target <= 1.20) ? thermal_target : 0.85;
+    g->thermal_target = (isfinite(thermal_target) && thermal_target >= 0.30 && thermal_target <= 1.20) ? thermal_target : 0.85;
     g->active_nt = max_nt;
     g->cur_cpus = g->prefill_t;
     g->cur_min = 1e9;
@@ -146,6 +194,18 @@ static inline int cpu_gov_active_for(const cpu_gov *g, double target, int force_
     return nt;
 }
 
+/* THREADS normally rounds to an integer number of participants.  An explicit
+ * fractional cap still needs duty pacing, so round up when the initial count
+ * could not supply the requested CPU budget. */
+static inline int cpu_gov_cap_active_for(const cpu_gov *g, double target, int nt, int has_limit) {
+    if (g->style == CPU_STYLE_THREADS && has_limit && target > (double)nt + 1e-4) {
+        nt = (int)ceil(target - 1e-6);
+        if (nt < 1) nt = 1;
+        if (nt > g->max_nt) nt = g->max_nt;
+    }
+    return nt;
+}
+
 static inline void cpu_gov_compute(cpu_gov *g, int phase, int pos, int tl, float hr,
                                    double now_s, int *out_nt, double *out_target) {
     phase &= 1;
@@ -155,18 +215,17 @@ static inline void cpu_gov_compute(cpu_gov *g, int phase, int pos, int tl, float
 
     const double base = (phase == CPU_PHASE_PREFILL) ? g->prefill_t : g->decode_t;
     if (g->mode == CPU_GOV_STATIC) {
-        double target = cpu_gov_round01(base);
-        int full_burst = 0;
-        if (g->limit_cpus > 0.0 && g->limit_cpus < target) {
-            target = cpu_gov_round01(g->limit_cpus);
-            full_burst = 1;
-        } else if (g->limit_pct > 0.0) {
-            target = cpu_gov_round01(base * g->limit_pct);
-            full_burst = 1;
-        }
+        const double uncapped = cpu_gov_round01(base);
+        const double hard_cap = cpu_gov_hard_cap(g, base);
+        double target = hard_cap > 0.0 ? cpu_gov_round_cap(uncapped, hard_cap) : uncapped;
+        const int binding_limit = hard_cap > 0.0 && target < uncapped;
+        const int full_burst = binding_limit && g->style != CPU_STYLE_THREADS;
         if (target > (double)g->max_nt) target = (double)g->max_nt;
         int nt = cpu_gov_active_for(g, target, full_burst);
-        double lim_t = (g->style != CPU_STYLE_THREADS && target < (double)nt - 1e-4) ? target : 0.0;
+        nt = cpu_gov_cap_active_for(g, target, nt, binding_limit);
+        /* An explicit binding cap remains a duty cap in THREADS style too:
+         * selecting fewer threads alone does not implement a fractional budget. */
+        double lim_t = (binding_limit || (g->style != CPU_STYLE_THREADS && target < (double)nt - 1e-4)) ? target : 0.0;
         g->cur_cpus = target;
         if (target < g->cur_min) g->cur_min = target;
         if (target > g->cur_max) g->cur_max = target;
@@ -175,11 +234,22 @@ static inline void cpu_gov_compute(cpu_gov *g, int phase, int pos, int tl, float
         return;
     }
 
-    /* Dynamic continuous fractional modes (.01..max_nt): temperature + phase + context length */
+    /* Dynamic continuous fractional modes (.01..max_nt): temperature + phase + context length.
+     * Establish the dynamic floor first, then apply hard caps: a configured
+     * cap is an upper bound, not a request that can be undone by dyn_min. */
     double phase_cap = base < g->dyn_max ? base : g->dyn_max;
-    if (g->limit_cpus > 0.0 && g->limit_cpus < phase_cap) phase_cap = g->limit_cpus;
-    if (g->limit_pct > 0.0) phase_cap *= g->limit_pct;
+    /* A percentage is relative to the dynamic phase cap (the phase request
+     * limited by dyn_max), not to the later thermal-adjusted target.  Keep
+     * that denominator stable while applying the cap after the floor. */
+    const double pct_base = phase_cap;
     if (phase_cap < g->dyn_min) phase_cap = g->dyn_min;
+    const double uncapped_phase_cap = phase_cap;
+    const double hard_cap = cpu_gov_hard_cap(g, pct_base);
+    if (hard_cap > 0.0 && phase_cap > hard_cap) phase_cap = hard_cap;
+    /* strtod accepts values whose product underflows to zero.  Keep the
+     * limiter representable rather than accidentally turning it off. */
+    if (phase_cap <= 0.0) phase_cap = 0.000001;
+    const int reduced_by_limit = hard_cap > 0.0 && phase_cap < uncapped_phase_cap;
 
     /* Continuous effective headroom: prefer live ADPF headroom, fall back to coarse thermal level */
     const int ti = tl < 0 ? 0 : tl > 3 ? 3 : tl;
@@ -249,17 +319,24 @@ static inline void cpu_gov_compute(cpu_gov *g, int phase, int pos, int tl, float
         }
     }
 
-    want = cpu_gov_round01(want);
+    want = hard_cap > 0.0 ? cpu_gov_round_cap(want, hard_cap) : cpu_gov_round01(want);
+    if (want > phase_cap) want = phase_cap;
     if (want > (double)g->max_nt) want = (double)g->max_nt;
-    if (want < g->dyn_min) want = cpu_gov_round01(g->dyn_min);
+    /* Rounding and the dynamic floor must not move the result outside the
+     * hard cap.  If the cap is below dyn_min, the cap wins. */
+    const double floor = g->dyn_min < phase_cap ? g->dyn_min : phase_cap;
+    if (want < floor) want = floor;
+    if (hard_cap > 0.0 && want > hard_cap) want = hard_cap;
+    if (want > phase_cap) want = phase_cap;
 
     g->cur_cpus = want;
     if (want < g->cur_min) g->cur_min = want;
     if (want > g->cur_max) g->cur_max = want;
 
-    const int full_burst = (g->limit_pct > 0.0 || g->limit_cpus > 0.0);
-    const int nt = cpu_gov_active_for(g, want, full_burst);
-    const double lim_t = (g->style != CPU_STYLE_THREADS && want < (double)nt - 1e-4) ? want : 0.0;
+    const int full_burst = reduced_by_limit && g->style != CPU_STYLE_THREADS;
+    int nt = cpu_gov_active_for(g, want, full_burst);
+    nt = cpu_gov_cap_active_for(g, want, nt, reduced_by_limit);
+    const double lim_t = (reduced_by_limit || (g->style != CPU_STYLE_THREADS && want < (double)nt - 1e-4)) ? want : 0.0;
     *out_nt = nt;
     *out_target = lim_t;
 }

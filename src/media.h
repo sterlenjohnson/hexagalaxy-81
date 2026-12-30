@@ -20,7 +20,8 @@ int media_can_see(void);
 /* 0 when the encoded pictures fit a model with this embedding size */
 int media_check(int n_embd);
 const float *media_row(int k);
-/* place of row k in its picture: index from the picture's first row, and the picture's size */
+/* place of row k in its picture/sound: index from its first row, and its size */
 int media_place(int k, int *w, int *h);
+int media_is_picture(int k);        /* distinguish a one-row picture from sound */
 int media_largest(void);            /* rows of the largest picture */
 size_t media_base64(const char *s, size_t n, unsigned char **out);

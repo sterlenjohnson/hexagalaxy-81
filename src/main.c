@@ -4,6 +4,8 @@
 #include "gemma.h"
 #include "media.h"
 #include <glob.h>
+#include <ctype.h>
+#include <errno.h>
 #include "model.h"
 #include "qmat.h"
 #include "qwen4.h"
@@ -52,15 +54,59 @@ static double rss_mb(void) {
 static char *read_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { perror(path); return NULL; }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { perror(path); fclose(f); return NULL; }
     long n = ftell(f);
+    if (n < 0 || n > (256L << 20)) { fprintf(stderr, "%s: unreadable or too large\n", path); fclose(f); return NULL; }
     fseek(f, 0, SEEK_SET);
     char *buf = (char *)malloc((size_t)n + 1);
     if (!buf) { fclose(f); return NULL; }
-    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(buf); return NULL; }
+    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(buf); return NULL; }
     buf[n] = 0;
     fclose(f);
     return buf;
+}
+
+static int parse_double_value(const char *s, double *out) {
+    if (!s || !out) return -1;
+    char *end = NULL;
+    errno = 0;
+    const double v = strtod(s, &end);
+    if (end == s || errno == ERANGE || !isfinite(v)) return -1;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end) return -1;
+    *out = v;
+    return 0;
+}
+static int option_double(const char *name, const char *value, double *out) {
+    if (parse_double_value(value, out) == 0) return 0;
+    fprintf(stderr, "invalid %s: %s\n", name, value ? value : "");
+    return -1;
+}
+static int option_float(const char *name, const char *value, float *out) {
+    double v;
+    if (parse_double_value(value, &v) != 0) {
+        fprintf(stderr, "invalid %s: %s\n", name, value ? value : "");
+        return -1;
+    }
+    const float f = (float)v;
+    /* Do not let a finite double become infinity (or a positive value become
+     * zero) when the sampler stores it as a float. */
+    if (!isfinite(f) || (v != 0.0 && f == 0.0)) {
+        fprintf(stderr, "invalid %s: %s\n", name, value ? value : "");
+        return -1;
+    }
+    *out = f;
+    return 0;
+}
+/* 1 = set and valid, 0 = unset, -1 = invalid (the destination is unchanged). */
+static int env_double(const char *name, double *out) {
+    const char *v = getenv(name);
+    if (!v || !*v) return 0;
+    if (parse_double_value(v, out) != 0) {
+        fprintf(stderr, "invalid %s: %s; using default\n", name, v);
+        return -1;
+    }
+    return 1;
 }
 
 typedef struct {
@@ -711,11 +757,12 @@ static void guess_time(guess_ctl *g, int ng, int nd, double dr, double ver, int 
 /* bytes on disk: the file, or every part of NAME-00001-of-0000N.gguf, plus a second file */
 static int64_t model_files_bytes(const char *path, const char *extra) {
     struct stat sb; int64_t t = 0; int n = 1;
-    const char *p = path ? strstr(path, "-00001-of-") : NULL;
+    const size_t plen = path ? strlen(path) : 0;
+    const char *p = (path && plen < 4096) ? strstr(path, "-00001-of-") : NULL;
     if (p) n = atoi(p + 10);
-    for (int i = 1; path && i <= n && i <= 999; i++) {
-        char f[4096]; snprintf(f, sizeof f, "%s", path);
-        if (p) { char d[8]; snprintf(d, sizeof d, "%05d", i); memcpy(f + (p - path) + 1, d, 5); }
+    for (int i = 1; path && plen < 4096 && i <= n && i <= 999; i++) {
+        char f[4096]; memcpy(f, path, plen + 1);
+        if (p && (size_t)(p - path) + 6 <= plen) { char d[8]; snprintf(d, sizeof d, "%05d", i); memcpy(f + (p - path) + 1, d, 5); }
         if (stat(f, &sb) == 0) t += sb.st_size;
     }
     if (extra && stat(extra, &sb) == 0) t += sb.st_size;
@@ -1574,15 +1621,18 @@ int main(int argc, char **argv) {
     o.cpu_period_ms = 25; o.thermal_target = 0.85;
     {
         const char *v;
-        if ((v = getenv("FOLD8_PREFILL_T")) && *v) o.prefill_t = atof(v);
-        if ((v = getenv("FOLD8_DECODE_T")) && *v) o.decode_t = atof(v);
-        if ((v = getenv("FOLD8_CPU_LIMIT")) && *v) cpu_gov_parse_limit(v, &o.cpu_limit_pct, &o.cpu_limit_cpus);
+        (void)env_double("FOLD8_PREFILL_T", &o.prefill_t);
+        (void)env_double("FOLD8_DECODE_T", &o.decode_t);
+        if ((v = getenv("FOLD8_CPU_LIMIT")) && *v &&
+            cpu_gov_parse_limit(v, &o.cpu_limit_pct, &o.cpu_limit_cpus) != 0)
+            fprintf(stderr, "invalid FOLD8_CPU_LIMIT: %s; using default\n", v);
         if ((v = getenv("FOLD8_CPU_PERIOD_MS")) && *v) o.cpu_period_ms = atoi(v);
         if ((v = getenv("FOLD8_CPU_DYN")) && *v) o.cpu_dyn_mode = cpu_gov_parse_mode(v);
         if ((v = getenv("FOLD8_CPU_DYN_STYLE")) && *v) o.cpu_dyn_style = cpu_gov_parse_style(v);
-        if ((v = getenv("FOLD8_CPU_DYN_MIN")) && *v) o.cpu_dyn_min = atof(v);
-        if ((v = getenv("FOLD8_CPU_DYN_MAX")) && *v) o.cpu_dyn_max = atof(v);
-        if ((v = getenv("FOLD8_THERMAL_TARGET")) && *v) { o.thermal_target = atof(v); if (!o.cpu_dyn_mode) o.cpu_dyn_mode = CPU_GOV_COOL; }
+        (void)env_double("FOLD8_CPU_DYN_MIN", &o.cpu_dyn_min);
+        (void)env_double("FOLD8_CPU_DYN_MAX", &o.cpu_dyn_max);
+        if (env_double("FOLD8_THERMAL_TARGET", &o.thermal_target) > 0 && !o.cpu_dyn_mode)
+            o.cpu_dyn_mode = CPU_GOV_COOL;
     }
 
     for (int i = 1; i < argc; i++) {
@@ -1593,8 +1643,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--prompt-file")) o.prompt_file = NEXT();
         else if (!strcmp(a, "--system")) o.system = NEXT();
         else if (!strcmp(a, "--engram")) o.engram = NEXT();
-        else if (!strcmp(a, "--image")) { const char *f = NEXT(); if (o.n_image < 16) o.image[o.n_image++] = f; }
-        else if (!strcmp(a, "--audio")) { const char *f = NEXT(); if (o.n_audio < 16) o.audio[o.n_audio++] = f; }
+        else if (!strcmp(a, "--image")) { const char *f = NEXT(); if (o.n_image >= 16) { fprintf(stderr, "too many --image options (maximum 16)\n"); return 1; } o.image[o.n_image++] = f; }
+        else if (!strcmp(a, "--audio")) { const char *f = NEXT(); if (o.n_audio >= 16) { fprintf(stderr, "too many --audio options (maximum 16)\n"); return 1; } o.audio[o.n_audio++] = f; }
         else if (!strcmp(a, "--image-tokens")) o.media.picture_tokens = atoi(NEXT());
         else if (!strcmp(a, "--mmproj")) o.media.mmproj = NEXT();
         else if (!strcmp(a, "--whisper")) o.media.whisper = NEXT();
@@ -1614,23 +1664,26 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--kv-type")) o.kv_type = NEXT();
         else if (!strcmp(a, "--model-name")) o.model_name = NEXT();
         else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o.ctx = atoi(NEXT());
-        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o.threads_f = atof(NEXT()); if (o.threads_f < 0.01) o.threads_f = 0.01; }
-        else if (!strcmp(a, "--prefill-t")) o.prefill_t = atof(NEXT());
-        else if (!strcmp(a, "--decode-t")) o.decode_t = atof(NEXT());
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { if (option_double(a, NEXT(), &o.threads_f) != 0) return 1; if (o.threads_f < 0.01) o.threads_f = 0.01; }
+        else if (!strcmp(a, "--prefill-t")) { if (option_double(a, NEXT(), &o.prefill_t) != 0) return 1; }
+        else if (!strcmp(a, "--decode-t")) { if (option_double(a, NEXT(), &o.decode_t) != 0) return 1; }
         else if (!strcmp(a, "--cpu-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.cpu_limit_pct, &o.cpu_limit_cpus) != 0) { fprintf(stderr, "invalid --cpu-limit\n"); return 1; } }
         else if (!strcmp(a, "--cpu-period")) o.cpu_period_ms = atoi(NEXT());
         else if (!strcmp(a, "--cpu-dyn")) o.cpu_dyn_mode = CPU_GOV_BALANCED;
         else if (!strncmp(a, "--cpu-dyn=", 10)) o.cpu_dyn_mode = cpu_gov_parse_mode(a + 10);
         else if (!strcmp(a, "--cpu-dyn-mode")) o.cpu_dyn_mode = cpu_gov_parse_mode(NEXT());
         else if (!strcmp(a, "--cpu-dyn-style")) o.cpu_dyn_style = cpu_gov_parse_style(NEXT());
-        else if (!strcmp(a, "--cpu-dyn-min")) o.cpu_dyn_min = atof(NEXT());
-        else if (!strcmp(a, "--cpu-dyn-max")) o.cpu_dyn_max = atof(NEXT());
-        else if (!strcmp(a, "--thermal-target")) { o.thermal_target = atof(NEXT()); if (!o.cpu_dyn_mode) o.cpu_dyn_mode = CPU_GOV_COOL; }
+        else if (!strcmp(a, "--cpu-dyn-min")) { if (option_double(a, NEXT(), &o.cpu_dyn_min) != 0) return 1; }
+        else if (!strcmp(a, "--cpu-dyn-max")) { if (option_double(a, NEXT(), &o.cpu_dyn_max) != 0) return 1; }
+        else if (!strcmp(a, "--thermal-target")) { if (option_double(a, NEXT(), &o.thermal_target) != 0) return 1; if (!o.cpu_dyn_mode) o.cpu_dyn_mode = CPU_GOV_COOL; }
         else if (!strcmp(a, "-b") || !strcmp(a, "--batch")) o.batch = atoi(NEXT());
-        else if (!strcmp(a, "--temp")) o.temp = (float)atof(NEXT());
+        else if (!strcmp(a, "--temp")) { if (option_float(a, NEXT(), &o.temp) != 0) return 1; }
         else if (!strcmp(a, "--top-k")) o.top_k = atoi(NEXT());
-        else if (!strcmp(a, "--top-p")) o.top_p = (float)atof(NEXT());
-        else if (!strcmp(a, "--rep-pen")) o.rep_pen = (float)atof(NEXT());
+        else if (!strcmp(a, "--top-p")) { if (option_float(a, NEXT(), &o.top_p) != 0) return 1; }
+        else if (!strcmp(a, "--rep-pen")) {
+            if (option_float(a, NEXT(), &o.rep_pen) != 0) return 1;
+            if (o.rep_pen <= 0.0f) { fprintf(stderr, "invalid --rep-pen: must be positive\n"); return 1; }
+        }
         else if (!strcmp(a, "--seed")) o.seed = strtoull(NEXT(), NULL, 10);
         else if (!strcmp(a, "--bench-pp")) o.bench_pp = atoi(NEXT());
         else if (!strcmp(a, "--bench-tg")) o.bench_tg = atoi(NEXT());
@@ -1656,10 +1709,14 @@ int main(int argc, char **argv) {
     if (o.ctx < 16) o.ctx = 16;
     if (o.batch < 1) o.batch = 1;
     {
-        double mt = o.threads_f;
-        if (o.prefill_t > mt) mt = o.prefill_t;
-        if (o.decode_t > mt) mt = o.decode_t;
-        if (o.cpu_dyn_max > mt) mt = o.cpu_dyn_max;
+        double mt = isfinite(o.threads_f) ? o.threads_f : (double)default_threads();
+        if (isfinite(o.prefill_t) && o.prefill_t > mt) mt = o.prefill_t;
+        if (isfinite(o.decode_t) && o.decode_t > mt) mt = o.decode_t;
+        if (isfinite(o.cpu_dyn_max) && o.cpu_dyn_max > mt) mt = o.cpu_dyn_max;
+        if (!isfinite(mt) || mt < 0.01) mt = 0.01;
+        /* Model workspaces use the requested count even though pool_create()
+         * caps its allocation.  Keep both sides at the same hard bound. */
+        if (mt > (double)POOL_MAX_THREADS) mt = POOL_MAX_THREADS;
         o.threads = (int)ceil(mt - 1e-6);
         if (o.threads < 1) o.threads = 1;
     }

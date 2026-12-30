@@ -190,17 +190,23 @@ static int elf_needed(const char *path, char names[][256], int max, int *count) 
     fclose(f);
 
     int rc = -1;
+    const size_t fsz = (size_t)sz;
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)d;
-    if ((size_t)sz < sizeof(*eh) || memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+    if (fsz < sizeof(*eh) || memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
         eh->e_ident[EI_CLASS] != ELFCLASS64)
+        goto out;
+    if (eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phoff > fsz ||
+        (size_t)eh->e_phnum > (fsz - (size_t)eh->e_phoff) / sizeof(Elf64_Phdr))
         goto out;
     const Elf64_Phdr *ph = (const Elf64_Phdr *)(d + eh->e_phoff);
     const Elf64_Dyn *dyn = NULL;
     size_t dyn_count = 0;
     for (unsigned i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type == PT_DYNAMIC) {
+            if (ph[i].p_offset > fsz || ph[i].p_filesz > fsz - (size_t)ph[i].p_offset)
+                goto out;
             dyn = (const Elf64_Dyn *)(d + ph[i].p_offset);
-            dyn_count = ph[i].p_filesz / sizeof(Elf64_Dyn);
+            dyn_count = (size_t)ph[i].p_filesz / sizeof(Elf64_Dyn);
         }
     }
     if (!dyn) goto out;
@@ -209,17 +215,31 @@ static int elf_needed(const char *path, char names[][256], int max, int *count) 
         if (dyn[i].d_tag == DT_STRTAB) strtab = dyn[i].d_un.d_ptr;
     if (!strtab) goto out;
     const char *str = NULL;
+    size_t str_max = 0;
     for (unsigned i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type == PT_LOAD && strtab >= ph[i].p_vaddr &&
-            strtab < ph[i].p_vaddr + ph[i].p_memsz) {
-            str = (const char *)(d + (strtab - ph[i].p_vaddr) + ph[i].p_offset);
+            ph[i].p_filesz >= (strtab - ph[i].p_vaddr) &&
+            ph[i].p_offset <= fsz &&
+            ph[i].p_filesz <= fsz - (size_t)ph[i].p_offset) {
+            size_t off = (size_t)(strtab - ph[i].p_vaddr) + (size_t)ph[i].p_offset;
+            if (off < fsz) {
+                str = (const char *)(d + off);
+                str_max = fsz - off;
+            }
             break;
         }
     }
     if (!str) goto out;
     for (size_t i = 0; i < dyn_count && *count < max; i++) {
         if (dyn[i].d_tag != DT_NEEDED) continue;
-        snprintf(names[*count], 256, "%s", str + dyn[i].d_un.d_val);
+        if (dyn[i].d_un.d_val >= str_max) continue;
+        const char *s = str + dyn[i].d_un.d_val;
+        const size_t rem = str_max - (size_t)dyn[i].d_un.d_val;
+        const char *nul = (const char *)memchr(s, '\0', rem < 255 ? rem : 255);
+        if (!nul) continue;
+        size_t slen = (size_t)(nul - s);
+        if (slen == 0 || memchr(s, '/', slen) || strstr(s, "..")) continue;
+        memcpy(names[*count], s, slen + 1);
         (*count)++;
     }
     rc = 0;
@@ -242,8 +262,9 @@ static int find_in(const char *const *dirs, size_t n, const char *name,
     return -1;
 }
 
-static void collect_deps(const char *path, const char *dir,
-                         char seen[][256], int *nseen) {
+static void collect_deps_depth(const char *path, const char *dir,
+                               char seen[][256], int *nseen, int depth) {
+    if (depth > 32 || *nseen >= 256) return;
     char names[64][256];
     int n = 0;
     if (elf_needed(path, names, 64, &n) != 0) return;
@@ -255,12 +276,13 @@ static void collect_deps(const char *path, const char *dir,
         for (int j = 0; j < *nseen; j++)
             if (strcmp(seen[j], name) == 0) dup = 1;
         if (dup) continue;
-        if (*nseen < 256) snprintf(seen[(*nseen)++], 256, "%s", name);
+        if (*nseen >= 256) break;
+        snprintf(seen[(*nseen)++], 256, "%s", name);
 
         char dst[512];
         snprintf(dst, sizeof(dst), "%s/%s", dir, name);
         if (file_exists(dst)) {
-            collect_deps(dst, dir, seen, nseen);
+            collect_deps_depth(dst, dir, seen, nseen, depth + 1);
             continue;
         }
         char sys[512];
@@ -276,8 +298,12 @@ static void collect_deps(const char *path, const char *dir,
             fprintf(stderr, "vk: cannot copy %s: %s\n", src, strerror(errno));
             continue;
         }
-        collect_deps(dst, dir, seen, nseen);
+        collect_deps_depth(dst, dir, seen, nseen, depth + 1);
     }
+}
+static void collect_deps(const char *path, const char *dir,
+                         char seen[][256], int *nseen) {
+    collect_deps_depth(path, dir, seen, nseen, 0);
 }
 
 /* Preload copied vendor libraries so the ICD's DT_NEEDED entries resolve

@@ -1,5 +1,9 @@
 #pragma once
 #include <stdint.h>
+
+/* The worker arrays and diagnostic arrays are sized for at most 32 threads. */
+enum { POOL_MAX_THREADS = 32 };
+
 /* Parallel-for callback: process items [0, n) split statically across nt participants.
  * Usually each participant handles [n*tid/nt, n*(tid+1)/nt). */
 typedef void (*pool_fn)(void *arg, int tid, int nt, int n);

@@ -38,7 +38,8 @@
  * mutates the cache.
  *
  * Returned expert_weights pointers stay valid until that entry is evicted or
- * replaced, or the cache is freed.  The cache is not thread-safe.
+ * replaced, or the cache is freed.  Hash-table growth does not invalidate them.
+ * The cache is not thread-safe.
  *
  * Engine integration (later, not done here): on each MoE routing decision call
  * expert_cache_lookup() before running an expert's matvecs, expert_cache_touch()
@@ -147,7 +148,8 @@ void expert_cache_stats_get(const expert_cache *c, expert_cache_stats *out);
  * expert_cache_pin()/unpin() are engine-managed lifetime guards around
  * a served entry's blob (hit path or committed zero-copy path): the
  * pointer stays valid across reserve()s of OTHER keys (whose eviction
- * scan skips pinned entries), covering the serve->compute window. */
+ * scan skips pinned entries), covering the serve->compute window.  A pinned
+ * or in-flight entry cannot be replaced until it is unpinned/committed. */
 typedef struct {
     void *base;   /* 4K-aligned pread destination */
     size_t pad;   /* off & 4095: slice data starts at base + pad */
@@ -175,7 +177,9 @@ void expert_cache_demote(expert_cache *c, int layer, int expert);
 /* Lower the byte budget to new_budget (if smaller), evict cold unpinned
  * entries down to the new budget, free pooled heap blobs, and madvise
  * (MADV_DONTNEED) unused anonymous arena pages back to the OS (skipped for
- * provider-backed/dma-buf arenas).  Returns bytes released to the OS. */
+ * provider-backed/dma-buf arenas).  If pinned or in-flight entries alone exceed
+ * new_budget, the shrink is refused and the old budget is left unchanged.
+ * Returns bytes released to the OS. */
 size_t expert_cache_shrink(expert_cache *c, size_t new_budget);
 /* debug: one-line summary of resident entries to stderr */
 void expert_cache_debug_dump(const expert_cache *c, const char *tag);

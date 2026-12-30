@@ -17,20 +17,31 @@ static void sb_append_media(sb_t *s, const char *b64, int sound) {
     if (b64 && *b64 && (c || !strstr(b64, "://"))) { size_t n = media_base64(b64, strlen(b64), &d); if (n) t = sound ? media_sound("recording", d, n) : media_picture("picture", d, n); }
     sb_append(s, t ? t : sound ? "[a sound recording that could not be read]\n" : "[a picture that could not be read]\n"); free(t); free(d);
 }
+static void sb_append_user_text(sb_t *s, const char *p, size_t n) {
+    /* Strip in-band media sentinel control bytes (0x01/0x02) from untrusted user text. */
+    size_t start = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == '\x01' || p[i] == '\x02') {
+            if (i > start) sb_append_mem(s, p + start, i - start);
+            start = i + 1;
+        }
+    }
+    if (n > start) sb_append_mem(s, p + start, n - start);
+}
 static void sb_append_content_val(sb_t *s, const jval_t *c) {
     if (!c) return;
     if (c->type == J_STR) {
-        sb_append_mem(s, c->str, c->slen);
+        sb_append_user_text(s, c->str, c->slen);
     } else if (c->type == J_ARR) {
         for (size_t i = 0; i < c->count; i++) {
             const jval_t *it = c->items[i];
             if (!it) continue;
-            if (it->type == J_STR) sb_append_mem(s, it->str, it->slen);
+            if (it->type == J_STR) sb_append_user_text(s, it->str, it->slen);
             else if (it->type == J_OBJ) {
                 const char *tp = j_str(it, "type", "");
                 if (strcmp(tp, "text") == 0) {
-                    const char *tx = j_str(it, "text", "");
-                    sb_append(s, tx);
+                    const jval_t *tx = j_get(it, "text");
+                    if (tx && tx->type == J_STR) sb_append_user_text(s, tx->str, tx->slen);
                 } else if (strcmp(tp, "tool_result") == 0) {
                     const jval_t *rc = j_get(it, "content");
                     sb_append_content_val(s, rc);
@@ -136,22 +147,10 @@ static char *trim_dup(const char *p, size_t n) {
 }
 static int is_valid_json_value(const char *s, size_t n) {
     if (n == 0) return 0;
-    char c = s[0];
-    if (c == '{' || c == '[' || c == '"') {
-        jval_t *v = j_parse(s, n);
-        if (!v) return 0;
-        j_free(v);
-        return 1;
-    }
-    if ((n == 4 && memcmp(s, "true", 4) == 0) ||
-        (n == 5 && memcmp(s, "false", 5) == 0) ||
-        (n == 4 && memcmp(s, "null", 4) == 0)) return 1;
-    if (c == '-' || (c >= '0' && c <= '9')) {
-        char *ep = NULL;
-        (void)strtod(s, &ep);
-        if (ep == s + n) return 1;
-    }
-    return 0;
+    jval_t *v = j_parse(s, n);
+    if (!v) return 0;
+    j_free(v);
+    return 1;
 }
 
 /* JSON as the templates write it: Python's json.dumps, with ", " and ": " unless `tight` */
@@ -541,13 +540,20 @@ int chat_piece(chat_fmt *f, int id, char *out, int cap) {
     const int n = tok_decode((tokenizer *)f->tok, id, out, cap);
     if (f->mode != M_HEAD) return n;
     if (f->kind == CHAT_INKLING) return 0;
+    if (n <= 0) return 0;
     const char *nl = memchr(out, '\n', (size_t)n); if (!nl) return 0;
-    char rest[512]; const int k = (int)(out + n - nl - 1); memcpy(rest, nl + 1, (size_t)k); f->mode = M_TEXT;
-    memcpy(out, "<think>", 7); memcpy(out + 7, rest, (size_t)k); return 7 + k;
+    f->mode = M_TEXT;
+    if (cap < 7) return 0;
+    int k = (int)(out + n - nl - 1);
+    if (k > cap - 7) k = cap - 7;
+    if (k > 0) memmove(out + 7, nl + 1, (size_t)k);
+    memcpy(out, "<think>", 7);
+    return 7 + k;
 }
 
 /* the arguments of a Gemma call as JSON; NULL when they do not parse */
-static const char *gem_json(const char *p, const char *e, sb_t *o) {
+static const char *gem_json_depth(const char *p, const char *e, sb_t *o, int depth) {
+    if (depth > 64) return NULL;
 #define WS() while (p < e && (*p == ' ' || *p == '\n' || *p == '\t')) p++
     WS(); if (p >= e) return NULL;
     const size_t q = sizeof GQ - 1;
@@ -557,11 +563,11 @@ static const char *gem_json(const char *p, const char *e, sb_t *o) {
         for (int n = 0; p < e && *p != close; n++) {
             if (n) { if (*p++ != ',') return NULL; sb_append_char(o, ','); WS(); }
             if (close == '}') {
-                if ((size_t)(e - p) >= q && !memcmp(p, GQ, q)) { if (!(p = gem_json(p, e, o))) return NULL; WS(); if (p >= e || *p++ != ':') return NULL; }
+                if ((size_t)(e - p) >= q && !memcmp(p, GQ, q)) { if (!(p = gem_json_depth(p, e, o, depth + 1))) return NULL; WS(); if (p >= e || *p++ != ':') return NULL; }
                 else { const char *c = memchr(p, ':', (size_t)(e - p)); if (!c) return NULL; char *k = trim_dup(p, (size_t)(c - p)); sb_json_cstr(o, k); free(k); p = c + 1; }
                 sb_append_char(o, ':');
             }
-            if (!(p = gem_json(p, e, o))) return NULL;
+            if (!(p = gem_json_depth(p, e, o, depth + 1))) return NULL;
             WS();
         }
         if (p >= e) return NULL;
@@ -571,6 +577,9 @@ static const char *gem_json(const char *p, const char *e, sb_t *o) {
     char *v = trim_dup(p, (size_t)(z - p)); if (is_valid_json_value(v, strlen(v))) sb_append(o, v); else sb_json_cstr(o, v);
     free(v); return z;
 #undef WS
+}
+static const char *gem_json(const char *p, const char *e, sb_t *o) {
+    return gem_json_depth(p, e, o, 0);
 }
 
 /* ---------- parsed tool calls & thinking split ---------- */
@@ -667,8 +676,12 @@ static void parse_tool_calls_from_text(const char *src, size_t len, parsed_out_t
                 const jval_t *jargs = j_get(jv, "arguments"); if (!jargs) jargs = j_get(jv, "args");
                 if (jname && *jname) {
                     sb_t args; sb_init(&args);
-                    if (jargs && jargs->type == J_STR) sb_append_mem(&args, jargs->str, jargs->slen);
-                    else if (jargs) sb_jval_dump(&args, jargs);
+                    if (jargs && jargs->type == J_STR) {
+                        jval_t *parsed = j_parse(jargs->str, jargs->slen);
+                        if (parsed && parsed->type == J_OBJ) sb_jval_dump(&args, parsed);
+                        else sb_append(&args, "{}");
+                        j_free(parsed);
+                    } else if (jargs) sb_jval_dump(&args, jargs);
                     else sb_append(&args, "{}");
                     add_call(po, strdup(jname), args.data);
                 }

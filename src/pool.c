@@ -35,15 +35,20 @@ struct pool {
     int run_nt;                   /* active participants for the in-flight pool_run */
     pthread_t *th;                /* nt-1 workers */
     worker_arg *wa;               /* tids 0 .. nt-2; caller uses active_nt-1 */
-    atomic_int ndone;
-    atomic_int shutdown;
     int futex_mode;               /* FOLD8_POOL_FUTEX=1 */
+    int wfe_mode;                 /* FOLD8_POOL_WFE=1 */
+    int spin_lim;                 /* FOLD8_POOL_SPIN */
+    uint64_t spin_tks;            /* FOLD8_POOL_SPIN_US in cntvct ticks */
     int diag;                     /* FOLD8_POOL_DIAG=1: getcpu at task boundaries */
     int n;
     pool_fn fn;
     void *arg;
     void (*pace_fn)(void *ctx, int force);
     void *pace_ctx;
+    /* Separate cache line for contended completion/shutdown atomics to prevent
+     * false sharing with read-only dispatch metadata (fn, arg, n, run_nt). */
+    __attribute__((aligned(64))) atomic_int ndone;
+    atomic_int shutdown;
     /* Regime diagnostics (step-3 slow-regime mystery): per-participant last
      * observed CPU + migration count, sampled at each task boundary. */
     int dbg_cpu[32];
@@ -61,30 +66,22 @@ static inline void cpu_relax(void) {
  * event stream fires. Same wake latency as a load spin, far less power -
  * the profile had pool spin at 15% of decode cycles under a thermal cap.
  * The bound is wall time (cntvct_el0) since one wfe may last up to ~100 us. */
-static int pool_wfe_on(void) {
-    static int v = -1;
-    if (v < 0) {
-        const char *s = getenv("FOLD8_POOL_WFE");
-        v = s ? strcmp(s, "0") != 0 : 1;
-    }
-    return v;
+static int pool_wfe_env(void) {
+    const char *s = getenv("FOLD8_POOL_WFE");
+    return s ? strcmp(s, "0") != 0 : 1;
 }
 static inline uint64_t cnt_now(void) {
     uint64_t v;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v) :: "memory");
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
-static uint64_t spin_ticks(void) {
-    static uint64_t t = 0;
-    if (!t) {
-        uint64_t f;
-        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-        const char *s = getenv("FOLD8_POOL_SPIN_US");
-        uint64_t us = s && *s ? strtoull(s, NULL, 10) : 150;
-        t = f * us / 1000000u;
-        if (!t) t = 1;
-    }
-    return t;
+static uint64_t spin_ticks_env(void) {
+    uint64_t f;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    const char *s = getenv("FOLD8_POOL_SPIN_US");
+    uint64_t us = s && *s ? strtoull(s, NULL, 10) : 150;
+    uint64_t t = f * us / 1000000u;
+    return t ? t : 1;
 }
 /* returns the value seen; parks on wfe only while it still equals old */
 static inline int wfe_wait_ne(atomic_int *a, int old) {
@@ -150,7 +147,7 @@ static int pin_cpu_for(int tid) {
     return -1;
 }
 static void pin_self(int cpu) {
-    if (cpu < 0) return;
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return;
     cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpu, &set);
     (void) sched_setaffinity(0, sizeof(set), &set);
 }
@@ -159,27 +156,24 @@ static void *worker(void *a) {
     worker_arg *w = (worker_arg *)a;
     pool_t *p = w->p;
     const int tid = w->tid;
+    const int wfe = p->wfe_mode;
+    const int spin_lim = p->spin_lim;
+    const uint64_t spin_tks = p->spin_tks;
     pin_self(pin_cpu_for(tid));
     int mygen = 0;
     for (;;) {
         int g;
         if (p->futex_mode) {
             int spins = 0;
-            static int spin_lim = -1;
-            if (spin_lim < 0) {
-                const char *sl = getenv("FOLD8_POOL_SPIN");
-                spin_lim = sl && *sl ? atoi(sl) : POOL_SPIN_LIMIT;
-            }
-            const int wfe = pool_wfe_on();
             uint64_t t0 = wfe ? cnt_now() : 0;
             while ((g = atomic_load_explicit(&w->wgen, memory_order_acquire)) == mygen) {
                 if (atomic_load_explicit(&p->shutdown, memory_order_relaxed))
                     return NULL;
                 if (wfe) {
-                    if (cnt_now() - t0 < spin_ticks()) { wfe_wait_ne(&w->wgen, mygen); continue; }
+                    if (cnt_now() - t0 < spin_tks) { wfe_wait_ne(&w->wgen, mygen); continue; }
                 } else if (++spins < spin_lim) continue;
                 atomic_store_explicit(&w->waiting, 1, memory_order_seq_cst);
-                while ((g = atomic_load_explicit(&w->wgen, memory_order_acquire)) == mygen &&
+                while ((g = atomic_load_explicit(&w->wgen, memory_order_seq_cst)) == mygen &&
                        !atomic_load_explicit(&p->shutdown, memory_order_relaxed))
                     (void) syscall(SYS_futex, (int *) &w->wgen, FUTEX_WAIT,
                                    mygen, NULL, NULL, 0);
@@ -214,15 +208,35 @@ static void *worker(void *a) {
     }
 }
 
+/* Stop only the workers that were successfully created.  The generation
+ * increment handles workers that have not started waiting yet; the futex wake
+ * handles workers already parked in FUTEX_WAIT. */
+static void pool_stop_workers(pool_t *p, int nw) {
+    atomic_store_explicit(&p->shutdown, 1, memory_order_seq_cst);
+    for (int i = 0; i < nw; i++) {
+        atomic_fetch_add_explicit(&p->wa[i].wgen, 1, memory_order_seq_cst);
+        if (p->futex_mode)
+            (void) syscall(SYS_futex, (int *) &p->wa[i].wgen, FUTEX_WAKE, 1,
+                           NULL, NULL, 0);
+    }
+    for (int i = 0; i < nw; i++) pthread_join(p->th[i], NULL);
+}
+
 pool_t *pool_create(int nthreads) {
     if (nthreads < 1) nthreads = 1;
-    if (nthreads > 32) nthreads = 32;
+    if (nthreads > POOL_MAX_THREADS) nthreads = POOL_MAX_THREADS;
     pool_t *p = (pool_t *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->nt = nthreads;
     p->active_nt = nthreads;
     p->run_nt = nthreads;
     p->futex_mode = pool_futex_mode();
+    p->wfe_mode = pool_wfe_env();
+    {
+        const char *sl = getenv("FOLD8_POOL_SPIN");
+        p->spin_lim = sl && *sl ? atoi(sl) : POOL_SPIN_LIMIT;
+    }
+    p->spin_tks = spin_ticks_env();
     p->diag = pool_diag_on();
     atomic_init(&p->ndone, 0);
     atomic_init(&p->shutdown, 0);
@@ -240,7 +254,13 @@ pool_t *pool_create(int nthreads) {
             p->wa[i].last_cpu = -1;
             atomic_init(&p->wa[i].wgen, 0);
             atomic_init(&p->wa[i].waiting, 0);
-            pthread_create(&p->th[i], NULL, worker, &p->wa[i]);
+            if (pthread_create(&p->th[i], NULL, worker, &p->wa[i]) != 0) {
+                pool_stop_workers(p, i);
+                free(p->th);
+                free(p->wa);
+                free(p);
+                return NULL;
+            }
         }
     }
     p->caller_cpu_last = -1;
@@ -276,14 +296,7 @@ void pool_set_pace(pool_t *p, void (*fn)(void *ctx, int force), void *ctx) {
 void pool_destroy(pool_t *p) {
     if (!p) return;
     if (p->nt > 1) {
-        atomic_store_explicit(&p->shutdown, 1, memory_order_seq_cst);
-        for (int i = 0; i < p->nt - 1; i++) {
-            atomic_fetch_add_explicit(&p->wa[i].wgen, 1, memory_order_seq_cst);
-            if (p->futex_mode)
-                (void) syscall(SYS_futex, (int *) &p->wa[i].wgen, FUTEX_WAKE, 1,
-                               NULL, NULL, 0);
-        }
-        for (int i = 0; i < p->nt - 1; i++) pthread_join(p->th[i], NULL);
+        pool_stop_workers(p, p->nt - 1);
         free(p->th);
         free(p->wa);
     }
@@ -350,9 +363,14 @@ void pool_run(pool_t *p, pool_fn fn, void *arg, int n) {
     p->n = n;
     p->run_nt = act;
     atomic_store_explicit(&p->ndone, 0, memory_order_relaxed);
-    for (int i = 0; i < act - 1; i++) {
-        atomic_fetch_add_explicit(&p->wa[i].wgen, 1, memory_order_release);
-        futex_wake_worker(p, &p->wa[i]);
+    /* Pass 1: release all workers first so WFE/spinning workers start immediately
+     * without waiting behind any kernel FUTEX_WAKE syscall. */
+    const int nw = act - 1;
+    for (int i = 0; i < nw; i++)
+        atomic_fetch_add_explicit(&p->wa[i].wgen, 1, memory_order_seq_cst);
+    if (p->futex_mode) {
+        for (int i = 0; i < nw; i++)
+            futex_wake_worker(p, &p->wa[i]);
     }
 
     fn(arg, act - 1, act, n);
@@ -366,14 +384,13 @@ void pool_run(pool_t *p, pool_fn fn, void *arg, int n) {
             p->caller_cpu_last = cur;
         }
     }
-    atomic_fetch_add_explicit(&p->ndone, 1, memory_order_release);
     if (ps_on) ps1 = ps_now();
 
-    if (pool_wfe_on()) {
-        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < act)
-            wfe_wait_lt(&p->ndone, act);
+    if (p->wfe_mode) {
+        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < nw)
+            wfe_wait_lt(&p->ndone, nw);
     } else {
-        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < act)
+        while (atomic_load_explicit(&p->ndone, memory_order_acquire) < nw)
             cpu_relax();
     }
     if (ps_on) {

@@ -36,6 +36,61 @@ static char *cstr(cur *c) {
     return s;
 }
 
+static int gguf_type_layout(uint32_t type, size_t *blck, size_t *tsize) {
+    switch (type) {
+    case 0:  *blck = 1;   *tsize = 4;   return 1; /* F32 */
+    case 1:  *blck = 1;   *tsize = 2;   return 1; /* F16 */
+    case 2:  *blck = 32;  *tsize = 18;  return 1; /* Q4_0 */
+    case 3:  *blck = 32;  *tsize = 20;  return 1; /* Q4_1 */
+    case 6:  *blck = 32;  *tsize = 22;  return 1; /* Q5_0 */
+    case 7:  *blck = 32;  *tsize = 24;  return 1; /* Q5_1 */
+    case 8:  *blck = 32;  *tsize = 34;  return 1; /* Q8_0 */
+    case 9:  *blck = 32;  *tsize = 36;  return 1; /* Q8_1 */
+    case 10: *blck = 256; *tsize = 84;  return 1; /* Q2_K */
+    case 11: *blck = 256; *tsize = 110; return 1; /* Q3_K */
+    case 12: *blck = 256; *tsize = 144; return 1; /* Q4_K */
+    case 13: *blck = 256; *tsize = 176; return 1; /* Q5_K */
+    case 14: *blck = 256; *tsize = 210; return 1; /* Q6_K */
+    case 15: *blck = 256; *tsize = 292; return 1; /* Q8_K */
+    case 16: *blck = 256; *tsize = 66;  return 1; /* IQ2_XXS */
+    case 17: *blck = 256; *tsize = 74;  return 1; /* IQ2_XS */
+    case 18: *blck = 256; *tsize = 98;  return 1; /* IQ3_XXS */
+    case 19: *blck = 256; *tsize = 50;  return 1; /* IQ1_S */
+    case 20: *blck = 32;  *tsize = 18;  return 1; /* IQ4_NL */
+    case 21: *blck = 256; *tsize = 110; return 1; /* IQ3_S */
+    case 22: *blck = 256; *tsize = 82;  return 1; /* IQ2_S */
+    case 23: *blck = 256; *tsize = 136; return 1; /* IQ4_XS */
+    case 24: *blck = 1;   *tsize = 1;   return 1; /* I8 */
+    case 25: *blck = 1;   *tsize = 2;   return 1; /* I16 */
+    case 26: *blck = 1;   *tsize = 4;   return 1; /* I32 */
+    case 27: *blck = 1;   *tsize = 8;   return 1; /* I64 */
+    case 28: *blck = 1;   *tsize = 8;   return 1; /* F64 */
+    case 29: *blck = 256; *tsize = 56;  return 1; /* IQ1_M */
+    case 30: *blck = 1;   *tsize = 2;   return 1; /* BF16 */
+    case 34: *blck = 256; *tsize = 54;  return 1; /* TQ1_0 */
+    case 35: *blck = 256; *tsize = 66;  return 1; /* TQ2_0 */
+    case 42: *blck = 64;  *tsize = 18;  return 1; /* Q2_0 */
+    default: return 0;
+    }
+}
+
+static int gguf_tensor_fits(const gguf_tensor *t, size_t data_off, size_t file_size) {
+    if (data_off > file_size || t->offset > (uint64_t)(file_size - data_off)) return 0;
+    size_t blck = 0, tsize = 0;
+    if (!gguf_type_layout(t->type, &blck, &tsize)) return 1;
+    if (t->ndim == 0) return 1;
+    uint64_t ne0 = t->dims[0];
+    if (ne0 % blck != 0) return 0;
+    uint64_t nb0 = ne0 / blck;
+    if (nb0 > (uint64_t)(SIZE_MAX / tsize)) return 0;
+    size_t bytes = (size_t)nb0 * tsize;
+    for (uint32_t d = 1; d < t->ndim; d++) {
+        if (t->dims[d] > 0 && bytes > SIZE_MAX / (size_t)t->dims[d]) return 0;
+        bytes *= (size_t)t->dims[d];
+    }
+    return bytes <= (file_size - data_off - (size_t)t->offset);
+}
+
 static int parse_array(cur *c, gguf_kv *kv) {
     if (!have(c, 12)) return -1;
     kv->etype = cu32(c);
@@ -90,51 +145,53 @@ int gguf_open(gguf_file *g, const char *path) {
     if (g->n_kv > 4096 || g->n_tensors > 65536) { fprintf(stderr, "bad gguf counts\n"); return -1; }
 
     g->kvs = (gguf_kv *)calloc((size_t)g->n_kv, sizeof(gguf_kv));
+    if (g->n_kv && !g->kvs) { gguf_close(g); return -1; }
     for (uint64_t i = 0; i < g->n_kv; i++) {
         gguf_kv *kv = &g->kvs[i];
         kv->key = cstr(&c);
-        if (!kv->key || !have(&c, 4)) { fprintf(stderr, "bad gguf kv\n"); return -1; }
+        if (!kv->key || !have(&c, 4)) { fprintf(stderr, "bad gguf kv\n"); gguf_close(g); return -1; }
         kv->type = cu32(&c);
         switch (kv->type) {
-        case 0: kv->u64 = c.p[0]; c.p += 1; break;
-        case 1: kv->u64 = (uint64_t)(int64_t)(int8_t)c.p[0]; c.p += 1; break;
-        case 2: { uint16_t v; memcpy(&v, c.p, 2); kv->u64 = v; c.p += 2; break; }
-        case 3: { int16_t v; memcpy(&v, c.p, 2); kv->u64 = (uint64_t)(int64_t)v; c.p += 2; break; }
-        case 4: kv->u64 = cu32(&c); break;
-        case 5: { int32_t v; memcpy(&v, c.p, 4); kv->u64 = (uint64_t)(int64_t)v; c.p += 4; break; }
-        case 6: { float v; memcpy(&v, c.p, 4); kv->f64 = v; c.p += 4; break; }
-        case 7: kv->u64 = c.p[0]; c.p += 1; break;
-        case 8: kv->str = cstr(&c); if (!kv->str) return -1; break;
-        case 9: if (parse_array(&c, kv) != 0) return -1; break;
-        case 10: kv->u64 = cu64(&c); break;
-        case 11: kv->u64 = cu64(&c); break;
-        case 12: { double v; memcpy(&v, c.p, 8); kv->f64 = v; c.p += 8; break; }
-        default: fprintf(stderr, "unknown gguf kv type %u\n", kv->type); return -1;
+        case 0: if (!have(&c, 1)) { gguf_close(g); return -1; } kv->u64 = c.p[0]; c.p += 1; break;
+        case 1: if (!have(&c, 1)) { gguf_close(g); return -1; } kv->u64 = (uint64_t)(int64_t)(int8_t)c.p[0]; c.p += 1; break;
+        case 2: { if (!have(&c, 2)) { gguf_close(g); return -1; } uint16_t v; memcpy(&v, c.p, 2); kv->u64 = v; c.p += 2; break; }
+        case 3: { if (!have(&c, 2)) { gguf_close(g); return -1; } int16_t v; memcpy(&v, c.p, 2); kv->u64 = (uint64_t)(int64_t)v; c.p += 2; break; }
+        case 4: if (!have(&c, 4)) { gguf_close(g); return -1; } kv->u64 = cu32(&c); break;
+        case 5: { if (!have(&c, 4)) { gguf_close(g); return -1; } int32_t v; memcpy(&v, c.p, 4); kv->u64 = (uint64_t)(int64_t)v; c.p += 4; break; }
+        case 6: { if (!have(&c, 4)) { gguf_close(g); return -1; } float v; memcpy(&v, c.p, 4); kv->f64 = v; c.p += 4; break; }
+        case 7: if (!have(&c, 1)) { gguf_close(g); return -1; } kv->u64 = c.p[0]; c.p += 1; break;
+        case 8: kv->str = cstr(&c); if (!kv->str) { gguf_close(g); return -1; } break;
+        case 9: if (parse_array(&c, kv) != 0) { gguf_close(g); return -1; } break;
+        case 10: if (!have(&c, 8)) { gguf_close(g); return -1; } kv->u64 = cu64(&c); break;
+        case 11: if (!have(&c, 8)) { gguf_close(g); return -1; } kv->u64 = cu64(&c); break;
+        case 12: { if (!have(&c, 8)) { gguf_close(g); return -1; } double v; memcpy(&v, c.p, 8); kv->f64 = v; c.p += 8; break; }
+        default: fprintf(stderr, "unknown gguf kv type %u\n", kv->type); gguf_close(g); return -1;
         }
-        if ((size_t)(c.end - c.p) > g->size) return -1;
     }
 
     uint64_t align = gguf_u64(g, "general.alignment", 32);
-    if (align == 0 || (align & (align - 1))) align = 32;
+    if (align == 0 || align > 65536 || (align & (align - 1))) align = 32;
 
     g->tensors = (gguf_tensor *)calloc((size_t)g->n_tensors, sizeof(gguf_tensor));
+    if (g->n_tensors && !g->tensors) { gguf_close(g); return -1; }
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         gguf_tensor *t = &g->tensors[i];
         t->name = cstr(&c);
-        if (!t->name || !have(&c, 4)) { fprintf(stderr, "bad gguf tensor\n"); return -1; }
+        if (!t->name || !have(&c, 4)) { fprintf(stderr, "bad gguf tensor\n"); gguf_close(g); return -1; }
         t->ndim = cu32(&c);
-        if (t->ndim > 4) { fprintf(stderr, "bad tensor ndim\n"); return -1; }
+        if (t->ndim > 4 || !have(&c, (size_t)t->ndim * 8u + 12u)) { fprintf(stderr, "bad tensor ndim/header\n"); gguf_close(g); return -1; }
         for (uint32_t d = 0; d < t->ndim; d++) t->dims[d] = cu64(&c);
         t->type = cu32(&c);
         t->offset = cu64(&c);
     }
     size_t hdr = (size_t)(c.p - g->map);
-    g->data_off = (hdr + (size_t)align - 1) / (size_t)align * (size_t)align;
-    if (g->data_off > g->size) { fprintf(stderr, "bad gguf data offset\n"); return -1; }
+    if (hdr > g->size || (size_t)align - 1u > SIZE_MAX - hdr) { fprintf(stderr, "bad gguf data offset\n"); gguf_close(g); return -1; }
+    g->data_off = ((hdr + (size_t)align - 1u) / (size_t)align) * (size_t)align;
+    if (g->data_off > g->size) { fprintf(stderr, "bad gguf data offset\n"); gguf_close(g); return -1; }
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         gguf_tensor *t = &g->tensors[i];
-        if (g->data_off + t->offset > g->size) { fprintf(stderr, "tensor %s out of bounds\n", t->name); return -1; }
-        t->data = g->map + g->data_off + t->offset;
+        if (!gguf_tensor_fits(t, g->data_off, g->size)) { fprintf(stderr, "tensor %s out of bounds\n", t->name); gguf_close(g); return -1; }
+        t->data = g->map + g->data_off + (size_t)t->offset;
     }
     return 0;
 }
@@ -200,9 +257,10 @@ int gguf_add_shard(gguf_file *g, const char *path) {
         if (skip_kv_value(&c, t) != 0) { munmap(map, sz); return -1; }
     }
     uint64_t align = gguf_u64(g, "general.alignment", 32);
-    if (align == 0 || (align & (align - 1))) align = 32;
+    if (align == 0 || align > 65536 || (align & (align - 1))) align = 32;
 
     uint64_t old_nt = g->n_tensors;
+    if (nt > 65536 || old_nt > (uint64_t)(SIZE_MAX / sizeof(gguf_tensor)) - nt) { munmap(map, sz); return -1; }
     gguf_tensor *nts = (gguf_tensor *)realloc(g->tensors, (size_t)(old_nt + nt) * sizeof(gguf_tensor));
     if (!nts) { munmap(map, sz); return -1; }
     g->tensors = nts;
@@ -211,31 +269,38 @@ int gguf_add_shard(gguf_file *g, const char *path) {
     for (uint64_t i = 0; i < nt; i++) {
         gguf_tensor *t = &g->tensors[old_nt + i];
         t->name = cstr(&c);
-        if (!t->name || !have(&c, 4)) { munmap(map, sz); return -1; }
+        if (!t->name || !have(&c, 4)) goto shard_fail;
         t->ndim = cu32(&c);
-        if (t->ndim > 4) { munmap(map, sz); return -1; }
+        if (t->ndim > 4 || !have(&c, (size_t)t->ndim * 8u + 12u)) goto shard_fail;
         for (uint32_t d = 0; d < t->ndim; d++) t->dims[d] = cu64(&c);
         t->type = cu32(&c);
         t->offset = cu64(&c);
     }
     size_t hdr = (size_t)(c.p - map);
-    size_t data_off = (hdr + (size_t)align - 1) / (size_t)align * (size_t)align;
-    if (data_off > sz) { munmap(map, sz); return -1; }
+    if (hdr > sz || (size_t)align - 1u > SIZE_MAX - hdr) goto shard_fail;
+    size_t data_off = ((hdr + (size_t)align - 1u) / (size_t)align) * (size_t)align;
+    if (data_off > sz) goto shard_fail;
     for (uint64_t i = 0; i < nt; i++) {
         gguf_tensor *t = &g->tensors[old_nt + i];
-        if (data_off + t->offset > sz) { fprintf(stderr, "shard tensor %s out of bounds\n", t->name); munmap(map, sz); return -1; }
-        t->data = map + data_off + t->offset;
+        if (!gguf_tensor_fits(t, data_off, sz)) { fprintf(stderr, "shard tensor %s out of bounds\n", t->name); goto shard_fail; }
+        t->data = map + data_off + (size_t)t->offset;
     }
 
     void **nm = (void **)realloc(g->maps, (size_t)(g->n_maps + 1) * sizeof(void *));
+    if (!nm) goto shard_fail;
+    g->maps = nm;
     size_t *ns = (size_t *)realloc(g->map_sizes, (size_t)(g->n_maps + 1) * sizeof(size_t));
-    if (!nm || !ns) { munmap(map, sz); return -1; }
-    g->maps = nm; g->map_sizes = ns;
+    if (!ns) goto shard_fail;
+    g->map_sizes = ns;
     g->maps[g->n_maps] = map;
     g->map_sizes[g->n_maps] = sz;
     g->n_maps++;
     g->n_tensors = old_nt + nt;
     return 0;
+shard_fail:
+    for (uint64_t i = 0; i < nt; i++) { free(g->tensors[old_nt + i].name); g->tensors[old_nt + i].name = NULL; }
+    munmap(map, sz);
+    return -1;
 }
 
 void gguf_close(gguf_file *g) {

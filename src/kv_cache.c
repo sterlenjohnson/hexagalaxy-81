@@ -1,5 +1,6 @@
 #include "kv_cache.h"
 
+#include <float.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,21 +139,40 @@ static float scale_load(const kv_cache *c, const uint8_t *base, size_t idx) {
     return s;
 }
 
+static int float_finite(float x) {
+    return x == x && x <= FLT_MAX && x >= -FLT_MAX;
+}
+
+/* Non-finite inputs do not contribute useful range information. */
+static float finite_or_zero(float x) {
+    return float_finite(x) ? x : 0.0f;
+}
+
 /* Quantize with the scale value that will actually be stored (fp16 rounding
  * included) so the encoder and decoder agree exactly.  A scale that overflows
  * fp16 is clamped to the largest half instead of becoming inf (which would
  * make dequantization produce NaN). */
 static float effective_scale(const kv_cache *c, float s) {
+    if (!float_finite(s) || s <= 0.0f) return 0.0f;
     if (c->cfg.scale_type == KV_SCALE_F16) {
+        if (s > 65504.0f) return 65504.0f; /* fp16 max finite */
         float e = f16_to_f32(f32_to_f16(s));
-        if (e > 65504.0f) e = 65504.0f; /* fp16 max finite */
+        if (!float_finite(e) || e <= 0.0f) return 0.0f;
+        if (e > 65504.0f) e = 65504.0f;
         return e;
     }
     return s;
 }
 
 static int round_i(float x) {
-    return (int)(x >= 0.0f ? x + 0.5f : x - 0.5f);
+    if (x != x) return 0; /* NaN: use the zero code */
+    float r = x >= 0.0f ? x + 0.5f : x - 0.5f;
+    if (r != r) return 0;
+    /* Adding 0.5 can round a finite float up to the first out-of-range
+     * integer, so validate the rounded value immediately before the cast. */
+    if ((double)r >= (double)INT_MAX) return INT_MAX;
+    if ((double)r <= (double)INT_MIN) return INT_MIN;
+    return (int)r;
 }
 
 static int clamp_i(int x, int lo, int hi) {
@@ -171,27 +191,32 @@ static void quantize_group(const kv_cache *c, const float *x, int n,
     if (c->cfg.mode == KV_QUANT_SYMMETRIC) {
         float amax = 0.0f;
         for (int i = 0; i < n; i++) {
-            float a = x[i] < 0.0f ? -x[i] : x[i];
+            float v = finite_or_zero(x[i]);
+            float a = v < 0.0f ? -v : v;
             if (a > amax) amax = a;
         }
         float s = effective_scale(c, amax > 0.0f ? amax / 127.0f : 0.0f);
         scale_store(c, scale_base, scale_idx, s);
         if (s > 0.0f) {
             for (int i = 0; i < n; i++) {
-                int q = clamp_i(round_i(x[i] / s), -127, 127);
+                float v = finite_or_zero(x[i]);
+                int q = clamp_i(round_i(v / s), -127, 127);
                 codes[i] = (uint8_t)(int8_t)q;
             }
         } else {
             memset(codes, 0, (size_t)n);
         }
     } else {
-        float mn = x[0], mx = x[0];
+        float first = finite_or_zero(x[0]);
+        float mn = first, mx = first;
         for (int i = 1; i < n; i++) {
-            if (x[i] < mn) mn = x[i];
-            if (x[i] > mx) mx = x[i];
+            float v = finite_or_zero(x[i]);
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
         }
         float s = 0.0f;
         int zp = 0;
+        int clamped_scale = 0;
         if (mx == mn) {
             /* Constant group: encode exactly at one endpoint. */
             if (mn > 0.0f) {
@@ -202,38 +227,71 @@ static void quantize_group(const kv_cache *c, const float *x, int n,
                 zp = 255;
             }
         } else {
-            float range = mx - mn;
-            s = range / 255.0f;
-            float z = -mn / s;
-            if (z <= 0.0f) { /* all non-negative: anchor zero point at 0 */
-                s = mx / 255.0f;
-                zp = 0;
-            } else if (z >= 255.0f) { /* all non-positive: anchor at 255 */
-                s = -mn / 255.0f;
-                zp = 255;
+            /* Subtract in double: mx-mn can overflow float even though the
+             * resulting scale is representable (e.g. FLT_MAX to -FLT_MAX). */
+            double range = (double)mx - (double)mn;
+            s = (float)(range / 255.0);
+            /* A subnormal range can underflow its scale to zero.  Do not
+             * form a zero point from an invalid scale. */
+            if (float_finite(s) && s > 0.0f) {
+                double z = -(double)mn / (double)s;
+                if (z <= 0.0) { /* all non-negative: anchor zero point at 0 */
+                    s = mx / 255.0f;
+                    zp = 0;
+                } else if (z >= 255.0) { /* all non-positive: anchor at 255 */
+                    s = -mn / 255.0f;
+                    zp = 255;
+                } else {
+                    zp = clamp_i(round_i((float)z), 0, 255);
+                    /* Zero-point rounding must not push an endpoint out of range. */
+                    float need = 0.0f;
+                    if (mx > 0.0f && zp < 255) {
+                        float t = mx / (float)(255 - zp);
+                        if (t > need) need = t;
+                    }
+                    if (mn < 0.0f && zp > 0) {
+                        float t = -mn / (float)zp;
+                        if (t > need) need = t;
+                    }
+                    if (need > s) s = need;
+                }
             } else {
-                zp = clamp_i(round_i(z), 0, 255);
-                /* Zero-point rounding must not push an endpoint out of range. */
-                float need = 0.0f;
-                if (mx > 0.0f && zp < 255) {
-                    float t = mx / (float)(255 - zp);
-                    if (t > need) need = t;
-                }
-                if (mn < 0.0f && zp > 0) {
-                    float t = -mn / (float)zp;
-                    if (t > need) need = t;
-                }
-                if (need > s) s = need;
+                s = 0.0f;
+                zp = 0;
             }
         }
+        if (c->cfg.scale_type == KV_SCALE_F16 && s > 65504.0f)
+            clamped_scale = 1;
         s = effective_scale(c, s);
-        if (s > 0.0f && mx != mn) zp = clamp_i(round_i(-mn / s), 0, 255);
+        if (!(s > 0.0f)) {
+            s = 0.0f;
+            zp = 0;
+        } else if (mx != mn) {
+            /* Use double here as well: a small stored scale can make the
+             * float quotient overflow even though the zero point is just a
+             * clamped integer. */
+            double z = -(double)mn / (double)s;
+            if (z <= 0.0) zp = 0;
+            else if (z >= 255.0) zp = 255;
+            else zp = clamp_i(round_i((float)z), 0, 255);
+            /* If FP16 clamping makes the zero point coincide with an
+             * endpoint, a mixed-sign group loses one sign entirely.  Keep
+             * one code on each side; saturation is preferable to silently
+             * turning an endpoint into zero. */
+            if (clamped_scale && mn < 0.0f && mx > 0.0f) {
+                if (zp == 0) zp = 1;
+                else if (zp == 255) zp = 254;
+            }
+        }
         scale_store(c, scale_base, scale_idx, s);
         zero_base[scale_idx] = (uint8_t)zp;
         if (s > 0.0f) {
             for (int i = 0; i < n; i++) {
-                int q = clamp_i(round_i(x[i] / s) + zp, 0, 255);
-                codes[i] = (uint8_t)q;
+                float v = finite_or_zero(x[i]);
+                /* Clamp before adding zp so even saturated round_i results
+                 * cannot overflow the integer addition. */
+                int q = clamp_i(round_i(v / s), -zp, 255 - zp);
+                codes[i] = (uint8_t)(q + zp);
             }
         } else {
             memset(codes, zp, (size_t)n);
@@ -241,16 +299,25 @@ static void quantize_group(const kv_cache *c, const float *x, int n,
     }
 }
 
+/* Endpoint multiplication can overflow even with a finite scale. */
+static float dequant_finite(float x) {
+    if (x != x) return 0.0f;
+    if (x > FLT_MAX) return FLT_MAX;
+    if (x < -FLT_MAX) return -FLT_MAX;
+    return x;
+}
+
 static void dequantize_group(const kv_cache *c, const uint8_t *codes,
                              const uint8_t *scale_base, const uint8_t *zero_base,
                              size_t scale_idx, float *out, int n) {
     float s = scale_load(c, scale_base, scale_idx);
     if (c->cfg.mode == KV_QUANT_SYMMETRIC) {
-        for (int i = 0; i < n; i++) out[i] = (float)(int8_t)codes[i] * s;
+        for (int i = 0; i < n; i++)
+            out[i] = dequant_finite((float)(int8_t)codes[i] * s);
     } else {
         int zp = zero_base ? (int)zero_base[scale_idx] : 0;
         for (int i = 0; i < n; i++)
-            out[i] = ((float)codes[i] - (float)zp) * s;
+            out[i] = dequant_finite(((float)codes[i] - (float)zp) * s);
     }
 }
 

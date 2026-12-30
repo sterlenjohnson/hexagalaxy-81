@@ -83,13 +83,40 @@ static unsigned char *resize1(const unsigned char *s, int w, int h, int nw) {   
 static unsigned char *resize(const unsigned char *s, int w, int h, int nw, int nh) { unsigned char *a = resize1(s, w, h, nw), *b = resize1(a, h, nw, nh); free(a); return b; }
 static int up(int n, int a) { return (n + a - 1) / a * a; }
 static void fit(int w, int h, int al, long minp, long maxp, int even, int *W, int *H) {
-    *W = (int)(even ? nearbyint((double)w / al) : round((double)w / al)) * al; *H = (int)(even ? nearbyint((double)h / al) : round((double)h / al)) * al; if (*W < al) *W = al; if (*H < al) *H = al;
-    if ((long)*W * *H > maxp) { const double b = sqrt((double)h * w / maxp); *H = (int)floor(h / b / al) * al; *W = (int)floor(w / b / al) * al; if (*W < al) *W = al; if (*H < al) *H = al; }
-    else if ((long)*W * *H < minp) { const double b = sqrt((double)minp / ((double)h * w)); *H = (int)ceil(h * b / al) * al; *W = (int)ceil(w * b / al) * al; }
+    if (al < 1) al = 1;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    *W = (int)(even ? nearbyint((double)w / al) : round((double)w / al)) * al;
+    *H = (int)(even ? nearbyint((double)h / al) : round((double)h / al)) * al;
+    if (*W < al) *W = al;
+    if (*H < al) *H = al;
+    if ((long)*W * *H > maxp) {
+        /* Compute shrink factor from the clamped dimensions so extreme aspect
+         * ratios (e.g. 1x25000) cannot yield b < 1 and expand instead of shrinking. */
+        const double b = sqrt(((double)*W * (double)*H) / (double)maxp);
+        *H = (int)floor((double)*H / b / al) * al;
+        *W = (int)floor((double)*W / b / al) * al;
+        if (*W < al) *W = al;
+        if (*H < al) *H = al;
+        /* If clamping one side to `al` still exceeds `maxp`, clamp the other side. */
+        if ((long)*W * *H > maxp) {
+            if (*W >= *H) { *W = (int)(maxp / *H / al) * al; if (*W < al) *W = al; }
+            else { *H = (int)(maxp / *W / al) * al; if (*H < al) *H = al; }
+        }
+    } else if (minp > 0 && (long)*W * *H < minp) {
+        const double b = sqrt((double)minp / ((double)*W * (double)*H));
+        *H = (int)ceil((double)*H * b / al) * al;
+        *W = (int)ceil((double)*W * b / al) * al;
+        if ((long)*W * *H > maxp) {
+            if (*W >= *H) { *W = (int)(maxp / *H / al) * al; if (*W < al) *W = al; }
+            else { *H = (int)(maxp / *W / al) * al; if (*H < al) *H = al; }
+        }
+    }
 }
 
 /* ---- encoder ---- */
 static int encode(vision *v, unsigned char *px, int w, int h, int max_tokens, vis_embd *out) {
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return -1;
     const int al = 2 * v->ps, E = v->E, K = v->ps * v->ps * 3, hd = E / v->H; const long area = (long)al * al; int W, H; unsigned char *rs = NULL; double t0 = now();
     if (max_tokens <= 0) max_tokens = 576;
     if (max_tokens > 4096) max_tokens = 4096;
@@ -145,11 +172,16 @@ int vis_encode_mem(vision *v, const unsigned char *d, size_t len, int max_tokens
 }
 unsigned char *vis_pixels(const unsigned char *d, size_t len, int al, long minp, long maxp, int *W, int *H, int *w0, int *h0) {
     int w, h; unsigned char *p = wuffs_image_load_rgb_from_memory(d, len, &w, &h); if (!p) { fprintf(stderr, "cannot decode the picture (JPEG, PNG, GIF, BMP and PPM work)\n"); return NULL; }
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) { wuffs_image_free(p); return NULL; }
     unsigned char *t = turn(p, &w, &h, exif_orient(d, len)); fit(w, h, al, minp, maxp, 0, W, H); *w0 = w; *h0 = h; unsigned char *r = resize(t, w, h, *W, *H); if (t != p) free(t); wuffs_image_free(p); return r;
 }
 int vis_encode_file(vision *v, const char *path, int max_tokens, vis_embd *out) {
     FILE *f = fopen(path, "rb"); if (!f) { fprintf(stderr, "cannot open %s\n", path); return -1; }
-    fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f); unsigned char *b = malloc((size_t)(n > 0 ? n : 1)); int r = n > 0 && fread(b, 1, (size_t)n, f) == (size_t)n ? vis_encode_mem(v, b, (size_t)n, max_tokens, out) : -1; fclose(f); free(b); return r;
+    fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
+    if (n <= 0 || n > (256L << 20)) { fclose(f); return -1; }
+    unsigned char *b = malloc((size_t)n); if (!b) { fclose(f); return -1; }
+    int r = fread(b, 1, (size_t)n, f) == (size_t)n ? vis_encode_mem(v, b, (size_t)n, max_tokens, out) : -1;
+    fclose(f); free(b); return r;
 }
 #ifdef VIS_TEST
 int main(int c, char **a) { vision *v = vis_load(a[1], c > 5 ? atoi(a[5]) : 6); vis_embd e; if (!v || vis_encode_file(v, a[2], c > 4 ? atoi(a[4]) : 0, &e)) return 1; if (c > 4) (void)0; FILE *f = fopen(a[3], "wb"); fwrite(e.rows, 4, (size_t)e.w * e.h * e.E, f); fclose(f); printf("%d %d %d\n", e.w, e.h, e.E); return 0; }

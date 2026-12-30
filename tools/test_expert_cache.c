@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "../src/expert_cache.h"
 
 #include <inttypes.h>
@@ -477,6 +478,57 @@ static void test_pin_api(void) {
     expert_cache_free(c);
 }
 
+static void test_stable_weights(void) {
+    expert_cache *c = expert_cache_create(1024);
+    CHECK(c != NULL, "stable weights create");
+    if (!c) return;
+    unsigned char value = 0x5a, replacement = 0xa5;
+    CHECK(expert_cache_insert(c, 0, 0, &value, 1, NULL, 0, NULL, 0) == 0,
+          "stable weights initial insert");
+    const expert_weights *w = expert_cache_lookup_pin(c, 0, 0);
+    CHECK(w != NULL, "stable weights pinned lookup");
+    for (int e = 1; e < 24; e++) {
+        unsigned char v = (unsigned char)e;
+        CHECK(expert_cache_insert(c, 0, e, &v, 1, NULL, 0, NULL, 0) == 0,
+              "stable weights growth insert %d", e);
+    }
+    CHECK(w && w->gate_bytes == 1 && w->gate &&
+          *(const unsigned char *)w->gate == value,
+          "returned weights survive table growth");
+    CHECK(expert_cache_peek(c, 0, 0) == w,
+          "lookup pointer remains stable across growth");
+    CHECK(expert_cache_insert(c, 0, 0, &replacement, 1, NULL, 0, NULL, 0) == -1,
+          "pinned entry rejects replacement");
+    expert_cache_unpin(c, 0, 0);
+    expert_cache_free(c);
+}
+
+static void test_reserve_overflow(void) {
+    expert_cache *c = expert_cache_create(4096);
+    CHECK(c != NULL, "reserve overflow create");
+    if (!c) return;
+    expert_slot out[2];
+    uint64_t offs[2] = { 1, 0 };
+    size_t lens[2] = { SIZE_MAX, 1 };
+    CHECK(expert_cache_reserve(c, 0, 0, offs, lens, 2, out) == -1,
+          "reserve rejects pad + len overflow");
+
+    offs[0] = offs[1] = 0;
+    lens[0] = SIZE_MAX - 4094;
+    lens[1] = 1;
+    CHECK(expert_cache_reserve(c, 0, 1, offs, lens, 2, out) == -1,
+          "reserve rejects alignment round-up overflow");
+
+    lens[0] = lens[1] = SIZE_MAX / 2;
+    CHECK(expert_cache_reserve(c, 0, 2, offs, lens, 2, out) == -1,
+          "reserve rejects total capacity overflow");
+    expert_cache_stats s;
+    expert_cache_stats_get(c, &s);
+    CHECK(s.rejects == 3 && s.entries == 0 && s.bytes == 0,
+          "overflow reservations leave cache unchanged");
+    expert_cache_free(c);
+}
+
 static void test_shrink(void) {
     unsigned char buf[16384];
     memset(buf, 0x5a, sizeof(buf));
@@ -490,12 +542,84 @@ static void test_shrink(void) {
     size_t freed = expert_cache_shrink(c, 2 * sizeof(buf));
     expert_cache_stats s;
     expert_cache_stats_get(c, &s);
-    CHECK(s.budget == 2 * sizeof(buf) && s.bytes <= 2 * sizeof(buf) && s.entries == 2,
-          "shrink reduced budget/entries: budget=%" PRIu64 " bytes=%" PRIu64 " entries=%zu",
-          s.budget, s.bytes, s.entries);
+    CHECK(s.budget == 2 * sizeof(buf) && s.bytes <= 2 * sizeof(buf) && s.entries == 2 &&
+          s.peak_bytes <= s.budget,
+          "shrink reduced budget/entries/peak: budget=%" PRIu64 " bytes=%" PRIu64
+          " peak=%" PRIu64 " entries=%zu", s.budget, s.bytes, s.peak_bytes, s.entries);
     CHECK(freed >= 2 * sizeof(buf), "shrink released pages: freed=%zu", freed);
     CHECK(expert_cache_contains(c, 0, 3), "shrink kept hot entry");
     expert_cache_free(c);
+}
+
+static void test_shrink_pinned(void) {
+    unsigned char buf[16384];
+    memset(buf, 0x6b, sizeof(buf));
+    expert_cache *c = expert_cache_create(2 * sizeof(buf));
+    CHECK(c != NULL, "pinned shrink create");
+    if (!c) return;
+    CHECK(expert_cache_insert(c, 0, 0, buf, sizeof(buf), NULL, 0, NULL, 0) == 0,
+          "pinned shrink insert pinned");
+    CHECK(expert_cache_insert(c, 0, 1, buf, sizeof(buf), NULL, 0, NULL, 0) == 0,
+          "pinned shrink insert cold");
+    CHECK(expert_cache_lookup_pin(c, 0, 0) != NULL, "pinned shrink pin");
+
+    /* The pinned entry exactly fits, so the cold entry can be evicted.  The
+     * peak must be updated after that eviction, not before it. */
+    (void)expert_cache_shrink(c, sizeof(buf));
+    expert_cache_stats s;
+    expert_cache_stats_get(c, &s);
+    CHECK(s.budget == sizeof(buf) && s.bytes == sizeof(buf) &&
+          s.peak_bytes == sizeof(buf) && s.entries == 1,
+          "pinned shrink peak after eviction: budget=%" PRIu64 " bytes=%" PRIu64
+          " peak=%" PRIu64 " entries=%zu", s.budget, s.bytes, s.peak_bytes, s.entries);
+
+    /* A smaller budget cannot evict the pinned entry.  Refuse it without
+     * changing the budget or making peak < bytes. */
+    (void)expert_cache_shrink(c, sizeof(buf) / 2);
+    expert_cache_stats_get(c, &s);
+    CHECK(s.budget == sizeof(buf) && s.bytes == sizeof(buf) &&
+          s.peak_bytes == s.bytes && s.entries == 1,
+          "impossible pinned shrink was not rejected: budget=%" PRIu64
+          " bytes=%" PRIu64 " peak=%" PRIu64, s.budget, s.bytes, s.peak_bytes);
+
+    expert_cache_unpin(c, 0, 0);
+    (void)expert_cache_shrink(c, sizeof(buf) / 2);
+    expert_cache_stats_get(c, &s);
+    CHECK(s.budget == sizeof(buf) / 2 && s.bytes <= s.budget &&
+          s.peak_bytes <= s.budget && s.peak_bytes >= s.bytes,
+          "shrink after unpin has invalid accounting: budget=%" PRIu64
+          " bytes=%" PRIu64 " peak=%" PRIu64, s.budget, s.bytes, s.peak_bytes);
+    expert_cache_free(c);
+}
+
+static void *unused_arena_provider(size_t bytes, int idx) {
+    (void)bytes; (void)idx;
+    return NULL;
+}
+
+static void test_arena_zero_units(void) {
+    setenv("FOLD8_EC_ARENA", "1", 1);
+    setenv("FOLD8_EC_ARENA_SLACK_MB", "0", 1);
+    expert_cache_set_arena_provider(unused_arena_provider, 64 * 16384);
+    unsigned char value = 1;
+    expert_cache *c = expert_cache_create(1);
+    CHECK(c != NULL, "zero-unit arena create");
+    if (c) {
+        CHECK(expert_cache_insert(c, 0, 0, &value, 1, NULL, 0, NULL, 0) == 0,
+              "zero-unit arena falls back to heap");
+        expert_cache_free(c);
+    }
+    setenv("FOLD8_EC_ARENA_SLACK_MB", "-1", 1);
+    c = expert_cache_create(1);
+    CHECK(c != NULL, "invalid arena slack create");
+    if (c) {
+        CHECK(expert_cache_insert(c, 0, 0, &value, 1, NULL, 0, NULL, 0) == 0,
+              "invalid arena slack falls back to heap");
+        expert_cache_free(c);
+    }
+    expert_cache_set_arena_provider(NULL, 0);
+    unsetenv("FOLD8_EC_ARENA_SLACK_MB");
+    unsetenv("FOLD8_EC_ARENA");
 }
 
 int main(void) {
@@ -504,8 +628,12 @@ int main(void) {
     test_budget_edges();
     test_policy();
     test_pin_api();
+    test_stable_weights();
+    test_reserve_overflow();
     test_shrink();
+    test_shrink_pinned();
     test_workload();
+    test_arena_zero_units();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

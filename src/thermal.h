@@ -10,6 +10,7 @@
  * FOLD8_THERMAL_PACE=0 disables (always returns 0; default 1).
  * FOLD8_THERMAL_SIM=<0..3> forces a simulated level for tests. */
 
+#include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,18 +25,46 @@ static inline double thermal_now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static inline int thermal_sysfs_level(void) {
-    long cur = 0, mx = 0;
-    FILE *f = fopen("/sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq", "r");
-    if (f) { if (fscanf(f, "%ld", &cur) != 1) cur = 0; fclose(f); }
-    f = fopen("/sys/devices/system/cpu/cpu6/cpufreq/cpuinfo_max_freq", "r");
-    if (f) { if (fscanf(f, "%ld", &mx) != 1) mx = 0; fclose(f); }
-    if (cur <= 0 || mx <= 0) return 0;
-    double r = (double)cur / (double)mx;
+static inline int thermal_ratio_level(double r) {
     if (r < 0.50) return 3;
     if (r < 0.70) return 2;
     if (r < 0.85) return 1;
     return 0;
+}
+
+static inline int thermal_sysfs_level(void) {
+    /* Android kernels do not all name the first policy cpu6.  Look at both
+     * policy* and per-CPU cpufreq directories, and use the most constrained available policy
+     * so one unconstrained core cannot hide thermal pressure elsewhere. */
+    static const char *const patterns[] = {
+        "/sys/devices/system/cpu/cpufreq/policy*",
+        "/sys/devices/system/cpu/cpu*/cpufreq"
+    };
+    double lowest = 1.0;
+    int found = 0;
+    for (size_t i = 0; i < sizeof patterns / sizeof patterns[0]; i++) {
+        glob_t g = { 0 };
+        if (glob(patterns[i], 0, NULL, &g) != 0) { globfree(&g); continue; }
+        for (size_t j = 0; j < g.gl_pathc; j++) {
+            char cur_path[4096], max_path[4096];
+            const int a = snprintf(cur_path, sizeof cur_path, "%s/scaling_max_freq", g.gl_pathv[j]);
+            const int b = snprintf(max_path, sizeof max_path, "%s/cpuinfo_max_freq", g.gl_pathv[j]);
+            if (a < 0 || (size_t)a >= sizeof cur_path || b < 0 || (size_t)b >= sizeof max_path) continue;
+            long cur = 0, mx = 0;
+            FILE *f = fopen(cur_path, "r");
+            if (f) { if (fscanf(f, "%ld", &cur) != 1) cur = 0; fclose(f); }
+            f = fopen(max_path, "r");
+            if (f) { if (fscanf(f, "%ld", &mx) != 1) mx = 0; fclose(f); }
+            if (cur <= 0 || mx <= 0) continue;
+            found = 1;
+            const double r = (double)cur / (double)mx;
+            if (r < lowest) lowest = r;
+        }
+        globfree(&g);
+    }
+    /* No readable cpufreq data is not evidence of heat; retain the historical
+     * cool/default result for the coarse public API. */
+    return found ? thermal_ratio_level(lowest) : 0;
 }
 
 #ifdef __ANDROID__

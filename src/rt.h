@@ -8,7 +8,9 @@
 #include "sme.h"
 #include "npu_mm.h"
 #include <arm_neon.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -36,7 +38,17 @@ typedef struct {
 } task;
 static int exact_mode;
 static __attribute__((unused)) double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
-static __attribute__((unused)) int envi(const char *k, int d) { const char *s = getenv(k); return s && *s ? atoi(s) : d; }
+static __attribute__((unused)) int envi(const char *k, int d) {
+    const char *s = getenv(k);
+    if (!s || !*s) return d;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end) return d;
+    if (v > INT_MAX) return INT_MAX;
+    if (v < INT_MIN) return INT_MIN;
+    return (int)v;
+}
 static __attribute__((unused)) int rt_p8_i8_on(void) { static int v = -1; if (v < 0) v = envi("FOLD8_P8_I8", 1); return v; }
 static __attribute__((unused)) int rt_sme_min_for(int is_xq) {
     static int v = -2;
@@ -102,6 +114,17 @@ static __attribute__((unused)) int rt_sme_eligible(const task *k) {
     const int thr = rt_sme_min_for(xq);
     return thr > 0 && k->nt >= thr;
 }
+/* xp_pack consumes eight rows.  A streamed matrix can end in a partial group;
+ * pad that group in private memory instead of reading into the next allocation. */
+static __attribute__((unused)) void rt_xp_pack_raw(uint32_t type, const uint8_t *w, size_t rb, int n, int rows, uint8_t *out) {
+    if (rows >= 8) { xp_pack(type, w, rb, n, out); return; }
+    static __thread uint8_t *pad; static __thread size_t padc;
+    const size_t need = (size_t)8 * rb;
+    if (padc < need) { free(pad); pad = malloc(need); if (!pad) abort(); padc = need; }
+    if (rows > 0) memcpy(pad, w, (size_t)rows * rb);
+    memset(pad + (size_t)rows * rb, 0, need - (size_t)rows * rb);
+    xp_pack(type, pad, rb, n, out);
+}
 static __attribute__((unused)) void run_rows(const task *k, int r0, int r1) {
     if (rt_sme_eligible(k)) {
         const int K = k->n_in;
@@ -125,8 +148,10 @@ static __attribute__((unused)) void run_rows(const task *k, int r0, int r1) {
                     const int nh = nr - h * 16 < 16 ? nr - h * 16 : 16;
                     const uint8_t *src;
                     if (k->raw) {
-                        for (int b = 0; b < 2 && b * 8 < nh; b++)
-                            xp_pack(k->type, k->w + (size_t)(r + h * 16 + b * 8) * k->rb, k->rb, K, pb + (size_t)b * b8);
+                        for (int b = 0; b < 2 && b * 8 < nh; b++) {
+                            const int rows = nh - b * 8 < 8 ? nh - b * 8 : 8;
+                            rt_xp_pack_raw(k->type, k->w + (size_t)(r + h * 16 + b * 8) * k->rb, k->rb, K, rows, pb + (size_t)b * b8);
+                        }
                         src = pb;
                     } else {
                         src = k->w + (size_t)((r + h * 16) / 8) * b8;
@@ -151,10 +176,10 @@ static __attribute__((unused)) void run_rows(const task *k, int r0, int r1) {
         if (k->raw && pbc < b8) { free(pb); pb = malloc(b8); pbc = b8; }
         for (int r = r0; r < r1; r += 8) for (int t = 0; t < k->nt; t += 8) {
             const int nt = k->nt - t < 8 ? k->nt - t : 8;
-            const uint8_t *w = k->w + (size_t)(k->raw ? r : r / 8) * (k->raw ? k->rb : b8);
-            if (k->raw) { if (!t) xp_pack(k->type, w, k->rb, k->n_in, pb); w = pb; }
-            k->p8i8(w, &k->ia, t, nt, k->n_in, o);
             const int nr = r1 - r < 8 ? r1 - r : 8;
+            const uint8_t *w = k->w + (size_t)(k->raw ? r : r / 8) * (k->raw ? k->rb : b8);
+            if (k->raw) { if (!t) rt_xp_pack_raw(k->type, w, k->rb, k->n_in, nr, pb); w = pb; }
+            k->p8i8(w, &k->ia, t, nt, k->n_in, o);
             for (int j = 0; j < nt; j++) memcpy(k->ys[t + j] + r, o + 8 * j, 4 * (size_t)nr);
         }
         return;
@@ -165,10 +190,10 @@ static __attribute__((unused)) void run_rows(const task *k, int r0, int r1) {
         if (k->raw && pbc < b8) { free(pb); pb = malloc(b8); pbc = b8; }
         for (int r = r0; r < r1; r += 8) for (int t = 0; t < k->nt; t += 4) {
             const int nt = k->nt - t < 4 ? k->nt - t : 4;
-            const uint8_t *w = k->w + (size_t)(k->raw ? r : r / 8) * (k->raw ? k->rb : b8);
-            if (k->raw) { if (!t) xp_pack(k->type, w, k->rb, k->n_in, pb); w = pb; }
-            k->p8(w, k->pa + t, nt, k->n_in, o);
             const int nr = r1 - r < 8 ? r1 - r : 8;
+            const uint8_t *w = k->w + (size_t)(k->raw ? r : r / 8) * (k->raw ? k->rb : b8);
+            if (k->raw) { if (!t) rt_xp_pack_raw(k->type, w, k->rb, k->n_in, nr, pb); w = pb; }
+            k->p8(w, k->pa + t, nt, k->n_in, o);
             for (int j = 0; j < nt; j++) memcpy(k->ys[t + j] + r, o + 8 * j, 4 * (size_t)nr);
         }
         return;
@@ -176,7 +201,8 @@ static __attribute__((unused)) void run_rows(const task *k, int r0, int r1) {
     for (int t = 0; t < k->nt; t += 4) {
         int nt = k->nt - t < 4 ? k->nt - t : 4;
         if (k->fn && exact_mode && k->xf) {                  /* INK2_EXACT=1: float weights and activations, for validation */
-            float row[8192];
+            static __thread float *row; static __thread int row_cap;
+            if (k->n_in > row_cap) { float *nr = realloc(row, sizeof(float) * (size_t)k->n_in); if (!nr) abort(); row = nr; row_cap = k->n_in; }
             for (int r = r0; r < r1; r++) { q4_dequant_row(k->type, k->w + r * k->rb, row, (uint64_t)k->n_in); for (int j = t; j < t + nt; j++) k->ys[j][r] = dotf(row, k->xf[j], k->n_in); }
             continue;
         }

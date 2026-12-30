@@ -456,7 +456,13 @@ ink2 *ink2_load(const char *path, int n_ctx, int threads, int batch) {
     if (m->looped) { m->lstart = (int)gguf_u64(g, KEY("loop.start"), 0); m->lend = (int)gguf_u64(g, KEY("loop.end"), 0); m->lcount = (int)gguf_u64(g, KEY("loop.count"), 1); }
     m->passes = envi("INK2_PASSES", m->lcount); if (m->passes < 1 || m->passes > m->lcount) m->passes = m->lcount; m->n_slot = m->n_layer + (m->looped ? (m->lcount - 1) * (m->lend - m->lstart) : 0);
     m->eos = (int)gguf_u64(g, "tokenizer.ggml.eos_token_id", 200006);
-    if (m->n_layer > MAXL || m->n_slot > MAXSLOT || m->n_exp > 256 || m->hd > 256) { fprintf(stderr, "ink2: unsupported size\n"); return NULL; }
+    if (m->n_layer <= 0 || m->n_layer > MAXL || m->n_embd <= 0 || m->block <= 0 ||
+        (m->n_layer + m->block - 1) / m->block >= 16 || m->n_slot <= 0 || m->n_slot > MAXSLOT ||
+        m->n_exp <= 0 || m->n_exp > 256 || m->n_used <= 0 || m->n_used > m->n_exp ||
+        m->hd <= 0 || m->hd > 256 ||
+        (m->looped && (m->lstart < 0 || m->lend <= m->lstart || m->lend > m->n_layer || m->lcount < 1))) {
+        fprintf(stderr, "ink2: unsupported size\n"); return NULL;
+    }
     if (tok_load(&m->tok, g)) return NULL;
     m->nth = threads; m->n_ctx = n_ctx; m->batch = batch > n_ctx ? n_ctx : batch; m->pool = pool_create(threads);
     m->fd_g = open(path, O_RDONLY | O_CLOEXEC);
@@ -494,8 +500,15 @@ ink2 *ink2_load(const char *path, int n_ctx, int threads, int batch) {
     const size_t B = (size_t)m->batch, E = (size_t)m->n_embd;
     m->scap = ((size_t)(m->n_slot * 2 + 40 + m->n_slot * 6) * E * 4 + (size_t)m->n_used * ((size_t)m->n_ff * 20 + E * 6) + 400000) * B + (96u << 20);
     m->sbuf = mmap(NULL, m->scap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m->sbuf == MAP_FAILED) { m->sbuf = NULL; fprintf(stderr, "ink2: out of memory allocating scratch buffer\n"); return NULL; }
     long av = mem_avail_mb(), cap = av - 2300; cap = cap < 1024 ? 1024 : cap > 3600 ? 3600 : cap;   /* more got Termux killed */
-    int ec = envi("FOLD8_EXPERT_CACHE_MB", (int)cap); m->ec = expert_cache_create((size_t)ec << 20); m->io = pfq_open(path, envi("INK2_IO_THREADS", 8));
+    int ec = envi("FOLD8_EXPERT_CACHE_MB", (int)cap);
+    if (ec <= 0 || (uint64_t)ec > (SIZE_MAX >> 20)) {
+        fprintf(stderr, "ink2: invalid FOLD8_EXPERT_CACHE_MB=%d\n", ec);
+        return NULL;
+    }
+    m->ec = expert_cache_create((size_t)ec << 20);
+    m->io = pfq_open(path, envi("INK2_IO_THREADS", 8));
     if (!m->ec || !m->io) return NULL;
     fprintf(stderr, "loaded %s: %s %d layers (%d visits, %d passes), embd %d, %d heads / %d KV, %d experts top-%d | %d threads, ctx %d, batch %d\n"
             "  dense %.2f GB pinned, KV up to %.0f MB, expert cache %d MB (%ld MB was available), %.1f s\n",

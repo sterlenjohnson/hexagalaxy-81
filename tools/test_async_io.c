@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /*
  * test_async_io.c - exercise src/async_io.c against a real model shard.
  *
@@ -259,6 +260,71 @@ int main(int argc, char **argv) {
                 afio_release(bio, slot);
             }
             afio_close(bio);
+        }
+    }
+
+    /* ---- file-boundary and range validation --------------------------- */
+    {
+        char path[] = "tools/out/test/async-io-empty-XXXXXX";
+        int tfd = mkstemp(path);
+        if (tfd < 0) {
+            fprintf(stderr, "empty-file mkstemp: %s\n", strerror(errno));
+            failures++;
+        } else {
+            close(tfd);
+            afio_t *empty = afio_open(path, 4096, AFIO_NO_DIRECT);
+            if (!empty) {
+                fprintf(stderr, "empty afio_open: %s\n", strerror(errno));
+                failures++;
+            } else {
+                if (afio_submit(empty, 0, 1) != -1 || afio_errno(empty) != EIO) {
+                    fprintf(stderr, "empty-file read was not rejected\n");
+                    failures++;
+                }
+                afio_close(empty);
+            }
+            unlink(path);
+        }
+    }
+    {
+        char path[] = "tools/out/test/async-io-bound-XXXXXX";
+        unsigned char tiny[16];
+        for (size_t i = 0; i < sizeof(tiny); i++) tiny[i] = (unsigned char)(i + 1);
+        int tfd = mkstemp(path);
+        if (tfd < 0 || write(tfd, tiny, sizeof(tiny)) != (ssize_t)sizeof(tiny)) {
+            fprintf(stderr, "boundary file creation failed\n");
+            if (tfd >= 0) close(tfd);
+            failures++;
+        } else {
+            close(tfd);
+            afio_t *bounds = afio_open(path, 4096, AFIO_NO_DIRECT);
+            if (!bounds) {
+                fprintf(stderr, "boundary afio_open: %s\n", strerror(errno));
+                failures++;
+            } else {
+                int s = afio_submit(bounds, 0, sizeof(tiny));
+                int slot = -1;
+                void *p = NULL;
+                size_t n = 0;
+                if (s < 0 || afio_wait(bounds, &slot, &p, &n) != 0 ||
+                    n != sizeof(tiny) || memcmp(p, tiny, sizeof(tiny)) != 0) {
+                    fprintf(stderr, "exact-EOF read failed\n");
+                    failures++;
+                } else {
+                    afio_release(bounds, slot);
+                }
+                if (afio_submit(bounds, sizeof(tiny), 1) != -1 ||
+                    afio_errno(bounds) != EIO) {
+                    fprintf(stderr, "past-EOF read was not rejected\n");
+                    failures++;
+                }
+                if (afio_submit(bounds, UINT64_MAX, 4096) != -1) {
+                    fprintf(stderr, "overflowing file range was not rejected\n");
+                    failures++;
+                }
+                afio_close(bounds);
+            }
+            unlink(path);
         }
     }
 

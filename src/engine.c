@@ -182,7 +182,7 @@ static int gm_read(engine *e, const int *ids, int n, int pos) {
     gme *g = e->m; const int B = gemma_batch(g->m);
     for (int i = 0, T; i < n; i += T) {
         T = n - i < B ? n - i : B;
-        if (i + T < n && ids[i + T] >= MEDIA_ID) { int w, h, k = media_place(ids[i + T] - MEDIA_ID, &w, &h); if (h > 1 && k > 0 && k < T) T -= k; }   /* a picture stays in one piece */
+        if (i + T < n && ids[i + T] >= MEDIA_ID && media_is_picture(ids[i + T] - MEDIA_ID)) { int w, h, k = media_place(ids[i + T] - MEDIA_ID, &w, &h); if (k > 0 && k < T) T -= k; }   /* a picture stays in one piece */
         if (gemma_eval(g->m, ids + i, T, pos + i, i + T == n, g->last)) return -1;
     }
     return 0;

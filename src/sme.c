@@ -38,6 +38,22 @@ static float pow2_scale(const float *x, int n, float *inv) {
     float m = vmaxvq_f32(vmaxq_f32(m0, m1));
     for (; i < n; i++) { float a = fabsf(x[i]); m = a > m ? a : m; }
     if (!(m > 0) || !isfinite(m)) { *inv = 1; return 1; }
+    /* Fast IEEE-754 exponent extraction for normal floats (avoids libm ilogbf/ldexpf). */
+    uint32_t bits;
+    memcpy(&bits, &m, 4);
+    int raw_e = (int)((bits >> 23) & 0xffu);
+    if (__builtin_expect(raw_e > 0 && raw_e < 255, 1)) {
+        int e = raw_e - 127;
+        int inv_e = e - 13 + 127;
+        int sc_e  = 13 - e + 127;
+        if (inv_e > 0 && inv_e < 255 && sc_e > 0 && sc_e < 255) {
+            uint32_t ib = (uint32_t)inv_e << 23, sb = (uint32_t)sc_e << 23;
+            float scv;
+            memcpy(inv, &ib, 4);
+            memcpy(&scv, &sb, 4);
+            return scv;
+        }
+    }
     int e = ilogbf(m);
     *inv = ldexpf(1.0f, e - 13);
     return ldexpf(1.0f, 13 - e);
@@ -131,20 +147,51 @@ void sme_gemm_panel(const uint16_t *ap, const float *sa, int T, int K,
     for (int t0 = 0; t0 < T; t0 += 2 * SME_TB) {
         const float16_t *a0 = (const float16_t *)ap + (size_t)(t0 / SME_TB) * kh * 2 * SME_TB;
         const float16_t *a1 = a0 + kh * 2 * SME_TB;
+        const int has_t1 = (t0 + SME_TB) < T;
+        const int has_w1 = nrows > SME_TB;
         svzero_za();
-        for (size_t kp = 0; kp < kh; kp++) {
-            size_t o = kp * 2 * SME_TB;
-            svfloat16_t va0 = svld1_f16(ph, a0 + o), va1 = svld1_f16(ph, a1 + o);
-            svfloat16_t vw0 = svld1_f16(ph, w0 + o), vw1 = svld1_f16(ph, w1 + o);
-            svmopa_za32_f16_m(0, ph, ph, va0, vw0);
-            svmopa_za32_f16_m(1, ph, ph, va0, vw1);
-            svmopa_za32_f16_m(2, ph, ph, va1, vw0);
-            svmopa_za32_f16_m(3, ph, ph, va1, vw1);
+        if (has_t1 && has_w1) {
+            for (size_t kp = 0; kp < kh; kp++) {
+                size_t o = kp * 2 * SME_TB;
+                svfloat16_t va0 = svld1_f16(ph, a0 + o), va1 = svld1_f16(ph, a1 + o);
+                svfloat16_t vw0 = svld1_f16(ph, w0 + o), vw1 = svld1_f16(ph, w1 + o);
+                svmopa_za32_f16_m(0, ph, ph, va0, vw0);
+                svmopa_za32_f16_m(1, ph, ph, va0, vw1);
+                svmopa_za32_f16_m(2, ph, ph, va1, vw0);
+                svmopa_za32_f16_m(3, ph, ph, va1, vw1);
+            }
+            SME_STORE_TILE(0, 0, 0);
+            SME_STORE_TILE(1, 0, 1);
+            SME_STORE_TILE(2, 1, 0);
+            SME_STORE_TILE(3, 1, 1);
+        } else if (has_w1) {
+            for (size_t kp = 0; kp < kh; kp++) {
+                size_t o = kp * 2 * SME_TB;
+                svfloat16_t va0 = svld1_f16(ph, a0 + o);
+                svfloat16_t vw0 = svld1_f16(ph, w0 + o), vw1 = svld1_f16(ph, w1 + o);
+                svmopa_za32_f16_m(0, ph, ph, va0, vw0);
+                svmopa_za32_f16_m(1, ph, ph, va0, vw1);
+            }
+            SME_STORE_TILE(0, 0, 0);
+            SME_STORE_TILE(1, 0, 1);
+        } else if (has_t1) {
+            for (size_t kp = 0; kp < kh; kp++) {
+                size_t o = kp * 2 * SME_TB;
+                svfloat16_t va0 = svld1_f16(ph, a0 + o), va1 = svld1_f16(ph, a1 + o);
+                svfloat16_t vw0 = svld1_f16(ph, w0 + o);
+                svmopa_za32_f16_m(0, ph, ph, va0, vw0);
+                svmopa_za32_f16_m(2, ph, ph, va1, vw0);
+            }
+            SME_STORE_TILE(0, 0, 0);
+            SME_STORE_TILE(2, 1, 0);
+        } else {
+            for (size_t kp = 0; kp < kh; kp++) {
+                size_t o = kp * 2 * SME_TB;
+                svfloat16_t va0 = svld1_f16(ph, a0 + o), vw0 = svld1_f16(ph, w0 + o);
+                svmopa_za32_f16_m(0, ph, ph, va0, vw0);
+            }
+            SME_STORE_TILE(0, 0, 0);
         }
-        SME_STORE_TILE(0, 0, 0);
-        if (nrows > SME_TB) SME_STORE_TILE(1, 0, 1);
-        SME_STORE_TILE(2, 1, 0);
-        if (nrows > SME_TB) SME_STORE_TILE(3, 1, 1);
     }
 }
 
@@ -213,20 +260,51 @@ void sme_gemm_panel_f32(const float *ap, int T, int K, const float *wp, int nrow
     const float *w0 = wp, *w1 = wp + (size_t)K * 16;
     for (int t0 = 0; t0 < T; t0 += 32) {
         const float *a0 = ap + (size_t)(t0 / 16) * K * 16, *a1 = a0 + (size_t)K * 16;
+        const int has_t1 = (t0 + SME_TB) < T;
+        const int has_w1 = nrows > SME_TB;
         svzero_za();
-        for (int k = 0; k < K; k++) {
-            size_t o = (size_t)k * 16;
-            svfloat32_t va0 = svld1_f32(p, a0 + o), va1 = svld1_f32(p, a1 + o);
-            svfloat32_t vw0 = svld1_f32(p, w0 + o), vw1 = svld1_f32(p, w1 + o);
-            svmopa_za32_f32_m(0, p, p, va0, vw0);
-            svmopa_za32_f32_m(1, p, p, va0, vw1);
-            svmopa_za32_f32_m(2, p, p, va1, vw0);
-            svmopa_za32_f32_m(3, p, p, va1, vw1);
+        if (has_t1 && has_w1) {
+            for (int k = 0; k < K; k++) {
+                size_t o = (size_t)k * 16;
+                svfloat32_t va0 = svld1_f32(p, a0 + o), va1 = svld1_f32(p, a1 + o);
+                svfloat32_t vw0 = svld1_f32(p, w0 + o), vw1 = svld1_f32(p, w1 + o);
+                svmopa_za32_f32_m(0, p, p, va0, vw0);
+                svmopa_za32_f32_m(1, p, p, va0, vw1);
+                svmopa_za32_f32_m(2, p, p, va1, vw0);
+                svmopa_za32_f32_m(3, p, p, va1, vw1);
+            }
+            SME_STORE_TILE_F32(0, 0, 0);
+            SME_STORE_TILE_F32(1, 0, 1);
+            SME_STORE_TILE_F32(2, 1, 0);
+            SME_STORE_TILE_F32(3, 1, 1);
+        } else if (has_w1) {
+            for (int k = 0; k < K; k++) {
+                size_t o = (size_t)k * 16;
+                svfloat32_t va0 = svld1_f32(p, a0 + o);
+                svfloat32_t vw0 = svld1_f32(p, w0 + o), vw1 = svld1_f32(p, w1 + o);
+                svmopa_za32_f32_m(0, p, p, va0, vw0);
+                svmopa_za32_f32_m(1, p, p, va0, vw1);
+            }
+            SME_STORE_TILE_F32(0, 0, 0);
+            SME_STORE_TILE_F32(1, 0, 1);
+        } else if (has_t1) {
+            for (int k = 0; k < K; k++) {
+                size_t o = (size_t)k * 16;
+                svfloat32_t va0 = svld1_f32(p, a0 + o), va1 = svld1_f32(p, a1 + o);
+                svfloat32_t vw0 = svld1_f32(p, w0 + o);
+                svmopa_za32_f32_m(0, p, p, va0, vw0);
+                svmopa_za32_f32_m(2, p, p, va1, vw0);
+            }
+            SME_STORE_TILE_F32(0, 0, 0);
+            SME_STORE_TILE_F32(2, 1, 0);
+        } else {
+            for (int k = 0; k < K; k++) {
+                size_t o = (size_t)k * 16;
+                svfloat32_t va0 = svld1_f32(p, a0 + o), vw0 = svld1_f32(p, w0 + o);
+                svmopa_za32_f32_m(0, p, p, va0, vw0);
+            }
+            SME_STORE_TILE_F32(0, 0, 0);
         }
-        SME_STORE_TILE_F32(0, 0, 0);
-        if (nrows > SME_TB) SME_STORE_TILE_F32(1, 0, 1);
-        SME_STORE_TILE_F32(2, 1, 0);
-        if (nrows > SME_TB) SME_STORE_TILE_F32(3, 1, 1);
     }
 }
 

@@ -17,7 +17,7 @@ typedef struct {
     unsigned char *blob; /* gate | up | down (legacy) or 3 aligned slots (zcopy) */
     size_t blob_cap;     /* allocated size of blob (>= bytes; recycled blobs) */
     size_t gate_bytes, up_bytes, down_bytes, bytes;
-    expert_weights w;
+    expert_weights *w;       /* stable across hash-table growth */
     uint32_t hits;
     uint64_t last_used;
     double heat;         /* log2(decayed use count) + tick / half-life; see ec_hl */
@@ -131,6 +131,18 @@ static void *ec_pin_provider(size_t bytes, int idx) {
     if (p == MAP_FAILED) { fprintf(stderr, "ec_pin: mmap %zu MB: %s\n", bytes >> 20, strerror(errno)); return NULL; }
     return p;
 }
+static int ec_arena_slack(size_t *out) {
+    const char *s = getenv("FOLD8_EC_ARENA_SLACK_MB");
+    if (!s || !*s) { *out = (size_t)128 << 20; return 0; }
+    if (*s == '-') return -1;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s || *end || v > (SIZE_MAX >> 20)) return -1;
+    *out = (size_t)v << 20;
+    return 0;
+}
+
 static int ar_init(struct expert_cache *c) {
     const char *ev = getenv("FOLD8_EC_ARENA");
     if (ev && atoi(ev) == 0) return -1;
@@ -140,24 +152,32 @@ static int ar_init(struct expert_cache *c) {
         expert_cache_set_arena_provider(ec_pin_provider, (size_t)smb << 20);
         fprintf(stderr, "ec_pin: expert cache arena in dma-buf (unswappable), %d MB segments\n", smb);
     }
-    size_t slack = (size_t)(getenv("FOLD8_EC_ARENA_SLACK_MB") ? atoi(getenv("FOLD8_EC_ARENA_SLACK_MB")) : 128) << 20;
+    size_t slack;
+    if (ec_arena_slack(&slack) || c->budget > SIZE_MAX - slack) return -1;
     size_t units = (c->budget + slack) / EC_AR_UNIT;
+    if (!units || units > SIZE_MAX - 63) return -1;
     units = (units + 63) & ~(size_t)63;
+    if (!units || units > SIZE_MAX / EC_AR_UNIT) return -1;
     if (ar_provider && ar_provider_max >= 64 * EC_AR_UNIT) {
         size_t su = ar_provider_max / EC_AR_UNIT / 64 * 64;
-        int ns = (int)((units + su - 1) / su);
-        if (ns > EC_AR_MAXSEG) return -1;
-        su = (units + ns - 1) / ns; su = (su + 63) & ~(size_t)63;
+        if (!su) return -1;
+        size_t ns = units / su + (units % su != 0);
+        if (ns < 1 || ns > EC_AR_MAXSEG) return -1;
+        su = units / ns + (units % ns != 0);
+        if (su > SIZE_MAX - 63) return -1;
+        su = (su + 63) & ~(size_t)63;
+        if (!su || su > SIZE_MAX / ns || su > SIZE_MAX / EC_AR_UNIT) return -1;
         units = su * ns;
+        if (units > SIZE_MAX / EC_AR_UNIT) return -1;
         uint64_t *map = (uint64_t *)calloc(units / 64, sizeof(uint64_t));
         if (!map) return -1;
-        for (int i = 0; i < ns; i++) {
-            c->ar_seg[i] = (unsigned char *)ar_provider(su * EC_AR_UNIT, i);
+        for (size_t i = 0; i < ns; i++) {
+            c->ar_seg[i] = (unsigned char *)ar_provider(su * EC_AR_UNIT, (int)i);
             if (!c->ar_seg[i]) { free(map); return -1; }   /* provider owns what it handed out */
         }
-        c->ar_nseg = ns; c->ar_seg_units = su; c->ar_provided = 1;
+        c->ar_nseg = (int)ns; c->ar_seg_units = su; c->ar_provided = 1;
         c->ar_base = c->ar_seg[0]; c->ar_units = units; c->ar_map = map; c->ar_rover = 0;
-        for (int i = 0; i < ns; i++) map[(i * su + su - 1) >> 6] |= 1ull << ((i * su + su - 1) & 63);
+        for (size_t i = 0; i < ns; i++) map[(i * su + su - 1) >> 6] |= 1ull << ((i * su + su - 1) & 63);
         c->ar_freed = units - ns;
         return 0;
     }
@@ -179,6 +199,7 @@ static void ar_set(struct expert_cache *c, size_t u0, size_t n, int v) {
     }
 }
 static unsigned char *ar_alloc(struct expert_cache *c, size_t sz, size_t *cap) {
+    if (sz > SIZE_MAX - (EC_AR_UNIT - 1)) return NULL;
     size_t n = (sz + EC_AR_UNIT - 1) / EC_AR_UNIT, U = c->ar_units;
     if (n == 0 || n > U) return NULL;
     if (c->ar_freed < 2 * n) return NULL;
@@ -409,9 +430,11 @@ expert_cache *expert_cache_create(size_t byte_budget) {
 
 void expert_cache_free(expert_cache *c) {
     if (!c) return;
-    for (size_t i = 0; i < c->slots; i++)
+    for (size_t i = 0; i < c->slots; i++) {
         if (c->entries[i].state == EC_USED && !in_arena(c, c->entries[i].blob))
             free(c->entries[i].blob);
+        free(c->entries[i].w);
+    }
     for (int i = 0; i < c->nfl; i++) free(c->fl_ptr[i]);
     if (c->ar_base) { if (!c->ar_provided) munmap(c->ar_base, c->ar_units * EC_AR_UNIT); free(c->ar_map); }
     free(c->entries);
@@ -435,7 +458,7 @@ static const expert_weights *lookup_impl(expert_cache *c, int layer, int expert,
     e->last_used = ++c->tick;
     ec_heat_use(c, e, 0);
     if (do_pin) e->pinned++;
-    return &e->w;
+    return e->w;
 }
 
 const expert_weights *expert_cache_lookup(expert_cache *c, int layer, int expert) {
@@ -457,7 +480,7 @@ const expert_weights *expert_cache_lookup_pin(expert_cache *c, int layer, int ex
 const expert_weights *expert_cache_peek(expert_cache *c, int layer, int expert) {
     if (!c || layer < 0 || expert < 0) return NULL;
     size_t i = find_index(c, layer, expert);
-    return i == SIZE_MAX ? NULL : &c->entries[i].w;
+    return i == SIZE_MAX ? NULL : c->entries[i].w;
 }
 
 const expert_weights *expert_cache_peek_pin(expert_cache *c, int layer, int expert) {
@@ -466,7 +489,7 @@ const expert_weights *expert_cache_peek_pin(expert_cache *c, int layer, int expe
     if (i == SIZE_MAX) return NULL;
     ec_entry *e = &c->entries[i];
     e->pinned++;
-    return &e->w;
+    return e->w;
 }
 
 int expert_cache_contains(const expert_cache *c, int layer, int expert) {
@@ -614,6 +637,8 @@ static int evict_one(expert_cache *c, const ec_entry *protect) {
     ghost_record(c, victim->layer, victim->expert, victim->hits);
     blob_put(c, victim->blob, victim->blob_cap);
     victim->blob = NULL;
+    free(victim->w);
+    victim->w = NULL;
     victim->state = EC_TOMB;
     c->count--;
     c->bytes -= victim->bytes;
@@ -650,12 +675,12 @@ static void fill_weights(ec_entry *e, unsigned char *blob, size_t gate_bytes,
     e->gate_bytes = gate_bytes;
     e->up_bytes = up_bytes;
     e->down_bytes = down_bytes;
-    e->w.gate = blob;
-    e->w.gate_bytes = gate_bytes;
-    e->w.up = blob ? blob + gate_bytes : NULL;
-    e->w.up_bytes = up_bytes;
-    e->w.down = blob ? blob + gate_bytes + up_bytes : NULL;
-    e->w.down_bytes = down_bytes;
+    e->w->gate = blob;
+    e->w->gate_bytes = gate_bytes;
+    e->w->up = blob ? blob + gate_bytes : NULL;
+    e->w->up_bytes = up_bytes;
+    e->w->down = blob ? blob + gate_bytes + up_bytes : NULL;
+    e->w->down_bytes = down_bytes;
 }
 
 int expert_cache_insert(expert_cache *c, int layer, int expert,
@@ -690,6 +715,11 @@ int expert_cache_insert(expert_cache *c, int layer, int expert,
             return -1;
         }
         ec_entry *e = &c->entries[idx];
+        if (e->pinned || e->in_flight) {
+            c->rejects++; /* pins and in-flight reservations own their lifetimes */
+            return -1;
+        }
+        if (!e->w) { c->rejects++; return -1; }
         unsigned char *blob = NULL;
         size_t bcap = 0;
         if (copy_slices(c, &blob, &bcap, gate, gate_bytes, up, up_bytes, down, down_bytes,
@@ -697,7 +727,7 @@ int expert_cache_insert(expert_cache *c, int layer, int expert,
             c->rejects++;
             return -1;
         }
-        while (c->bytes - e->bytes + total > c->budget) {
+        while (c->bytes - e->bytes > c->budget - total) {
             if (evict_one(c, e) != 0) {
                 blob_put(c, blob, bcap);
                 c->rejects++;
@@ -730,7 +760,7 @@ int expert_cache_insert(expert_cache *c, int layer, int expert,
     }
     /* evict first so a victim of the same expert type hands its blob to
      * the allocation below */
-    while (c->bytes + total > c->budget) {
+    while (c->bytes > c->budget - total) {
         if (evict_one(c, NULL) != 0) {
             c->rejects++;
             return -1;
@@ -740,6 +770,12 @@ int expert_cache_insert(expert_cache *c, int layer, int expert,
     size_t bcap = 0;
     if (copy_slices(c, &blob, &bcap, gate, gate_bytes, up, up_bytes, down, down_bytes,
                     total) != 0) {
+        c->rejects++;
+        return -1;
+    }
+    expert_weights *w = (expert_weights *)malloc(sizeof(*w));
+    if (!w) {
+        blob_put(c, blob, bcap);
         c->rejects++;
         return -1;
     }
@@ -759,6 +795,7 @@ int expert_cache_insert(expert_cache *c, int layer, int expert,
     }
 
     memset(slot, 0, sizeof(*slot));
+    slot->w = w;
     slot->state = EC_USED;
     slot->layer = layer;
     slot->expert = expert;
@@ -808,7 +845,9 @@ static int reserve_impl(expert_cache *c, int layer, int expert,
     size_t cap[3], total = 0;
     for (int i = 0; i < n; i++) {
         size_t pad = (size_t)(offs[i] & 4095u);
+        if (lens[i] > SIZE_MAX - pad) { c->rejects++; return -1; }
         size_t need = pad + lens[i];
+        if (need > SIZE_MAX - 4095u) { c->rejects++; return -1; }
         cap[i] = (need + 4095u) & ~(size_t)4095u;
         if (cap[i] > SIZE_MAX - total) { c->rejects++; return -1; }
         total += cap[i];
@@ -823,7 +862,7 @@ static int reserve_impl(expert_cache *c, int layer, int expert,
     }
     uint32_t credit = ghost_peek(c, layer, expert);
     if (table_reserve(c) != 0) { c->rejects++; return -1; }
-    while (c->bytes + total > c->budget) {
+    while (c->bytes > c->budget - total) {
         /* evict_one skips in_flight/pinned; -1 means everything left is
          * active - the read cannot be accommodated right now */
         if (evict_one(c, NULL) != 0) { c->rejects++; return -1; }
@@ -831,6 +870,12 @@ static int reserve_impl(expert_cache *c, int layer, int expert,
     size_t bcap = 0;
     unsigned char *blob = blob_get(c, total, &bcap);
     if (!blob) {
+        c->rejects++;
+        return -1;
+    }
+    expert_weights *w = (expert_weights *)malloc(sizeof(*w));
+    if (!w) {
+        blob_put(c, blob, bcap);
         c->rejects++;
         return -1;
     }
@@ -848,6 +893,7 @@ static int reserve_impl(expert_cache *c, int layer, int expert,
         i = (i + 1) & mask;
     }
     memset(slot, 0, sizeof(*slot));
+    slot->w = w;
     slot->state = EC_USED;
     slot->layer = layer;
     slot->expert = expert;
@@ -864,12 +910,12 @@ static int reserve_impl(expert_cache *c, int layer, int expert,
     slot->gate_bytes = n > 0 ? lens[0] : 0;
     slot->up_bytes = n > 1 ? lens[1] : 0;
     slot->down_bytes = n > 2 ? lens[2] : 0;
-    slot->w.gate = n > 0 ? (const void *)((unsigned char *)out[0].base + out[0].pad) : NULL;
-    slot->w.up = n > 1 ? (const void *)((unsigned char *)out[1].base + out[1].pad) : NULL;
-    slot->w.down = n > 2 ? (const void *)((unsigned char *)out[2].base + out[2].pad) : NULL;
-    slot->w.gate_bytes = slot->gate_bytes;
-    slot->w.up_bytes = slot->up_bytes;
-    slot->w.down_bytes = slot->down_bytes;
+    slot->w->gate = n > 0 ? (const void *)((unsigned char *)out[0].base + out[0].pad) : NULL;
+    slot->w->up = n > 1 ? (const void *)((unsigned char *)out[1].base + out[1].pad) : NULL;
+    slot->w->down = n > 2 ? (const void *)((unsigned char *)out[2].base + out[2].pad) : NULL;
+    slot->w->gate_bytes = slot->gate_bytes;
+    slot->w->up_bytes = slot->up_bytes;
+    slot->w->down_bytes = slot->down_bytes;
     slot->bytes = total;
     slot->hits = credit;
     slot->last_used = ++c->tick;
@@ -913,6 +959,8 @@ void expert_cache_abort(expert_cache *c, int layer, int expert) {
     if (!e->in_flight) return; /* defensive: only abort reserved keys */
     blob_put(c, e->blob, e->blob_cap);
     e->blob = NULL;
+    free(e->w);
+    e->w = NULL;
     e->in_flight = 0;
     e->state = EC_TOMB; /* tombstone keeps probe chains intact */
     c->count--;
@@ -937,7 +985,7 @@ void expert_cache_unpin(expert_cache *c, int layer, int expert) {
 
 size_t expert_cache_prefetch(const expert_cache *c, const expert_key *routed,
                              size_t n_routed, expert_key *out, size_t cap) {
-    if (!c || !routed || !out || cap == 0) return 0;
+    if (!c || !routed || !out || cap == 0 || cap > SIZE_MAX / sizeof(uint32_t)) return 0;
     uint32_t *scores = (uint32_t *)malloc(cap * sizeof(*scores));
     size_t nout = 0;
     for (size_t r = 0; r < n_routed; r++) {
@@ -999,9 +1047,34 @@ void expert_cache_stats_get(const expert_cache *c, expert_cache_stats *out) {
 
 size_t expert_cache_shrink(expert_cache *c, size_t new_budget) {
     if (!c) return 0;
-    if (new_budget < c->budget) c->budget = new_budget;
+    const size_t old_budget = c->budget;
+    const int shrink = new_budget < old_budget;
+    if (shrink) {
+        /* Pinned and in-flight entries cannot be evicted.  If they alone do
+         * not fit, leave the old budget intact rather than reporting a hard
+         * cap that the cache cannot satisfy. */
+        size_t protected_bytes = 0;
+        for (size_t i = 0; i < c->slots; i++) {
+            const ec_entry *e = &c->entries[i];
+            if (e->state != EC_USED || (!e->in_flight && !e->pinned)) continue;
+            if (protected_bytes > new_budget || e->bytes > new_budget - protected_bytes)
+                return 0;
+            protected_bytes += e->bytes;
+        }
+        c->budget = new_budget;
+    }
     while (c->bytes > c->budget) {
         if (evict_one(c, NULL) != 0) break;
+    }
+    if (c->bytes > c->budget) {
+        /* Defensive rollback for an eviction failure not caused by the
+         * protected-byte precheck above. */
+        if (shrink) c->budget = old_budget;
+    } else {
+        /* The old high-water mark may predate this smaller budget.  Clamp it
+         * only after eviction, and never let it fall below current bytes. */
+        if (c->peak > c->budget) c->peak = c->budget;
+        if (c->peak < c->bytes) c->peak = c->bytes;
     }
     size_t released = 0;
     while (c->nfl > 0) {

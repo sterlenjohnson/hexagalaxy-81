@@ -27,6 +27,12 @@ gemma_enc *gme_load(const char *path, int threads) {
 #define UV(k) (int)gguf_u64(g, "clip.vision." k, 0)
 #define UA(k) (int)gguf_u64(g, "clip.audio." k, 0)
     G->E = UV("embedding_length"); G->H = UV("attention.head_count"); G->L = UV("block_count"); G->ps = UV("patch_size"); G->dim = UV("projection_dim"); G->AE = UA("embedding_length"); G->AH = UA("attention.head_count"); G->AL = UA("block_count"); G->mel = UA("num_mel_bins");
+    if (G->E <= 0 || G->ps <= 0 || G->dim <= 0 ||
+        (!G->uni_v && (G->L <= 0 || G->L > 128 || G->H <= 0 || G->E % G->H != 0 || G->E / G->H > 256)) ||
+        (!G->uni_a && (G->AL <= 0 || G->AL > 128 || G->AE <= 0 || G->AH <= 0 || G->AE % G->AH != 0 || G->AE / G->AH > 256 || G->mel <= 0))) {
+        fprintf(stderr, "Gemma encoder: invalid dimensions in %s\n", path);
+        gguf_close(g); free(G); return NULL;
+    }
     enc_init(&G->e, threads); char b[96];
 #define N(s) (snprintf(b, sizeof b, "%s.blk.%d." s, w, i), b)
     if (G->uni_v) for (int i = 0; i < 3; i++) { snprintf(b, sizeof b, "v.patch_norm.%d.weight", i + 1); G->pn[i] = gf(G, b, 1); snprintf(b, sizeof b, "v.patch_norm.%d.bias", i + 1); G->pnb[i] = gf(G, b, 1); }

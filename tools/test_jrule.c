@@ -91,9 +91,30 @@ int main(void) {
     yes("{\"type\":\"array\",\"items\":true}", "[1]");
     yes("{\"anyOf\":[{\"const\":0},{\"const\":1},{\"const\":2},{\"const\":3},{\"const\":4},{\"const\":5},{\"const\":6},{\"const\":7},{\"const\":8},{\"const\":9},{\"const\":10},{\"const\":11},{\"const\":12}]}", "12");
     yes(NULL, "{\"a\":\"\\ud83d\\ude00\"}");
+    yes("{\"type\":\"string\"}", "\"\\u00ff\"");
+    yes("{\"type\":\"string\"}", "\"\\u1234\"");
+    yes("{\"type\":\"string\"}", "\"\xc4\x80\"");
+    yes("{\"type\":\"string\"}", "\"\\ud800\\udc00\"");
     yes("{\"type\":\"number\"}", "0"); yes("{\"type\":\"number\"}", "-0"); yes("{\"type\":\"number\"}", "0.0"); yes("{\"type\":\"number\"}", "0e0");
     no("{\"type\":\"number\"}", "00"); no("{\"type\":\"number\"}", "001"); no("{\"type\":\"number\"}", "-00"); no("{\"type\":\"number\"}", "00.1");
     no("{\"type\":\"integer\"}", "00"); no("{\"type\":\"integer\"}", "001"); no("{\"const\":0}", "00");
+
+    /* Exact numeric sets must discard impossible prefixes, while retaining
+     * equivalent decimal and exponent spellings. */
+    yes("{\"const\":7}", "7.0"); yes("{\"const\":7}", "70e-1");
+    yes("{\"const\":7}", "0.7e1"); yes("{\"const\":7}", "0.07e2");
+    yes("{\"const\":75}", "7.5e1"); no("{\"const\":7}", "0.07e1");
+    {
+        char e[200]; const char *schema = "{\"const\":7}";
+        jval_t *s = j_parse(schema, strlen(schema)); jrule *r = jrule_new(s, e, sizeof e);
+        if (jrule_fits(r, "8", 1)) { printf("FAIL impossible numeric prefix accepted\n"); bad_n++; }
+        jrule_take(r, "0.07e", 5);
+        if (jrule_fits(r, "1", 1)) { printf("FAIL impossible exponent prefix accepted\n"); bad_n++; }
+        if (!jrule_fits(r, "2", 1)) { printf("FAIL viable exponent prefix rejected\n"); bad_n++; }
+        jrule_take(r, "2", 1);
+        if (!jrule_complete(r)) { printf("FAIL equivalent numeric value refused\n"); bad_n++; }
+        jrule_free(r); j_free(s);
+    }
 
     /* Already-seen keys under additionalProperties:false must be rejected on their first distinguishing byte, not only at the closing quote. */
     {
@@ -103,6 +124,20 @@ int main(void) {
         if (jrule_fits(r, "a", 1)) { printf("FAIL duplicate key prefix accepted\n"); bad_n++; }
         if (!jrule_fits(r, "n", 1)) { printf("FAIL unseen key prefix rejected\n"); bad_n++; }
         jrule_free(r); j_free(s);
+    }
+
+    /* Billion-laughs diamond DAG ($ref/anyOf) must finish in linear time, not O(2^40). */
+    {
+        sb_t s; sb_init(&s);
+        sb_append(&s, "{\"$ref\":\"#/$defs/d0\",\"$defs\":{");
+        for (int i = 0; i < 40; i++) {
+            if (i) sb_append_char(&s, ',');
+            sb_printf(&s, "\"d%d\":{\"anyOf\":[{\"$ref\":\"#/$defs/d%d\"},{\"$ref\":\"#/$defs/d%d\"}]}", i, i + 1, i + 1);
+        }
+        sb_append(&s, ",\"d40\":{\"type\":\"integer\"}}}");
+        yes(s.data, "42");
+        no(s.data, "\"not-int\"");
+        sb_free(&s);
     }
 
     printf(bad_n ? "%d FAILED\n" : "jrule: ok\n", bad_n); return bad_n != 0;

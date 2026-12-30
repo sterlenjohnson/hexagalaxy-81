@@ -13,8 +13,13 @@ static long avail_mb(void) {
     fclose(f); return kb < 0 ? -1 : kb / 1024;
 }
 int session_init(session *s, engine *e) {
-    const char *v = getenv("FOLD8_CKPTS"); memset(s, 0, sizeof *s);
-    s->e = e; s->ids = calloc((size_t)e->n_ctx + 32, sizeof(int));
+    if (!s) return -1;
+    memset(s, 0, sizeof *s);
+    if (!e || e->n_ctx <= 0) return -1;
+    size_t nctx = (size_t)e->n_ctx;
+    if (nctx > SIZE_MAX / sizeof(int) - 32) return -1;
+    const char *v = getenv("FOLD8_CKPTS");
+    s->e = e; s->ids = calloc(nctx + 32, sizeof(int));
     s->max_ck = v && *v ? atoi(v) : 3; if (s->max_ck > SESSION_CKPTS) s->max_ck = SESSION_CKPTS;
     return s->ids ? 0 : -1;
 }
@@ -58,43 +63,73 @@ static void ck_save(session *s, int pos, int start) {
     k->pos = pos; k->n = need; k->start = start; k->used = ++s->clock;
 }
 
-int session_read(session *s, const int *ids, int np, int head) {
-    engine *e = s->e; int same = 0, from = 0; session_ck *k = NULL;
-    while (same < s->n && same < np && s->ids[same] == ids[same]) same++;
-    /* at least one token is read, for its output; a checkpoint has the output stored */
-    const int to = same < np ? same : np - 1;
-    if (s->n > 0 && to > 0 && e->back(e, s->n, to)) from = to;
-    /* another conversation: write this one down while its rows are still there */
-    if (s->dir) { int lost = 0; for (int i = 0; i < SESSION_CKPTS; i++) lost |= s->ck[i].pos > same; if (lost) session_flush(s); }
-    for (int i = 0; i < SESSION_CKPTS; i++) {
-        if (s->ck[i].pos > same) s->ck[i].pos = 0;                      /* its rows are about to be overwritten */
-        else if (s->ck[i].pos > from) { k = &s->ck[i]; from = k->pos; }
-    }
-    s->n = 0;                                                           /* unknown if anything below fails */
-    const int f = s->dir ? sd_find(s, ids, np) : -1;
-    if (f >= 0 && s->file[f].n >= from + SD_MIN) {
-        const int n = s->file[f].n, start = s->file[f].start; void *buf = NULL; size_t bytes = 0;
-        if (sd_load(s, f, &buf, &bytes)) return session_read(s, ids, np, head);          /* s->n is 0 and the file is gone */
-        session_ck *disk_k = ck_slot(s, n, bytes);
-        if (disk_k) { free(disk_k->buf); *disk_k = (session_ck){ n, start, bytes, bytes, buf, 0 }; k = disk_k; }
-        else {
-            k = NULL;
-            /* sd_load restored the rows; the recurrent state is separate and must be loaded even
-             * when there is no checkpoint slot in which to keep its buffer. */
-            if (e->state(e, ST_LOAD, n, buf) != bytes) { free(buf); session_drop(s); return -1; }
-            free(buf);
+static int session_read_inner(session *s, const int *ids, int np, int head) {
+    if (!s || !ids || np <= 0) return -1;
+    engine *e = s->e;
+    /* A full-context prompt leaves no room for the output token required by
+     * generation.  The server already rejects this boundary; keep the public
+     * session contract consistent with the disk format, which only stores
+     * checkpoints strictly inside the context. */
+    if (!e || !s->ids || e->n_ctx <= 0 || np >= e->n_ctx ||
+        (size_t)np > (size_t)e->n_ctx + 32 || !e->read || !e->back ||
+        (s->dir && (!e->state || !e->rows))) return -1;
+
+    /* Damaged files are removed and transient ones are skipped for this pass.
+     * Retry iteratively with a finite budget instead of recursing once for
+     * every bad cache entry. */
+    const size_t retry_limit = (size_t)s->n_file + SESSION_CKPTS;
+    for (size_t retries = 0;;) {
+        int same = 0, from = 0; session_ck *k = NULL;
+        while (same < s->n && same < np && s->ids[same] == ids[same]) same++;
+        /* at least one token is read, for its output; a checkpoint has the output stored */
+        const int to = same < np ? same : np - 1;
+        if (s->n > 0 && to > 0 && e->back(e, s->n, to)) from = to;
+        /* another conversation: write this one down while its rows are still there */
+        if (s->dir) { int lost = 0; for (int i = 0; i < SESSION_CKPTS; i++) lost |= s->ck[i].pos > same; if (lost) session_flush(s); }
+        for (int i = 0; i < SESSION_CKPTS; i++) {
+            if (s->ck[i].pos > same) s->ck[i].pos = 0;                  /* its rows are about to be overwritten */
+            else if (s->ck[i].pos > from) { k = &s->ck[i]; from = k->pos; }
         }
-        from = n;                           /* also works when in-memory checkpoints are disabled */
+        s->n = 0;                                                       /* unknown if anything below fails */
+        const int f = s->dir ? sd_find(s, ids, np) : -1;
+        if (f >= 0 && s->file[f].n >= from + SD_MIN) {
+            const int n = s->file[f].n, start = s->file[f].start; void *buf = NULL; size_t bytes = 0;
+            if (sd_load(s, f, &buf, &bytes)) {
+                if (retries >= retry_limit) { session_drop(s); return -1; }
+                retries++;
+                continue;                                               /* s->n is 0; retry without this entry */
+            }
+            session_ck *disk_k = ck_slot(s, n, bytes);
+            if (disk_k) { free(disk_k->buf); *disk_k = (session_ck){ n, start, bytes, bytes, buf, 0 }; k = disk_k; }
+            else {
+                k = NULL;
+                /* sd_load restored the rows; the recurrent state is separate and must be loaded even
+                 * when there is no checkpoint slot in which to keep its buffer. */
+                if (e->state(e, ST_LOAD, n, buf) != bytes) { free(buf); session_drop(s); return -1; }
+                free(buf);
+            }
+            from = n;                           /* also works when in-memory checkpoints are disabled */
+        }
+        if (k) { if (e->state(e, ST_LOAD, k->pos, k->buf) != k->n) { session_drop(s); return -1; } k->used = ++s->clock; }
+        int pos = from;
+        if (head >= 64 && head < np && pos < head) {
+            if (e->read(e, ids + pos, head - pos, pos)) { session_drop(s); return -1; }
+            pos = head; ck_save(s, pos, 1);
+        }
+        if (pos < np && e->read(e, ids + pos, np - pos, pos)) { session_drop(s); return -1; }
+        memcpy(s->ids, ids, sizeof(int) * (size_t)np); s->n = np;
+        ck_save(s, np, 0);
+        if (s->dir && s->max_ck < 1) sd_save_now(s, np, 0);
+        return from;
     }
-    if (k) { if (e->state(e, ST_LOAD, k->pos, k->buf) != k->n) { session_drop(s); return -1; } k->used = ++s->clock; }
-    int pos = from;
-    if (head >= 64 && head < np && pos < head) {
-        if (e->read(e, ids + pos, head - pos, pos)) { session_drop(s); return -1; }
-        pos = head; ck_save(s, pos, 1);
-    }
-    if (pos < np && e->read(e, ids + pos, np - pos, pos)) { session_drop(s); return -1; }
-    memcpy(s->ids, ids, sizeof(int) * (size_t)np); s->n = np;
-    ck_save(s, np, 0);
-    if (s->dir && s->max_ck < 1) sd_save_now(s, np, 0);
-    return from;
+}
+
+int session_read(session *s, const int *ids, int np, int head) {
+    /* A transient disk failure is suppressed only for this retry pass.  Clear
+     * the marks on both success and failure so the next request can retry the
+     * file instead of permanently losing its cache metadata. */
+    sd_clear_skips(s);
+    const int rc = session_read_inner(s, ids, np, head);
+    sd_clear_skips(s);
+    return rc;
 }

@@ -30,9 +30,10 @@ fold8: $(SRC) $(HDR) src/sme.o $(TP)
 #                  ggml's reference decoders (GGML_BASE); parts without them are left out
 TDIR = tools/out/test
 TCFLAGS = -O3 -march=armv8.2-a+fp16+dotprod+i8mm+bf16 -fno-math-errno -fno-trapping-math -pthread -Isrc -Wall -Wno-unused-function -Wno-implicit-const-int-float-conversion
-TLIB = $(addprefix $(TDIR)/lib/,pool.o qmat.o gguf.o async_io.o expert_cache.o kv_cache.o telemetry.o vk.o) src/sme.o
+TLIB = $(addprefix $(TDIR)/lib/,pool.o qmat.o gguf.o async_io.o prefetch.o expert_cache.o kv_cache.o telemetry.o vk.o) src/sme.o
 TESTS_MODEL = test_kernels test_formats test_vk
 TESTS = $(filter-out $(TESTS_MODEL),$(patsubst tools/%.c,%,$(wildcard tools/test_*.c)))
+TESTS += test_cli
 # these include src/quant.c to reach its static functions
 TESTS_OWNQ = test_bf16_dot test_deq_exact test_iq1_int8 test_km_unpack test_prefill_fused
 MODEL ?= $(HOME)/models/qwen4/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf
@@ -55,8 +56,19 @@ $(TDIR)/%: tools/%.c $(TDIR)/lib/quant.o $(TLIB)
 # test_engine includes the engine and uses section garbage collection for its unused model backends.
 $(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c src/json.c src/prompt_draft.h src/thermal.h src/cpu_gov.h src/cpu_limit.h $(TDIR)/lib/pool.o
 	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< $(TDIR)/lib/pool.o -Wl,--gc-sections -lm -ldl
+$(TDIR)/test_media: tools/test_media.c src/media.c $(HDR)
+	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections -lm -ldl
+$(TDIR)/test_cli: tools/test_cli.sh fold8
+	cp $< $@
+	chmod +x $@
 
 # tests that include src/*.c directly track those implementations too.
+$(TDIR)/test_async_io_fallback: tools/test_async_io_fallback.c src/async_io.c src/async_io.h
+	$(CC) $(TCFLAGS) -o $@ tools/test_async_io_fallback.c src/async_io.c -Wl,--wrap=pread -Wl,--wrap=close -lm -ldl
+$(TDIR)/test_server_http: tools/test_server_http.c src/server.c src/server.h src/json.c src/json.h $(HDR)
+	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections -lm -ldl
+$(TDIR)/test_sampler: tools/test_sampler.c src/qwen4.c src/qwen4.h $(HDR)
+	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections -lm -ldl
 $(TDIR)/test_session: src/session.c src/session.h src/session_disk.h src/state.h
 $(TDIR)/test_jrule: src/jrule.c src/jrule.h src/json.c src/json.h
 $(TDIR)/test_chat: src/chat.c src/chat.h src/json.c src/json.h src/tok.c src/tok.h
@@ -70,11 +82,11 @@ $(TDIR)/random.bin:
 	head -c 25165824 /dev/urandom > $@
 
 test: $(addprefix $(TDIR)/,$(TESTS)) $(TDIR)/random.bin
-	@ARGS_test_async_io=$(TDIR)/random.bin sh tools/run_tests.sh $(TDIR) $(TESTS)
+	@ARGS_test_async_io="$(TDIR)/random.bin" ARGS_test_cli_1="./fold8" sh tools/run_tests.sh $(TDIR) $(TESTS)
 
 TM = $(if $(wildcard $(MODEL)),test_kernels) $(if $(wildcard $(GGML_BASE)),test_formats) test_vk
 test-model: $(addprefix $(TDIR)/,$(TM))
-	@ARGS_test_kernels="$(MODEL) $(TENSOR)" sh tools/run_tests.sh $(TDIR) $(TM)
+	@ARGS_test_kernels_1="$(MODEL)" ARGS_test_kernels_2="$(TENSOR)" sh tools/run_tests.sh $(TDIR) $(TM)
 
 clean:
 	rm -f fold8 src/sme.o $(TP)

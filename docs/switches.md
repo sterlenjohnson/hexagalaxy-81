@@ -9,7 +9,7 @@ Single reference table of active environment switches and runtime controls acros
 | `-t <f>` | `FOLD8_THREADS` | `min(CPUs, 6)` | Integer or continuous fractional CPUs (`0.01..max`, e.g. `4.25` = 425% CPU) |
 | `--prefill-t <f>` | `FOLD8_PREFILL_T` | same as `-t` | Separate CPU budget during prompt prefill |
 | `--decode-t <f>` | `FOLD8_DECODE_T` | same as `-t` | Separate CPU budget during token generation |
-| `--cpu-limit <v>` | `FOLD8_CPU_LIMIT` | off | Docker-style duty cap (`50%` or `3.0` CPUs with full-width bursts) |
+| `--cpu-limit <v>` | `FOLD8_CPU_LIMIT` | off | Docker-style duty cap (`50%` of the phase budget, after `--cpu-dyn-max` in dynamic modes, or `3.0` CPUs); binding caps use full-width bursts in fractional/HYBRID mode |
 | `--cpu-period <ms>` | `FOLD8_CPU_PERIOD` | `25` | Barrier-aligned pacing window in ms |
 | `--cpu-dyn[=<m>]` | `FOLD8_CPU_DYN` | off | Continuous `.01`-precision dynamic thermal + context governor (`balanced` or `cool`) |
 | `--cpu-dyn-style <s>` | `FOLD8_CPU_DYN_STYLE` | `fractional` | `fractional` (`ceil(t)` active threads), `threads` (int only), or `duty` (full-width burst) |

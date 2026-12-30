@@ -260,6 +260,65 @@ static int frame_matches_key(const frame *f, const num_key *key) {
     __int128 e = (__int128)number_exponent(f) - n->frac + (int64_t)(n->len - 1 - last);
     return e == key->exp;
 }
+/* A numeric set contains exact values, not merely numbers with a valid syntax.
+ * Keep a prefix only while at least one key can still be produced by appending
+ * a valid suffix.  In particular, do not let an impossible exponent grow for
+ * an unbounded amount of input. */
+static int number_exponent_prefix(const frame *f, __int128 need) {
+    const num_state *n = &f->num;
+    if (need < -(__int128)INT64_MAX || need > (__int128)INT64_MAX) return 0;
+    if (f->sub == 6) return 1;                 /* sign and digits are still open */
+    if (f->sub == 7) return need == 0 || ((need < 0) == (int)n->exp_neg);
+    if (f->sub != 8 || n->exp_overflow) return 0;
+    if (need == 0) return n->exp == 0;         /* appended digits cannot reduce it */
+    if ((need < 0) != (int)n->exp_neg) return 0;
+    __int128 magnitude = need < 0 ? -need : need;
+    /* Appending k exponent digits to magnitude m gives m*10^k + x,
+     * where 0 <= x < 10^k.  Twenty places cover every int64 magnitude. */
+    __int128 scale = 1;
+    for (int k = 0; k < 20; k++) {
+        const __int128 base = (__int128)n->exp * scale;
+        if (magnitude < base) return 0;
+        if (magnitude < base + scale) return 1;
+        scale *= 10;
+    }
+    return 0;
+}
+static int number_key_prefix(const num_key *key, const frame *f) {
+    const num_state *n = &f->num;
+    if (key->zero) {
+        for (size_t i = 0; i < n->len; i++) if (n->digits[i] != '0') return 0;
+        return 1;                              /* zero ignores sign and exponent */
+    }
+    if (f->sub == 1) { if (!key->negative) return 0; }
+    else if (f->sub != 0 && n->negative != key->negative) return 0;
+
+    size_t first = 0;
+    while (first < n->len && n->digits[first] == '0') first++;
+    if (first == n->len) return f->sub < 6;     /* no coefficient digits after e */
+    const size_t len = strlen(key->core);
+    /* A final nonzero coefficient is zero* + key->core + zero*.  The first
+     * nonzero digit fixes the number of leading zeroes. */
+    for (size_t i = 0; i < n->len; i++) {
+        const char want = i < first ? '0' : i - first < len ? key->core[i - first] : '0';
+        if (n->digits[i] != want) return 0;
+    }
+    if (f->sub < 6) return 1;                  /* a decimal point/exponent is still open */
+    if (n->len - first < len || n->frac < 0 || (__int128)n->frac > (__int128)n->len) return 0;
+
+    /* With no more coefficient digits, the decimal position and exponent are
+     * fixed.  For 0^a core 0^b with q integer digits, the required explicit
+     * exponent is key->exp + a + len(core) - q. */
+    const __int128 q = (__int128)n->len - n->frac;
+    if (q <= 0 || q > (__int128)n->len || (first && q != 1)) return 0;
+    const __int128 need = (__int128)key->exp + (__int128)first + (__int128)len - q;
+    return number_exponent_prefix(f, need);
+}
+static int number_prefix(const node *v, const frame *f) {
+    if (v->type != N_NUMSET) return 1;
+    for (int i = 0; i < v->n; i++) if (number_key_prefix(&v->keys[i], f)) return 1;
+    return 0;
+}
 static int number_valid(const node *v, const frame *f) {
     if (!number_syntax_done(f)) return 0;
     if (v->type == N_INT) return number_integer(f);
@@ -305,7 +364,10 @@ static int sibling_keyword(const jval_t *s, const char *keep) {
     for (size_t i = 0; i < s->count; i++) if (strcmp(s->keys[i], keep) && !annotation(s->keys[i])) return 1;
     return 0;
 }
+#define JRULE_MAX_NODES 8192
+#define JRULE_MAX_ALTS  1024
 static int add(jrule *r, int type, const jval_t *from) {
+    if (r->n >= JRULE_MAX_NODES) return bad(r, "schema has too many nodes", NULL);
     node *v = (node *)realloc(r->v, sizeof *v * (size_t)(r->n + 1));
     const jval_t **f = (const jval_t **)realloc(r->from, sizeof *f * (size_t)(r->n + 1));
     if (!v || !f) abort();
@@ -358,6 +420,7 @@ static char *name_text_n(const char *k, size_t n) {
 static char *name_text(const char *k) { return name_text_n(k, strlen(k)); }
 static int lit(jrule *r, const jval_t *from, const jval_t *const *v, size_t n) {
     const int i = add(r, N_LIT, from);
+    if (i < 0) return -1;
     char **t = (char **)calloc(n + 1, sizeof *t);
     if (!t) abort();
     for (size_t k = 0; k < n; k++) {
@@ -378,6 +441,7 @@ static int lit(jrule *r, const jval_t *from, const jval_t *const *v, size_t n) {
 }
 static int words(jrule *r, const char *a, const char *b) {
     const int i = add(r, N_LIT, NULL);
+    if (i < 0) return -1;
     char **t = (char **)calloc(3, sizeof *t);
     if (!t) abort();
     t[0] = strdup(a);
@@ -388,6 +452,7 @@ static int words(jrule *r, const char *a, const char *b) {
 }
 static int numset(jrule *r, const jval_t *from, const jval_t *const *values, size_t n) {
     const int i = add(r, N_NUMSET, from);
+    if (i < 0) return -1;
     num_key *keys = (num_key *)calloc(n, sizeof *keys);
     if (!keys) abort();
     for (size_t k = 0; k < n; k++) {
@@ -471,6 +536,7 @@ static int validate_keywords(jrule *r, const jval_t *s) {
 }
 static int object_node(jrule *r, const jval_t *from, char **names, int *kids, int *required, int n, int more) {
     const int i = add(r, N_OBJ, from);
+    if (i < 0) return -1;
     node *v = &r->v[i];
     v->text = (char **)calloc((size_t)n + 1, sizeof *v->text);
     v->kid = (int *)calloc((size_t)n + 1, sizeof *v->kid);
@@ -542,12 +608,13 @@ static int one_type(jrule *r, const jval_t *s, const char *t, int depth) {
     if (!strcmp(t, "string")) {
         int min, max;
         if (limit(s, "minLength", 0, &min) < 0 || limit(s, "maxLength", -1, &max) < 0 || (max >= 0 && min > max)) return bad(r, "invalid string length limits", NULL);
-        const int i = add(r, N_STR, NULL); r->v[i].min = min; r->v[i].max = max; return i;
+        const int i = add(r, N_STR, NULL); if (i < 0) return -1; r->v[i].min = min; r->v[i].max = max; return i;
     }
     if (!strcmp(t, "array")) {
         int min, max;
         if (limit(s, "minItems", 0, &min) < 0 || limit(s, "maxItems", -1, &max) < 0 || (max >= 0 && min > max)) return bad(r, "invalid array item limits", NULL);
         const int i = add(r, N_ARR, NULL);
+        if (i < 0) return -1;
         r->v[i].min = min; r->v[i].max = max;
         const jval_t *it = j_get(s, "items");
         int k = 0;                                               /* omitted items means any JSON value */
@@ -560,6 +627,7 @@ static int one_type(jrule *r, const jval_t *s, const char *t, int depth) {
 }
 static int or_node(jrule *r, const jval_t *from, int *kids, int n) {
     const int i = add(r, N_OR, from);
+    if (i < 0) return -1;
     int *copy = (int *)calloc((size_t)n, sizeof *copy);
     if (!copy) abort();
     memcpy(copy, kids, (size_t)n * sizeof *copy);
@@ -584,7 +652,7 @@ static int either_types(jrule *r, const jval_t *from, const jval_t *s, const jva
 }
 static int either_schemas(jrule *r, const jval_t *from, const jval_t *list, int depth) {
     if (list->type != J_ARR || !list->count) return bad(r, "an empty list of alternatives", NULL);
-    if (list->count > INT_MAX) return bad(r, "too many alternatives", NULL);
+    if (list->count > JRULE_MAX_ALTS) return bad(r, "too many alternatives", NULL);
     int *kids = (int *)calloc(list->count, sizeof *kids);
     if (!kids) abort();
     for (size_t k = 0; k < list->count; k++) {
@@ -605,6 +673,7 @@ static int all_types(jrule *r, const jval_t *s, int depth) {
     return or_node(r, s, kids, 6);
 }
 static int scalar_or_number(jrule *r, const jval_t *from, const jval_t *const *values, size_t n) {
+    if (n > JRULE_MAX_ALTS) return bad(r, "too many enum alternatives", NULL);
     int *kids = (int *)calloc(n, sizeof *kids);
     if (!kids) abort();
     int count = 0;
@@ -671,6 +740,7 @@ static int build(jrule *r, const jval_t *s, int depth) {
     /* An alias reserves the schema before its children are built.  Recursive
      * references therefore find this node instead of recursing in the compiler. */
     const int slot = add(r, N_ALIAS, s);
+    if (slot < 0) return -1;
     r->v[slot].kid = (int *)calloc(1, sizeof(int));
     if (!r->v[slot].kid) abort();
     r->v[slot].n = 1;
@@ -813,16 +883,15 @@ static int string_byte(frame *f, int c, int max) {
     return 0;
 }
 static void step(jrule *r, const way *w0, int c, ways *o);
-typedef struct begin_stack { int nd; const struct begin_stack *prev; } begin_stack;
-static void begin(jrule *r, const way *w0, int nd, int c, ways *o, const begin_stack *stack) {
+static void begin_dfs(jrule *r, const way *w0, int nd, int c, ways *o, uint64_t *vis) {
     if (nd < 0 || nd >= r->n) return;
-    for (const begin_stack *s = stack; s; s = s->prev) if (s->nd == nd) return;
+    if (vis[nd >> 6] & (1ULL << (nd & 63))) return;
+    vis[nd >> 6] |= (1ULL << (nd & 63));
     const node *v = &r->v[nd];
     if (v->type == N_NEVER) return;
     if (v->type == N_ALIAS || v->type == N_OR) {
-        begin_stack here = { nd, stack };
-        if (v->type == N_ALIAS) begin(r, w0, v->kid[0], c, o, &here);
-        else for (int i = 0; i < v->n; i++) begin(r, w0, v->kid[i], c, o, &here);
+        if (v->type == N_ALIAS) begin_dfs(r, w0, v->kid[0], c, o, vis);
+        else for (int i = 0; i < v->n; i++) begin_dfs(r, w0, v->kid[i], c, o, vis);
         return;
     }
     way w;
@@ -843,9 +912,16 @@ static void begin(jrule *r, const way *w0, int nd, int c, ways *o, const begin_s
         if (narrow(v, f, c)) keep(o, &w);
     } else if (any || v->type == N_NUM || v->type == N_INT || v->type == N_NUMSET) {
         f->ph = F_NUM;
-        if (in_number(f, c, v->type == N_INT, v->type == N_NUMSET)) keep(o, &w);
+        if (in_number(f, c, v->type == N_INT, v->type == N_NUMSET) && number_prefix(v, f)) keep(o, &w);
     }
     way_free(&w);
+}
+static void begin(jrule *r, const way *w0, int nd, int c, ways *o) {
+    uint64_t vis[(JRULE_MAX_NODES + 63) / 64];
+    const size_t nwords = ((size_t)r->n + 63u) >> 6;
+    if (nwords > sizeof vis / sizeof *vis) return;
+    memset(vis, 0, nwords * sizeof *vis);
+    begin_dfs(r, w0, nd, c, o, vis);
 }
 static void step(jrule *r, const way *w0, int c, ways *o) {
     if (w0->done) {
@@ -861,7 +937,7 @@ static void step(jrule *r, const way *w0, int c, ways *o) {
     const node *v = &r->v[f->node];
     switch (f->ph) {
     case F_VAL:
-        begin(r, &w, f->node, c, o, NULL);
+        begin(r, &w, f->node, c, o);
         break;
     case F_OPEN: case F_NEXT: case F_COMMA:
         if (c == '}' && f->ph != F_COMMA) {
@@ -910,7 +986,7 @@ static void step(jrule *r, const way *w0, int c, ways *o) {
             if (push(&w, items, F_VAL)) keep(o, &w);
         } else {
             f->ph = F_ANEXT; f->pos = 1;
-            if (push(&w, items, F_VAL)) begin(r, &w, items, c, o, NULL);
+            if (push(&w, items, F_VAL)) begin(r, &w, items, c, o);
         }
         break;
     }
@@ -920,8 +996,9 @@ static void step(jrule *r, const way *w0, int c, ways *o) {
         } else if (string_byte(f, c, v->type == N_STR ? v->max : -1)) keep(o, &w);
         break;
     case F_NUM:
-        if (in_number(f, c, v->type == N_INT, v->type == N_NUMSET)) keep(o, &w);
-        else if (number_valid(v, f)) { pop(&w); step(r, &w, c, o); }
+        if (in_number(f, c, v->type == N_INT, v->type == N_NUMSET)) {
+            if (number_prefix(v, f)) keep(o, &w);
+        } else if (number_valid(v, f)) { pop(&w); step(r, &w, c, o); }
         break;
     case F_LIT: {
         const int end = !v->text[f->lo][f->pos];
@@ -1052,6 +1129,67 @@ static int completion_cp(jrule *r, jcanon c, const ways *w, uint32_t cp) {
     ways_free(&nw);
     return ok;
 }
+static int scalar_in_range(uint32_t lo, uint32_t hi, uint32_t *cp) {
+    if (lo > hi) return 0;
+    if (lo < 0xD800 || lo > 0xDFFF) { *cp = lo; return 1; }
+    if (hi >= 0xE000) { *cp = 0xE000; return 1; }
+    return 0;
+}
+/* Find one scalar compatible with a pending canonical escape or UTF-8
+ * sequence.  This is used only for ways which accept arbitrary string data. */
+static int completion_any_cp(jcanon c, uint32_t *cp) {
+    if (c.utf8) {
+        uint32_t lo = c.cp, hi = c.cp;
+        for (int i = 0; i < c.utf8; i++) {
+            const unsigned dlo = i ? 0 : c.lo - 0x80, dhi = i ? 63 : c.hi - 0x80;
+            lo = (lo << 6) | dlo; hi = (hi << 6) | dhi;
+        }
+        const uint32_t min = c.total == 2 ? 0x80 : c.total == 3 ? 0x800 : 0x10000;
+        if (lo < min) lo = min;
+        if (hi > 0x10FFFF) hi = 0x10FFFF;
+        return scalar_in_range(lo, hi, cp);
+    }
+    if (c.mode == 2) { *cp = '\n'; return 1; }
+    if (c.mode == 4) {
+        *cp = 0x10000 + ((c.high - 0xD800) << 10);
+        return 1;
+    }
+    if (c.mode == 3 || c.mode == 5 || c.mode == 6) {
+        /* mode 5 has consumed the second backslash but not its 'u'; the
+         * previous high-surrogate digit count is stale there. */
+        const int digits = c.mode == 5 ? 0 : c.digits;
+        if (digits < 0 || digits > 3) return 0;
+        const int rem = 4 - digits, shift = rem * 4;
+        const uint32_t base = (c.mode == 5 ? 0 : c.cp) << shift, last = base + (1u << shift) - 1;
+        if (c.mode == 3) {
+            if (scalar_in_range(base, last, cp)) return 1;
+            /* A high surrogate can still be completed as a pair. */
+            if (base <= 0xDBFF && last >= 0xD800) {
+                const uint32_t high = base < 0xD800 ? 0xD800 : base;
+                if (high <= 0xDBFF && high <= last) {
+                    *cp = 0x10000 + ((high - 0xD800) << 10);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        const uint32_t lo = base < 0xDC00 ? 0xDC00 : base;
+        const uint32_t hi = last > 0xDFFF ? 0xDFFF : last;
+        if (lo > hi || c.high < 0xD800 || c.high > 0xDBFF) return 0;
+        *cp = 0x10000 + ((c.high - 0xD800) << 10) + (lo - 0xDC00);
+        return 1;
+    }
+    return 0;
+}
+static int arbitrary_string_way(jrule *r, const ways *w) {
+    for (int i = 0; i < w->n; i++) {
+        const way *p = &w->w[i];
+        if (p->done || !p->n) continue;
+        const frame *f = &p->f[p->n - 1];
+        if (f->ph == F_STR && (r->v[f->node].type == N_ANY || r->v[f->node].type == N_STR)) return 1;
+    }
+    return 0;
+}
 static int jcompletion(jrule *r, jcanon c, const ways *w, int left) {
     (void)left;                 /* one complete code point is enough here */
     if (!jpending(&c)) return w->n != 0;
@@ -1060,6 +1198,11 @@ static int jcompletion(jrule *r, jcanon c, const ways *w, int left) {
     int ok = 0;
     for (size_t i = 0; i < nn; i++) if (completion_cp(r, c, w, cps[i])) { ok = 1; break; }
     free(cps);
+    /* Arbitrary strings are not limited to code points in the schema. */
+    if (!ok && arbitrary_string_way(r, w)) {
+        uint32_t cp;
+        if (completion_any_cp(c, &cp) && completion_cp(r, c, w, cp)) ok = 1;
+    }
     return ok;
 }
 int jrule_fits(const jrule *rc, const char *p, size_t n) {

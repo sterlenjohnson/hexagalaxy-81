@@ -166,6 +166,138 @@ int main(void) {
         }
     }
 
+    /* 6. Malformed/non-finite limits and hard-cap edge cases */
+    {
+        int edge_bad = 0;
+        const char *bad[] = { "4.5junk", "50%junk", "nan", "inf", "-1", "", "1e-9999", "1e-322%", "1e-9999%" };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            double pct = 7.0, cpus = 8.0;
+            if (cpu_gov_parse_limit(bad[i], &pct, &cpus) == 0) {
+                fprintf(stderr, "cpu_limit: accepted malformed limit '%s'\n", bad[i]);
+                edge_bad = 1;
+            }
+        }
+        double pct = 0.0, cpus = 0.0;
+        if (cpu_gov_parse_limit(" 50% \t", &pct, &cpus) != 0 || fabs(pct - 0.5) > 1e-9 || cpus != 0.0) {
+            fprintf(stderr, "cpu_limit: valid surrounded percentage rejected\n");
+            edge_bad = 1;
+        }
+        if (cpu_gov_parse_limit("1e-300%", &pct, &cpus) != 0 || !(pct > 0.0) || !isfinite(pct) || cpus != 0.0) {
+            fprintf(stderr, "cpu_limit: representable small percentage was not preserved\n");
+            edge_bad = 1;
+        }
+        if (!isfinite(cpu_gov_round01(1e300)) || cpu_gov_round01(1e300) > 2147483647.0 ||
+            cpu_gov_round01(-1e300) != 0.01) {
+            fprintf(stderr, "cpu_limit: extreme rounding produced an invalid target\n");
+            edge_bad = 1;
+        }
+
+        cpu_gov g;
+        int nt = 0; double lim = 0.0;
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 3.0, CPU_GOV_STATIC, CPU_STYLE_THREADS, 0, 0, 0, 25);
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.55f, 1.0, &nt, &lim);
+        if (nt != 3 || fabs(lim - 3.0) > 1e-9) {
+            fprintf(stderr, "cpu_limit: THREADS style disabled fractional cap (nt=%d lim=%.3f)\n", nt, lim);
+            edge_bad = 1;
+        }
+
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 3.4, CPU_GOV_STATIC, CPU_STYLE_THREADS, 0, 0, 0, 25);
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.55f, 1.0, &nt, &lim);
+        if (nt != 4 || fabs(lim - 3.4) > 1e-9 || lim > (double)nt) {
+            fprintf(stderr, "cpu_limit: THREADS fractional cap is not enforceable (nt=%d lim=%.3f)\n", nt, lim);
+            edge_bad = 1;
+        }
+
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 3.4, CPU_GOV_BALANCED, CPU_STYLE_THREADS, 0.50, 6.0, 0.85, 25);
+        g.last_eval_s = 0.0;
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 256, 0, 0.55f, 1.0, &nt, &lim);
+        if (nt != 4 || lim <= 0.0 || lim > 3.4 + 1e-9 || lim > (double)nt) {
+            fprintf(stderr, "cpu_limit: dynamic THREADS fractional cap is not enforceable (nt=%d lim=%.3f)\n", nt, lim);
+            edge_bad = 1;
+        }
+
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 6.0, CPU_GOV_STATIC, CPU_STYLE_HYBRID, 0, 0, 0, 25);
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.55f, 1.0, &nt, &lim);
+        if (nt != 6 || lim != 0.0) {
+            fprintf(stderr, "cpu_limit: non-binding cap enabled pacing (nt=%d lim=%.3f)\n", nt, lim);
+            edge_bad = 1;
+        }
+        cpu_gov_init(&g, 6, 3.4, 0, 0, 0.0, 6.0, CPU_GOV_STATIC, CPU_STYLE_THREADS, 0, 0, 0, 25);
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.55f, 1.0, &nt, &lim);
+        if (nt != 3 || lim != 0.0) {
+            fprintf(stderr, "cpu_limit: non-binding cap changed THREADS rounding (nt=%d lim=%.3f)\n", nt, lim);
+            edge_bad = 1;
+        }
+
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 0.06, CPU_GOV_BALANCED, CPU_STYLE_HYBRID, 1.50, 6.0, 0.85, 25);
+        g.last_eval_s = 0.0;
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 256, 3, 1.05f, 1.0, &nt, &lim);
+        if (!isfinite(g.cur_cpus) || g.cur_cpus > 0.06 + 1e-9 || lim <= 0.0 || lim > 0.06 + 1e-9) {
+            fprintf(stderr, "cpu_limit: dynamic floor overrode hard cap (target=%.6f lim=%.6f)\n", g.cur_cpus, lim);
+            edge_bad = 1;
+        }
+
+        /* Percentage caps use the dynamic phase cap as their denominator:
+         * dyn_max=4 at 50% gives a 2-CPU ceiling, not 3 CPUs from -t 6. */
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.5, 0.0, CPU_GOV_BALANCED,
+                     CPU_STYLE_HYBRID, 0.01, 4.0, 0.85, 25);
+        g.last_eval_s = 0.0;
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 256, 0, 0.55f, 1.0, &nt, &lim);
+        if (fabs(g.cur_cpus - 1.65) > 1e-9 || nt != 6 || fabs(lim - 1.65) > 1e-9) {
+            fprintf(stderr, "cpu_limit: dynamic percentage denominator wrong (target=%.3f nt=%d lim=%.3f)\n",
+                    g.cur_cpus, nt, lim);
+            edge_bad = 1;
+        }
+
+        /* A binding explicit cap retains Docker-style full-width HYBRID
+         * bursts; a non-binding cap leaves fractional ceil(t) unchanged. */
+        cpu_gov_init(&g, 6, 4.5, 0, 0, 0.0, 2.25, CPU_GOV_STATIC,
+                     CPU_STYLE_HYBRID, 0, 0, 0, 25);
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.55f, 1.0, &nt, &lim);
+        if (nt != 6 || fabs(g.cur_cpus - 2.25) > 1e-9 || fabs(lim - 2.25) > 1e-9) {
+            fprintf(stderr, "cpu_limit: binding HYBRID cap did not full-burst (nt=%d target=%.3f lim=%.3f)\n",
+                    nt, g.cur_cpus, lim);
+            edge_bad = 1;
+        }
+        cpu_gov_init(&g, 6, 4.5, 0, 0, 0.0, 6.0, CPU_GOV_STATIC,
+                     CPU_STYLE_HYBRID, 0, 0, 0, 25);
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.55f, 1.0, &nt, &lim);
+        if (nt != 5 || fabs(g.cur_cpus - 4.5) > 1e-9 || fabs(lim - 4.5) > 1e-9) {
+            fprintf(stderr, "cpu_limit: non-binding HYBRID cap changed fractional mapping (nt=%d target=%.3f lim=%.3f)\n",
+                    nt, g.cur_cpus, lim);
+            edge_bad = 1;
+        }
+
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 4.999, CPU_GOV_STATIC, CPU_STYLE_HYBRID, 0, 0, 0, 25);
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.55f, 1.0, &nt, &lim);
+        if (g.cur_cpus > 4.999 + 1e-9 || lim > 4.999 + 1e-9) {
+            fprintf(stderr, "cpu_limit: rounding exceeded CPU cap (target=%.6f lim=%.6f)\n", g.cur_cpus, lim);
+            edge_bad = 1;
+        }
+
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 0.0, CPU_GOV_BALANCED, CPU_STYLE_HYBRID, 5.999, 5.999, 0.85, 25);
+        g.last_eval_s = 0.0;
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 256, 0, 0.55f, 1.0, &nt, &lim);
+        if (!isfinite(g.cur_cpus) || g.cur_cpus > 5.999 + 1e-9) {
+            fprintf(stderr, "cpu_limit: rounding exceeded dynamic maximum (target=%.6f)\n", g.cur_cpus);
+            edge_bad = 1;
+        }
+
+        cpu_gov_init(&g, 6, NAN, INFINITY, NAN, NAN, INFINITY, CPU_GOV_BALANCED, CPU_STYLE_HYBRID, NAN, INFINITY, NAN, 25);
+        g.last_eval_s = 0.0;
+        cpu_gov_compute(&g, CPU_PHASE_DECODE, 256, 0, 0.55f, 1.0, &nt, &lim);
+        if (!isfinite(g.cur_cpus) || !isfinite(lim) || nt < 1 || nt > 6) {
+            fprintf(stderr, "cpu_limit: non-finite initialization produced invalid governor state\n");
+            edge_bad = 1;
+        }
+        cpu_gov_init(&g, 1000, 1000.0, 0, 0, 0.0, 0.0, CPU_GOV_STATIC, CPU_STYLE_HYBRID, 0, 0, 0, 25);
+        if (g.max_nt != POOL_MAX_THREADS || g.prefill_t != POOL_MAX_THREADS || g.decode_t != POOL_MAX_THREADS) {
+            fprintf(stderr, "cpu_limit: governor exceeded pool thread capacity\n");
+            edge_bad = 1;
+        }
+        if (edge_bad) { pool_destroy(p); return 1; }
+    }
+
     pool_destroy(p);
     printf("cpu_limit: ok\n");
     return 0;

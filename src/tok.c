@@ -45,9 +45,16 @@ static int utf8_dec(const char **pp) {
     const unsigned char *p = (const unsigned char *)*pp;
     int c = p[0];
     if (c < 0x80) { *pp += 1; return c; }
-    if ((c & 0xE0) == 0xC0) { int v = ((c & 31) << 6) | (p[1] & 63); *pp += 2; return v; }
-    if ((c & 0xF0) == 0xE0) { int v = ((c & 15) << 12) | ((p[1] & 63) << 6) | (p[2] & 63); *pp += 3; return v; }
+    if ((c & 0xE0) == 0xC0) {
+        if ((p[1] & 0xC0) != 0x80) { *pp += 1; return 0xFFFD; }
+        int v = ((c & 31) << 6) | (p[1] & 63); *pp += 2; return v;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) { *pp += 1; return 0xFFFD; }
+        int v = ((c & 15) << 12) | ((p[1] & 63) << 6) | (p[2] & 63); *pp += 3; return v;
+    }
     if ((c & 0xF8) == 0xF0) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) { *pp += 1; return 0xFFFD; }
         int v = ((c & 7) << 18) | ((p[1] & 63) << 12) | ((p[2] & 63) << 6) | (p[3] & 63);
         *pp += 4; return v;
     }
@@ -94,8 +101,8 @@ int tok_load(tokenizer *t, gguf_file *g) {
     gguf_kv *tokv = gguf_find_kv(g, "tokenizer.ggml.tokens");
     gguf_kv *typv = gguf_find_kv(g, "tokenizer.ggml.token_type");
     gguf_kv *mrgv = gguf_find_kv(g, "tokenizer.ggml.merges");
-    if (!tokv || tokv->type != 9 || tokv->etype != 8) {
-        fprintf(stderr, "tokenizer: no tokens array\n"); return -1;
+    if (!tokv || tokv->type != 9 || tokv->etype != 8 || tokv->n == 0 || tokv->n > (1ULL << 24)) {
+        fprintf(stderr, "tokenizer: invalid tokens array\n"); return -1;
     }
     t->n_vocab = (int)tokv->n;
     gguf_kv *prev = gguf_find_kv(g, "tokenizer.ggml.pre");
@@ -103,11 +110,14 @@ int tok_load(tokenizer *t, gguf_file *g) {
     t->tekken = prev && prev->type == 8 && prev->str && !strcmp(prev->str, "pixtral");
     if (t->tekken) t->o200k = 1;
     t->tokens = (char **)tokv->data;
-    if (typv && typv->type == 9) t->types = (int32_t *)typv->data;
+    if (typv && typv->type == 9 && (typv->etype == 4 || typv->etype == 5) && typv->n >= tokv->n)
+        t->types = (int32_t *)typv->data;
 
-    t->vcap = 1;
-    while (t->vcap < t->n_vocab * 3) t->vcap <<= 1;
-    t->vhash = (int *)malloc((size_t)t->vcap * sizeof(int));
+    size_t vcap = 1;
+    while (vcap < (size_t)t->n_vocab * 3u) vcap <<= 1;
+    t->vcap = (int)vcap;
+    t->vhash = (int *)malloc(vcap * sizeof(int));
+    if (!t->vhash) return -1;
     for (int i = 0; i < t->vcap; i++) t->vhash[i] = -1;
     for (int i = 0; i < t->n_vocab; i++) {
         uint64_t h = fnv1a(t->tokens[i]) & (uint64_t)(t->vcap - 1);
@@ -135,25 +145,27 @@ int tok_load(tokenizer *t, gguf_file *g) {
     t->id_tool_resp = vocab_lookup(t, "<tool_response>");
     t->id_tool_resp_end = vocab_lookup(t, "</tool_response>");
 
-    if (mrgv && mrgv->type == 9 && mrgv->etype == 8) {
+    if (mrgv && mrgv->type == 9 && mrgv->etype == 8 && mrgv->n <= (1ULL << 24)) {
         t->n_merges = (int)mrgv->n;
-        t->mcap = 1;
-        while (t->mcap < t->n_merges * 3) t->mcap <<= 1;
-        t->mslot = (int *)malloc((size_t)t->mcap * sizeof(int));
-        memset(t->mslot, 0xFF, (size_t)t->mcap * sizeof(int));
+        size_t mcap = 1;
+        while (mcap < (size_t)t->n_merges * 3u) mcap <<= 1;
+        t->mcap = (int)mcap;
+        t->mslot = (int *)malloc(mcap * sizeof(int));
         t->mkey = (uint64_t *)calloc((size_t)t->n_merges, sizeof(uint64_t));
         t->mrank = (int *)calloc((size_t)t->n_merges, sizeof(int));
         t->mres = (int *)calloc((size_t)t->n_merges, sizeof(int));
+        if (!t->mslot || !t->mkey || !t->mrank || !t->mres) { tok_free(t); return -1; }
+        memset(t->mslot, 0xFF, mcap * sizeof(int));
         char **mrg = (char **)mrgv->data;
-        char joined[1024];
+        char left[1024], right[1024], joined[1024];
         for (int i = 0; i < t->n_merges; i++) {
             const char *s = mrg[i];
             const char *sp = s[0] ? strchr(s + 1, ' ') : NULL;
             if (!sp) continue;
             size_t ll = (size_t)(sp - s), rl = strlen(sp + 1);
             if (ll + rl + 1 >= sizeof(joined)) continue;
-            char *left = (char *)malloc(ll + 1); memcpy(left, s, ll); left[ll] = 0;
-            char *right = (char *)malloc(rl + 1); memcpy(right, sp + 1, rl); right[rl] = 0;
+            memcpy(left, s, ll); left[ll] = 0;
+            memcpy(right, sp + 1, rl); right[rl] = 0;
             int li = vocab_lookup(t, left), ri = vocab_lookup(t, right);
             if (li >= 0 && ri >= 0) {
                 memcpy(joined, left, ll); memcpy(joined + ll, right, rl); joined[ll + rl] = 0;
@@ -164,7 +176,6 @@ int tok_load(tokenizer *t, gguf_file *g) {
                     merge_add(t, i, key);
                 }
             }
-            free(left); free(right);
         }
     }
     return 0;
