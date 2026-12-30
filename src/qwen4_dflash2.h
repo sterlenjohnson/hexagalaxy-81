@@ -637,7 +637,7 @@ static void q4_df2_free(q4_df2_t *df) {
     df->mmap_fd = -1;
 }
 
-static void q4_df2_reset(q4_df2_t *df) {
+static __attribute__((unused)) void q4_df2_reset(q4_df2_t *df) {
     if (!df || !df->enabled) return;
     df->ctx_len = 0;
 }

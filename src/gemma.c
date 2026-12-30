@@ -3,6 +3,7 @@
  * Sliding layers keep their KV in a ring of window + batch + GEMMA_BACK positions. */
 #define _GNU_SOURCE
 #include "gemma.h"
+#include "state.h"
 #include "media.h"
 #include "rt.h"
 #include <pthread.h>
@@ -309,6 +310,23 @@ int gemma_eval(gemma *m, const int *ids, int T, int pos, int rows, float *out) {
 }
 void gemma_keep(gemma *m, int r) { if (r >= 0 && r < m->hrows) memcpy(m->hk, m->hs + (size_t)r * m->E, sizeof(float) * (size_t)m->E); }
 int gemma_can_draft(const gemma *m) { return m->a.on; }
+size_t gemma_state(gemma *m, int dir, int pos, void *buf) {                /* the window of the sliding layers, the draft's start */
+    st_io o = { dir, buf, 0 }; st_copy(&o, m->hk, sizeof(float) * (size_t)m->E); if (dir == ST_LOAD) m->hrows = 0;
+    for (int l = 0; l < m->nown; l++) if (m->L[l].swa) for (int h = 0; h < m->L[l].KV; h++) for (int p = pos > m->win ? pos - m->win : 0; p < pos; p++) {
+        const layer *L = &m->L[l]; const size_t at = ((size_t)h * L->cap + (size_t)(p % L->cap)) * L->D;
+        st_copy(&o, L->K + at, 2 * (size_t)L->D); st_copy(&o, L->V + at, 2 * (size_t)L->D);
+    }
+    return o.n;
+}
+size_t gemma_rows(gemma *m, int dir, int from, int to, void *buf) {
+    st_io o = { dir, buf, 0 };
+    for (int l = 0; l < m->nown; l++) if (!m->L[l].swa) for (int h = 0; h < m->L[l].KV; h++) {
+        const layer *L = &m->L[l]; const size_t at = ((size_t)h * L->cap + (size_t)from) * L->D, n = 2 * (size_t)(to - from) * L->D;
+        st_copy(&o, L->K + at, n); st_copy(&o, L->V + at, n);
+    }
+    return o.n;
+}
+size_t gemma_kv_bytes(const gemma *m) { size_t b = 0; for (int l = 0; l < m->nown; l++) b += 4 * (size_t)m->L[l].KV * (size_t)m->L[l].cap * (size_t)m->L[l].D; return b; }
 int gemma_from_flash(const gemma *m) { return m->S.n; }
 int gemma_opens_thought(const gemma *m) { return m->thought; }
 /* every guess is made at the same position, from the token, the last state and the target's KV */

@@ -18,9 +18,12 @@ void   gemma_keep(gemma *m, int r);
 int    gemma_draft(gemma *m, int id, int pos, int n, float pmin, int *out);
 int    gemma_can_draft(const gemma *m);
 int    gemma_from_flash(const gemma *m);      /* number of layers read from flash in every pass */
+size_t gemma_kv_bytes(const gemma *m);
 int    gemma_opens_thought(const gemma *m);   /* replies without thinking start with an empty thought */
 int    gemma_n_vocab(const gemma *m);
 int    gemma_n_embd(const gemma *m);
 int    gemma_batch(const gemma *m);
 const tokenizer *gemma_tokenizer(const gemma *m);
 void   gemma_stats(gemma *m, int tokens);
+size_t gemma_state(gemma *m, int dir, int pos, void *buf);                 /* see state.h */
+size_t gemma_rows(gemma *m, int dir, int from, int to, void *buf);

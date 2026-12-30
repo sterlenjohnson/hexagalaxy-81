@@ -477,12 +477,34 @@ static void test_pin_api(void) {
     expert_cache_free(c);
 }
 
+static void test_shrink(void) {
+    unsigned char buf[16384];
+    memset(buf, 0x5a, sizeof(buf));
+    expert_cache *c = expert_cache_create(4 * sizeof(buf));
+    CHECK(c != NULL, "shrink create");
+    if (!c) return;
+    for (int e = 0; e < 4; e++)
+        CHECK(expert_cache_insert(c, 0, e, buf, sizeof(buf), NULL, 0, NULL, 0) == 0, "shrink insert");
+    /* Touch expert 3 so it stays hot; shrink to half budget. */
+    CHECK(expert_cache_lookup(c, 0, 3) != NULL, "shrink touch hot");
+    size_t freed = expert_cache_shrink(c, 2 * sizeof(buf));
+    expert_cache_stats s;
+    expert_cache_stats_get(c, &s);
+    CHECK(s.budget == 2 * sizeof(buf) && s.bytes <= 2 * sizeof(buf) && s.entries == 2,
+          "shrink reduced budget/entries: budget=%" PRIu64 " bytes=%" PRIu64 " entries=%zu",
+          s.budget, s.bytes, s.entries);
+    CHECK(freed >= 2 * sizeof(buf), "shrink released pages: freed=%zu", freed);
+    CHECK(expert_cache_contains(c, 0, 3), "shrink kept hot entry");
+    expert_cache_free(c);
+}
+
 int main(void) {
     init_zipf();
     test_basic();
     test_budget_edges();
     test_policy();
     test_pin_api();
+    test_shrink();
     test_workload();
     if (failures) {
         printf("%d failure(s)\n", failures);

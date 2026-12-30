@@ -997,6 +997,34 @@ void expert_cache_stats_get(const expert_cache *c, expert_cache_stats *out) {
     out->slots = c->slots;
 }
 
+size_t expert_cache_shrink(expert_cache *c, size_t new_budget) {
+    if (!c) return 0;
+    if (new_budget < c->budget) c->budget = new_budget;
+    while (c->bytes > c->budget) {
+        if (evict_one(c, NULL) != 0) break;
+    }
+    size_t released = 0;
+    while (c->nfl > 0) {
+        c->nfl--;
+        free(c->fl_ptr[c->nfl]);
+        released += c->fl_size[c->nfl];
+    }
+    if (c->ar_state == 1 && !c->ar_provided && c->ar_base && c->ar_map) {
+        size_t u = 0, U = c->ar_units;
+        while (u < U) {
+            while (u < U && ar_bit(c, u)) u++;
+            size_t s = u;
+            while (u < U && !ar_bit(c, u)) u++;
+            if (u > s) {
+                size_t nb = (u - s) * EC_AR_UNIT;
+                if (madvise(c->ar_base + s * EC_AR_UNIT, nb, MADV_DONTNEED) == 0)
+                    released += nb;
+            }
+        }
+    }
+    return released;
+}
+
 void expert_cache_debug_dump(const expert_cache *c, const char *tag) {
     if (!c) return;
     size_t n = 0, pin = 0, inf = 0, h0 = 0, h1 = 0, h23 = 0, h4 = 0, zc = 0;

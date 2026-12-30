@@ -31,7 +31,7 @@ If you have another Galaxy Z Fold 8 Ultra or another ARM64 Android phone, please
     make
     ./fold8 -m MODEL.gguf --chat                     # /image FILE, /audio FILE, /reset, /exit
     ./fold8 -m MODEL.gguf -p "..." --image a.jpg --audio b.mp3
-    ./fold8 -m QWEN4.gguf --engram ENGRAM.gguf --serve   # OpenAI, Anthropic, Ollama formats; Qwen4 only
+    ./fold8 -m MODEL.gguf --serve   # OpenAI, Anthropic, Ollama formats; add --cache-dir DIR to resume conversations after restarts
 
 - **`--serve`** listens on `127.0.0.1:8080`. Web pages may call it only from `localhost`, `*.localhost`, `127.x.x.x` or
   `[::1]` (any port); other origins get a 403. Programs that send no `Origin` header are not affected.

@@ -172,5 +172,10 @@ void expert_cache_unpin(expert_cache *c, int layer, int expert);
  * speculative prefetch that was not used. Pinned / in-flight entries are
  * left alone. */
 void expert_cache_demote(expert_cache *c, int layer, int expert);
+/* Lower the byte budget to new_budget (if smaller), evict cold unpinned
+ * entries down to the new budget, free pooled heap blobs, and madvise
+ * (MADV_DONTNEED) unused anonymous arena pages back to the OS (skipped for
+ * provider-backed/dma-buf arenas).  Returns bytes released to the OS. */
+size_t expert_cache_shrink(expert_cache *c, size_t new_budget);
 /* debug: one-line summary of resident entries to stderr */
 void expert_cache_debug_dump(const expert_cache *c, const char *tag);

@@ -20,15 +20,17 @@
  *   - Self-contained JSON DOM parser + escaping builder (no external deps)
  */
 #include "server.h"
+#include "chat.h"
+#include "jrule.h"
 #include "media.h"
-#include "tok.h"
-#include "qwen4.h"
+#include "session.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -74,415 +76,6 @@ static void srv_iso_now(char *buf, size_t cap) {
     struct tm tm;
     gmtime_r(&t, &tm);
     strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", &tm);
-}
-
-/* ---------- growable string builder ---------- */
-
-typedef struct {
-    char *data;
-    size_t len;
-    size_t cap;
-} sb_t;
-
-static void sb_init(sb_t *s) {
-    s->data = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-static void sb_free(sb_t *s) {
-    free(s->data);
-    s->data = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-static void sb_reserve(sb_t *s, size_t add) {
-    if (s->len + add + 1 <= s->cap) return;
-    size_t ncap = s->cap ? s->cap * 2 : 256;
-    while (ncap < s->len + add + 1) ncap *= 2;
-    char *p = (char *)realloc(s->data, ncap);
-    if (!p) abort();
-    s->data = p;
-    s->cap = ncap;
-}
-
-static void sb_append_mem(sb_t *s, const char *p, size_t n) {
-    sb_reserve(s, n);
-    if (n > 0) memcpy(s->data + s->len, p, n);
-    s->len += n;
-    s->data[s->len] = '\0';
-}
-
-static void sb_append(sb_t *s, const char *p) {
-    if (p) sb_append_mem(s, p, strlen(p));
-}
-
-static void sb_append_char(sb_t *s, char c) {
-    sb_reserve(s, 1);
-    s->data[s->len++] = c;
-    s->data[s->len] = '\0';
-}
-
-static void sb_printf(sb_t *s, const char *fmt, ...) {
-    va_list ap, ap2;
-    va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (n > 0) {
-        sb_reserve(s, (size_t)n);
-        vsnprintf(s->data + s->len, (size_t)n + 1, fmt, ap2);
-        s->len += (size_t)n;
-    }
-    va_end(ap2);
-}
-
-static void sb_json_str(sb_t *s, const char *p, size_t n) {
-    sb_append_char(s, '"');
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)p[i];
-        switch (c) {
-        case '"':  sb_append_mem(s, "\\\"", 2); break;
-        case '\\': sb_append_mem(s, "\\\\", 2); break;
-        case '\b': sb_append_mem(s, "\\b", 2); break;
-        case '\f': sb_append_mem(s, "\\f", 2); break;
-        case '\n': sb_append_mem(s, "\\n", 2); break;
-        case '\r': sb_append_mem(s, "\\r", 2); break;
-        case '\t': sb_append_mem(s, "\\t", 2); break;
-        default:
-            if (c < 0x20) sb_printf(s, "\\u%04x", (unsigned)c);
-            else sb_append_char(s, (char)c);
-            break;
-        }
-    }
-    sb_append_char(s, '"');
-}
-
-static void sb_json_cstr(sb_t *s, const char *p) {
-    if (!p) sb_append_mem(s, "\"\"", 2);
-    else sb_json_str(s, p, strlen(p));
-}
-
-/* ---------- minimal JSON DOM parser ---------- */
-
-typedef enum {
-    J_NULL = 0,
-    J_BOOL,
-    J_NUM,
-    J_STR,
-    J_ARR,
-    J_OBJ
-} jtype_t;
-
-typedef struct jval jval_t;
-struct jval {
-    jtype_t type;
-    int b;
-    double num;
-    char *str;
-    size_t slen;
-    char **keys;
-    jval_t **items;
-    size_t count;
-    size_t cap;
-};
-
-static jval_t *j_new(jtype_t t) {
-    jval_t *v = (jval_t *)calloc(1, sizeof(*v));
-    if (!v) abort();
-    v->type = t;
-    return v;
-}
-
-static void j_free(jval_t *v) {
-    if (!v) return;
-    if (v->type == J_STR) free(v->str);
-    if (v->type == J_ARR || v->type == J_OBJ) {
-        for (size_t i = 0; i < v->count; i++) {
-            if (v->keys) free(v->keys[i]);
-            j_free(v->items[i]);
-        }
-        free(v->keys);
-        free(v->items);
-    }
-    free(v);
-}
-
-typedef struct {
-    const char *p;
-    const char *end;
-    int depth;
-} jparse_t;
-
-static void jp_ws(jparse_t *jp) {
-    while (jp->p < jp->end) {
-        unsigned char c = (unsigned char)*jp->p;
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') jp->p++;
-        else break;
-    }
-}
-
-static int hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static int jp_hex4(jparse_t *jp, uint32_t *out) {
-    if (jp->end - jp->p < 4) return -1;
-    uint32_t v = 0;
-    for (int i = 0; i < 4; i++) {
-        int h = hexval(jp->p[i]);
-        if (h < 0) return -1;
-        v = (v << 4) | (uint32_t)h;
-    }
-    jp->p += 4;
-    *out = v;
-    return 0;
-}
-
-static void sb_append_utf8(sb_t *s, uint32_t cp) {
-    char buf[4];
-    if (cp <= 0x7F) {
-        buf[0] = (char)cp;
-        sb_append_mem(s, buf, 1);
-    } else if (cp <= 0x7FF) {
-        buf[0] = (char)(0xC0 | (cp >> 6));
-        buf[1] = (char)(0x80 | (cp & 0x3F));
-        sb_append_mem(s, buf, 2);
-    } else if (cp <= 0xFFFF) {
-        buf[0] = (char)(0xE0 | (cp >> 12));
-        buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        buf[2] = (char)(0x80 | (cp & 0x3F));
-        sb_append_mem(s, buf, 3);
-    } else if (cp <= 0x10FFFF) {
-        buf[0] = (char)(0xF0 | (cp >> 18));
-        buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        buf[3] = (char)(0x80 | (cp & 0x3F));
-        sb_append_mem(s, buf, 4);
-    }
-}
-
-static char *jp_parse_raw_str(jparse_t *jp, size_t *out_len) {
-    if (jp->p >= jp->end || *jp->p != '"') return NULL;
-    jp->p++;
-    sb_t s;
-    sb_init(&s);
-    while (jp->p < jp->end) {
-        char c = *jp->p++;
-        if (c == '"') {
-            sb_reserve(&s, 0);
-            if (!s.data) { s.data = (char *)calloc(1, 1); }
-            *out_len = s.len;
-            return s.data;
-        }
-        if (c == '\\') {
-            if (jp->p >= jp->end) { sb_free(&s); return NULL; }
-            char e = *jp->p++;
-            switch (e) {
-            case '"':  sb_append_char(&s, '"'); break;
-            case '\\': sb_append_char(&s, '\\'); break;
-            case '/':  sb_append_char(&s, '/'); break;
-            case 'b':  sb_append_char(&s, '\b'); break;
-            case 'f':  sb_append_char(&s, '\f'); break;
-            case 'n':  sb_append_char(&s, '\n'); break;
-            case 'r':  sb_append_char(&s, '\r'); break;
-            case 't':  sb_append_char(&s, '\t'); break;
-            case 'u': {
-                uint32_t cp = 0;
-                if (jp_hex4(jp, &cp) != 0) { sb_free(&s); return NULL; }
-                if (cp >= 0xD800 && cp <= 0xDBFF) {
-                    if (jp->end - jp->p >= 6 && jp->p[0] == '\\' && jp->p[1] == 'u') {
-                        jp->p += 2;
-                        uint32_t lo = 0;
-                        if (jp_hex4(jp, &lo) == 0 && lo >= 0xDC00 && lo <= 0xDFFF) {
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                        }
-                    }
-                }
-                sb_append_utf8(&s, cp);
-                break;
-            }
-            default:
-                sb_free(&s);
-                return NULL;
-            }
-        } else {
-            sb_append_char(&s, c);
-        }
-    }
-    sb_free(&s);
-    return NULL;
-}
-
-static jval_t *jp_parse_val(jparse_t *jp) {
-    if (++jp->depth > 128) return NULL;
-    jp_ws(jp);
-    if (jp->p >= jp->end) { jp->depth--; return NULL; }
-    char c = *jp->p;
-    jval_t *res = NULL;
-    if (c == 'n' && jp->end - jp->p >= 4 && memcmp(jp->p, "null", 4) == 0) {
-        jp->p += 4;
-        res = j_new(J_NULL);
-    } else if (c == 't' && jp->end - jp->p >= 4 && memcmp(jp->p, "true", 4) == 0) {
-        jp->p += 4;
-        res = j_new(J_BOOL);
-        res->b = 1;
-    } else if (c == 'f' && jp->end - jp->p >= 5 && memcmp(jp->p, "false", 5) == 0) {
-        jp->p += 5;
-        res = j_new(J_BOOL);
-        res->b = 0;
-    } else if (c == '"') {
-        size_t len = 0;
-        char *s = jp_parse_raw_str(jp, &len);
-        if (s) {
-            res = j_new(J_STR);
-            res->str = s;
-            res->slen = len;
-        }
-    } else if (c == '[') {
-        jp->p++;
-        res = j_new(J_ARR);
-        jp_ws(jp);
-        if (jp->p < jp->end && *jp->p == ']') {
-            jp->p++;
-        } else {
-            for (;;) {
-                jval_t *el = jp_parse_val(jp);
-                if (!el) { j_free(res); res = NULL; break; }
-                if (res->count == res->cap) {
-                    size_t ncap = res->cap ? res->cap * 2 : 8;
-                    jval_t **ni = (jval_t **)realloc(res->items, ncap * sizeof(*ni));
-                    if (!ni) abort();
-                    res->items = ni;
-                    res->cap = ncap;
-                }
-                res->items[res->count++] = el;
-                jp_ws(jp);
-                if (jp->p < jp->end && *jp->p == ',') { jp->p++; continue; }
-                if (jp->p < jp->end && *jp->p == ']') { jp->p++; break; }
-                j_free(res); res = NULL; break;
-            }
-        }
-    } else if (c == '{') {
-        jp->p++;
-        res = j_new(J_OBJ);
-        jp_ws(jp);
-        if (jp->p < jp->end && *jp->p == '}') {
-            jp->p++;
-        } else {
-            for (;;) {
-                jp_ws(jp);
-                size_t klen = 0;
-                char *k = jp_parse_raw_str(jp, &klen);
-                if (!k) { j_free(res); res = NULL; break; }
-                jp_ws(jp);
-                if (jp->p >= jp->end || *jp->p != ':') { free(k); j_free(res); res = NULL; break; }
-                jp->p++;
-                jval_t *el = jp_parse_val(jp);
-                if (!el) { free(k); j_free(res); res = NULL; break; }
-                if (res->count == res->cap) {
-                    size_t ncap = res->cap ? res->cap * 2 : 8;
-                    char **nk = (char **)realloc(res->keys, ncap * sizeof(*nk));
-                    jval_t **ni = (jval_t **)realloc(res->items, ncap * sizeof(*ni));
-                    if (!nk || !ni) abort();
-                    res->keys = nk;
-                    res->items = ni;
-                    res->cap = ncap;
-                }
-                res->keys[res->count] = k;
-                res->items[res->count] = el;
-                res->count++;
-                jp_ws(jp);
-                if (jp->p < jp->end && *jp->p == ',') { jp->p++; continue; }
-                if (jp->p < jp->end && *jp->p == '}') { jp->p++; break; }
-                j_free(res); res = NULL; break;
-            }
-        }
-    } else if (c == '-' || (c >= '0' && c <= '9')) {
-        char *ep = NULL;
-        double d = strtod(jp->p, &ep);
-        if (ep > jp->p && ep <= jp->end) {
-            jp->p = ep;
-            res = j_new(J_NUM);
-            res->num = d;
-        }
-    }
-    jp->depth--;
-    return res;
-}
-
-static jval_t *j_parse(const char *s, size_t len) {
-    if (!s || len == 0) return NULL;
-    jparse_t jp = { s, s + len, 0 };
-    jval_t *v = jp_parse_val(&jp);
-    if (!v) return NULL;
-    jp_ws(&jp);
-    return v;
-}
-
-static jval_t *j_get(const jval_t *o, const char *k) {
-    if (!o || o->type != J_OBJ) return NULL;
-    for (size_t i = 0; i < o->count; i++) {
-        if (strcmp(o->keys[i], k) == 0) return o->items[i];
-    }
-    return NULL;
-}
-
-static const char *j_str(const jval_t *o, const char *k, const char *def) {
-    jval_t *v = j_get(o, k);
-    return (v && v->type == J_STR) ? v->str : def;
-}
-
-static double j_num(const jval_t *o, const char *k, double def) {
-    jval_t *v = j_get(o, k);
-    return (v && v->type == J_NUM) ? v->num : def;
-}
-
-static int j_int(const jval_t *o, const char *k, int def) {
-    jval_t *v = j_get(o, k);
-    return (v && v->type == J_NUM) ? (int)v->num : def;
-}
-
-static int j_bool(const jval_t *o, const char *k, int def) {
-    jval_t *v = j_get(o, k);
-    return (v && v->type == J_BOOL) ? v->b : def;
-}
-
-static void sb_jval_dump(sb_t *s, const jval_t *v) {
-    if (!v || v->type == J_NULL) { sb_append(s, "null"); return; }
-    switch (v->type) {
-    case J_BOOL: sb_append(s, v->b ? "true" : "false"); break;
-    case J_NUM:
-        if (v->num == (double)(int64_t)v->num && v->num > -1e15 && v->num < 1e15)
-            sb_printf(s, "%lld", (long long)(int64_t)v->num);
-        else
-            sb_printf(s, "%.15g", v->num);
-        break;
-    case J_STR: sb_json_str(s, v->str, v->slen); break;
-    case J_ARR:
-        sb_append_char(s, '[');
-        for (size_t i = 0; i < v->count; i++) {
-            if (i) sb_append_char(s, ',');
-            sb_jval_dump(s, v->items[i]);
-        }
-        sb_append_char(s, ']');
-        break;
-    case J_OBJ:
-        sb_append_char(s, '{');
-        for (size_t i = 0; i < v->count; i++) {
-            if (i) sb_append_char(s, ',');
-            sb_json_cstr(s, v->keys[i]);
-            sb_append_char(s, ':');
-            sb_jval_dump(s, v->items[i]);
-        }
-        sb_append_char(s, '}');
-        break;
-    default: sb_append(s, "null"); break;
-    }
 }
 
 /* ---------- HTTP I/O ---------- */
@@ -761,426 +354,44 @@ static int read_http_req(int fd, http_req_t *req) {
     return 0;
 }
 
-/* ---------- Qwen4 prompt formatter (matches GGUF native template) ---------- */
-
-/* one picture or sound of a message, base64 (or a data: URL). Addresses are not fetched. */
-static void sb_append_media(sb_t *s, const char *b64, int sound) {
-    const char *c = b64 && !strncmp(b64, "data:", 5) ? strchr(b64, ',') : NULL; char *t = NULL; unsigned char *d = NULL;
-    if (c) b64 = c + 1;
-    if (b64 && *b64 && (c || !strstr(b64, "://"))) { size_t n = media_base64(b64, strlen(b64), &d); if (n) t = sound ? media_sound("recording", d, n) : media_picture("picture", d, n); }
-    sb_append(s, t ? t : sound ? "[a sound recording that could not be read]\n" : "[a picture that could not be read]\n"); free(t); free(d);
-}
-static void sb_append_content_val(sb_t *s, const jval_t *c) {
-    if (!c) return;
-    if (c->type == J_STR) {
-        sb_append_mem(s, c->str, c->slen);
-    } else if (c->type == J_ARR) {
-        for (size_t i = 0; i < c->count; i++) {
-            const jval_t *it = c->items[i];
-            if (!it) continue;
-            if (it->type == J_STR) sb_append_mem(s, it->str, it->slen);
-            else if (it->type == J_OBJ) {
-                const char *tp = j_str(it, "type", "");
-                if (strcmp(tp, "text") == 0) {
-                    const char *tx = j_str(it, "text", "");
-                    sb_append(s, tx);
-                } else if (strcmp(tp, "tool_result") == 0) {
-                    const jval_t *rc = j_get(it, "content");
-                    sb_append_content_val(s, rc);
-                } else if (!strcmp(tp, "image_url") || !strcmp(tp, "input_image")) {
-                    const jval_t *u = j_get(it, "image_url"); sb_append_media(s, u && u->type == J_OBJ ? j_str(u, "url", "") : j_str(it, "image_url", ""), 0);
-                } else if (!strcmp(tp, "image") || !strcmp(tp, "audio")) {
-                    const jval_t *u = j_get(it, "source"); sb_append_media(s, u ? j_str(u, "data", "") : j_str(it, "data", ""), tp[0] == 'a');
-                } else if (!strcmp(tp, "input_audio")) {
-                    const jval_t *u = j_get(it, "input_audio"); sb_append_media(s, u ? j_str(u, "data", "") : "", 1);
-                }
-            }
-        }
-    } else if (c->type == J_OBJ) {
-        sb_jval_dump(s, c);
-    }
-}
-
-static void sb_append_tool_call_xml(sb_t *s, const char *name, const jval_t *args) {
-    sb_append(s, "<tool_call>\n<function=");
-    sb_append(s, name ? name : "");
-    sb_append(s, ">\n");
-    jval_t *parsed = NULL;
-    const jval_t *map = args;
-    if (args && args->type == J_STR) {
-        parsed = j_parse(args->str, args->slen);
-        if (parsed && parsed->type == J_OBJ) map = parsed;
-    }
-    if (map && map->type == J_OBJ) {
-        for (size_t i = 0; i < map->count; i++) {
-            sb_append(s, "<parameter=");
-            sb_append(s, map->keys[i]);
-            sb_append(s, ">\n");
-            const jval_t *val = map->items[i];
-            if (val && val->type == J_STR) sb_append_mem(s, val->str, val->slen);
-            else sb_jval_dump(s, val);
-            sb_append(s, "\n</parameter>\n");
-        }
-    }
-    if (parsed) j_free(parsed);
-    sb_append(s, "</function>\n</tool_call>");
-}
-
-/* Format tools JSON array (OpenAI, Anthropic, or Ollama) into Qwen4 <tools> block */
-static void sb_append_tools_header(sb_t *s, const jval_t *tools) {
-    if (!tools || tools->type != J_ARR || tools->count == 0) return;
-    sb_append(s,
-        "\n\n# Tools\n\n"
-        "You may call one or more functions to assist with the user query.\n\n"
-        "You are provided with function signatures within <tools></tools> XML tags:\n"
-        "<tools>\n");
-    for (size_t i = 0; i < tools->count; i++) {
-        const jval_t *t = tools->items[i];
-        if (!t || t->type != J_OBJ) continue;
-        if (j_get(t, "function")) {
-            sb_jval_dump(s, t);
-        } else if (j_get(t, "input_schema")) {
-            /* Convert Anthropic tool schema to OpenAI function wrapper */
-            sb_append(s, "{\"type\":\"function\",\"function\":{\"name\":");
-            sb_json_cstr(s, j_str(t, "name", ""));
-            const char *desc = j_str(t, "description", NULL);
-            if (desc) { sb_append(s, ",\"description\":"); sb_json_cstr(s, desc); }
-            sb_append(s, ",\"parameters\":");
-            sb_jval_dump(s, j_get(t, "input_schema"));
-            sb_append(s, "}}");
-        } else {
-            sb_append(s, "{\"type\":\"function\",\"function\":");
-            sb_jval_dump(s, t);
-            sb_append(s, "}");
-        }
-        sb_append_char(s, '\n');
-    }
-    sb_append(s,
-        "</tools>\n\n"
-        "If you choose to call a function, use exactly this format:\n"
-        "<tool_call>\n"
-        "<function={function-name}>\n"
-        "<parameter={parameter-name}>\n"
-        "{parameter-value}\n"
-        "</parameter>\n"
-        "</function>\n"
-        "</tool_call>");
-}
-
-/* Format messages array (OpenAI/Ollama or Anthropic) into Qwen4 prompt text */
-static char *format_chat_prompt(const jval_t *sys_val, const jval_t *msgs,
-                                const jval_t *tools, int think) {
-    sb_t s;
-    sb_init(&s);
-    const char *effort = think ? "high" : "off";
-    sb_printf(&s, "<|im_start|>system\nReasoning effort is set to %s.", effort);
-    sb_append_tools_header(&s, tools);
-    sb_append(&s, "<|im_end|>\n");
-
-    if (sys_val) {
-        sb_append(&s, "<|im_start|>system\n");
-        sb_append_content_val(&s, sys_val);
-        sb_append(&s, "<|im_end|>\n");
-    }
-
-    if (msgs && msgs->type == J_ARR) {
-        for (size_t i = 0; i < msgs->count; i++) {
-            const jval_t *m = msgs->items[i];
-            if (!m || m->type != J_OBJ) continue;
-            const char *role = j_str(m, "role", "user");
-            if (strcmp(role, "developer") == 0) role = "system";
-
-            if (strcmp(role, "system") == 0) {
-                sb_append(&s, "<|im_start|>system\n");
-                sb_append_content_val(&s, j_get(m, "content"));
-                sb_append(&s, "<|im_end|>\n");
-            } else if (strcmp(role, "user") == 0) {
-                const jval_t *content = j_get(m, "content");
-                int has_tool_result = 0;
-                if (content && content->type == J_ARR) {
-                    for (size_t k = 0; k < content->count; k++) {
-                        const jval_t *b = content->items[k];
-                        if (b && b->type == J_OBJ && strcmp(j_str(b, "type", ""), "tool_result") == 0)
-                            has_tool_result = 1;
-                    }
-                }
-                if (has_tool_result) {
-                    /* Anthropic tool_result blocks live inside role="user" */
-                    for (size_t k = 0; k < content->count; k++) {
-                        const jval_t *b = content->items[k];
-                        if (!b || b->type != J_OBJ) continue;
-                        const char *tp = j_str(b, "type", "");
-                        if (strcmp(tp, "tool_result") == 0) {
-                            sb_append(&s, "<|im_start|>tool\n");
-                            sb_append_content_val(&s, j_get(b, "content"));
-                            sb_append(&s, "\n<|im_end|>\n");
-                        } else if (!strcmp(tp, "text") || !strcmp(tp, "image") || !strcmp(tp, "image_url") || !strcmp(tp, "input_audio")) {
-                            const jval_t one = { .type = J_ARR, .items = (jval_t **)&content->items[k], .count = 1 };
-                            sb_append(&s, "<|im_start|>user\n");
-                            sb_append_content_val(&s, &one);
-                            sb_append(&s, "<|im_end|>\n");
-                        }
-                    }
-                } else {
-                    sb_append(&s, "<|im_start|>user\n");
-                    const jval_t *im = j_get(m, "images");           /* Ollama */
-                    if (im && im->type == J_ARR) for (size_t k = 0; k < im->count; k++) if (im->items[k] && im->items[k]->type == J_STR) sb_append_media(&s, im->items[k]->str, 0);
-                    sb_append_content_val(&s, content);
-                    sb_append(&s, "<|im_end|>\n");
-                }
-            } else if (strcmp(role, "assistant") == 0) {
-                sb_append(&s, "<|im_start|>assistant\n<think>");
-                const char *rc = j_str(m, "reasoning_content", NULL);
-                if (!rc) rc = j_str(m, "thinking", NULL);
-                if (!rc) rc = j_str(m, "reasoning", NULL);
-                if (rc && *rc) sb_append(&s, rc);
-                const jval_t *content = j_get(m, "content");
-                if (content && content->type == J_ARR) {
-                    for (size_t k = 0; k < content->count; k++) {
-                        const jval_t *b = content->items[k];
-                        if (b && b->type == J_OBJ && strcmp(j_str(b, "type", ""), "thinking") == 0)
-                            sb_append(&s, j_str(b, "thinking", ""));
-                    }
-                }
-                sb_append(&s, "</think>");
-                if (content && content->type == J_STR) {
-                    sb_append_mem(&s, content->str, content->slen);
-                } else if (content && content->type == J_ARR) {
-                    for (size_t k = 0; k < content->count; k++) {
-                        const jval_t *b = content->items[k];
-                        if (!b || b->type != J_OBJ) continue;
-                        const char *tp = j_str(b, "type", "");
-                        if (strcmp(tp, "text") == 0) sb_append(&s, j_str(b, "text", ""));
-                        else if (strcmp(tp, "tool_use") == 0)
-                            sb_append_tool_call_xml(&s, j_str(b, "name", ""), j_get(b, "input"));
-                    }
-                }
-                const jval_t *tcs = j_get(m, "tool_calls");
-                if (tcs && tcs->type == J_ARR) {
-                    for (size_t k = 0; k < tcs->count; k++) {
-                        const jval_t *tc = tcs->items[k];
-                        if (!tc || tc->type != J_OBJ) continue;
-                        const jval_t *fn = j_get(tc, "function");
-                        if (fn && fn->type == J_OBJ)
-                            sb_append_tool_call_xml(&s, j_str(fn, "name", ""), j_get(fn, "arguments"));
-                        else
-                            sb_append_tool_call_xml(&s, j_str(tc, "name", ""), j_get(tc, "arguments"));
-                    }
-                }
-                sb_append(&s, "<|im_end|>\n");
-            } else if (strcmp(role, "tool") == 0) {
-                sb_append(&s, "<|im_start|>tool\n");
-                sb_append_content_val(&s, j_get(m, "content"));
-                sb_append(&s, "\n<|im_end|>\n");
-            }
-        }
-    }
-    sb_append(&s, "<|im_start|>assistant\n<think>");
-    if (!think) sb_append(&s, "</think>");
-    return s.data;
-}
-
-/* ---------- parsed tool calls & thinking split ---------- */
-
-typedef struct {
-    char *name;
-    char *args_json;   /* valid JSON object string */
-    char id[32];
-} parsed_tc_t;
-
-typedef struct {
-    sb_t thinking;
-    sb_t text;
-    parsed_tc_t *tcs;
-    size_t n_tcs;
-} parsed_out_t;
-
-static void parsed_out_free(parsed_out_t *po) {
-    sb_free(&po->thinking);
-    sb_free(&po->text);
-    for (size_t i = 0; i < po->n_tcs; i++) {
-        free(po->tcs[i].name);
-        free(po->tcs[i].args_json);
-    }
-    free(po->tcs);
-    po->tcs = NULL;
-    po->n_tcs = 0;
-}
-
-static char *trim_dup(const char *p, size_t n) {
-    while (n > 0 && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) { p++; n--; }
-    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
-    char *r = (char *)malloc(n + 1);
-    if (!r) abort();
-    if (n > 0) memcpy(r, p, n);
-    r[n] = '\0';
-    return r;
-}
-
-static int is_valid_json_value(const char *s, size_t n) {
-    if (n == 0) return 0;
-    char c = s[0];
-    if (c == '{' || c == '[' || c == '"') {
-        jval_t *v = j_parse(s, n);
-        if (!v) return 0;
-        j_free(v);
-        return 1;
-    }
-    if ((n == 4 && memcmp(s, "true", 4) == 0) ||
-        (n == 5 && memcmp(s, "false", 5) == 0) ||
-        (n == 4 && memcmp(s, "null", 4) == 0)) return 1;
-    if (c == '-' || (c >= '0' && c <= '9')) {
-        char *ep = NULL;
-        (void)strtod(s, &ep);
-        if (ep == s + n) return 1;
-    }
-    return 0;
-}
-
 static uint64_t g_req_seq = 1;
-
-static void parse_tool_calls_from_text(const char *src, size_t len, parsed_out_t *po) {
-    const char *p = src;
-    const char *end = src + len;
-    while (p < end) {
-        const char *tc = strstr(p, "<tool_call>");
-        if (!tc || tc >= end) {
-            sb_append_mem(&po->text, p, (size_t)(end - p));
-            break;
-        }
-        sb_append_mem(&po->text, p, (size_t)(tc - p));
-        const char *te = strstr(tc + 11, "</tool_call>");
-        if (!te || te > end) {
-            /* Incomplete tool_call block: stop here (keep text before it) */
-            break;
-        }
-        const char *blk = tc + 11;
-        const char *fn = strstr(blk, "<function=");
-        if (fn && fn < te) {
-            const char *fne = (const char *)memchr(fn + 10, '>', (size_t)(te - (fn + 10)));
-            if (fne) {
-                char *fname = trim_dup(fn + 10, (size_t)(fne - (fn + 10)));
-                const char *body = fne + 1;
-                const char *fend = strstr(body, "</function>");
-                if (!fend || fend > te) fend = te;
-                sb_t args;
-                sb_init(&args);
-                sb_append_char(&args, '{');
-                int first = 1;
-                const char *pp = body;
-                while (pp < fend) {
-                    const char *ps = strstr(pp, "<parameter=");
-                    if (!ps || ps >= fend) break;
-                    const char *pse = (const char *)memchr(ps + 11, '>', (size_t)(fend - (ps + 11)));
-                    if (!pse) break;
-                    char *pname = trim_dup(ps + 11, (size_t)(pse - (ps + 11)));
-                    const char *vs = pse + 1;
-                    /* Strip a single leading newline after <parameter=...> */
-                    if (vs < fend && *vs == '\r') vs++;
-                    if (vs < fend && *vs == '\n') vs++;
-                    const char *ve = strstr(vs, "</parameter>");
-                    if (!ve || ve > fend) { free(pname); break; }
-                    size_t vlen = (size_t)(ve - vs);
-                    if (vlen > 0 && vs[vlen - 1] == '\n') vlen--;
-                    if (vlen > 0 && vs[vlen - 1] == '\r') vlen--;
-                    if (!first) sb_append_char(&args, ',');
-                    first = 0;
-                    sb_json_cstr(&args, pname);
-                    sb_append_char(&args, ':');
-                    if (is_valid_json_value(vs, vlen)) sb_append_mem(&args, vs, vlen);
-                    else sb_json_str(&args, vs, vlen);
-                    free(pname);
-                    pp = ve + 12;
-                }
-                sb_append_char(&args, '}');
-                po->tcs = (parsed_tc_t *)realloc(po->tcs, (po->n_tcs + 1) * sizeof(*po->tcs));
-                if (!po->tcs) abort();
-                parsed_tc_t *dst = &po->tcs[po->n_tcs++];
-                dst->name = fname;
-                dst->args_json = args.data;
-                snprintf(dst->id, sizeof(dst->id), "call_%llu_%zu",
-                         (unsigned long long)g_req_seq, po->n_tcs);
-            }
-        } else {
-            /* JSON fallback inside <tool_call>...</tool_call>: {"name":"...","arguments":{...}} */
-            char *jb = trim_dup(blk, (size_t)(te - blk));
-            jval_t *jv = j_parse(jb, strlen(jb));
-            free(jb);
-            if (jv && jv->type == J_OBJ) {
-                const char *jname = j_str(jv, "name", NULL);
-                const jval_t *jargs = j_get(jv, "arguments");
-                if (jname && *jname) {
-                    sb_t args; sb_init(&args);
-                    if (jargs && jargs->type == J_STR) sb_append_mem(&args, jargs->str, jargs->slen);
-                    else if (jargs) sb_jval_dump(&args, jargs);
-                    else sb_append(&args, "{}");
-                    po->tcs = (parsed_tc_t *)realloc(po->tcs, (po->n_tcs + 1) * sizeof(*po->tcs));
-                    if (!po->tcs) abort();
-                    parsed_tc_t *dst = &po->tcs[po->n_tcs++];
-                    dst->name = strdup(jname);
-                    dst->args_json = args.data;
-                    snprintf(dst->id, sizeof(dst->id), "call_%llu_%zu",
-                             (unsigned long long)g_req_seq, po->n_tcs);
-                }
-            }
-            j_free(jv);
-        }
-        p = te + 12;
-    }
-    /* Trim trailing whitespace from text when tool calls were emitted */
-    if (po->n_tcs > 0) {
-        while (po->text.len > 0) {
-            char c = po->text.data[po->text.len - 1];
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') po->text.data[--po->text.len] = '\0';
-            else break;
-        }
-    }
-}
-
-static void parse_full_output(const char *raw, size_t len, int started_in_think, parsed_out_t *po) {
-    memset(po, 0, sizeof(*po));
-    sb_init(&po->thinking);
-    sb_init(&po->text);
-    const char *body = raw;
-    size_t blen = len;
-    if (started_in_think) {
-        const char *te = strstr(raw, "</think>");
-        if (te) {
-            sb_append_mem(&po->thinking, raw, (size_t)(te - raw));
-            body = te + 8;
-            while (body < raw + len && (*body == '\n' || *body == '\r')) body++;
-            blen = (size_t)((raw + len) - body);
-        } else {
-            sb_append_mem(&po->thinking, raw, len);
-            return;
-        }
-    }
-    parse_tool_calls_from_text(body, blen, po);
-}
 
 /* ---------- prefix-caching inference core ---------- */
 
 typedef struct {
-    qwen4_model *m;
+    engine *e;
     const server_opts *o;
-    int *cached_ids;
-    int cached_n;
-    qwen4_ckpt *ck;          /* state at the end of the last prompt */
-    int *ck_ids, ck_n;
-    int cap;
-    float *r0;
+    session s;               /* the conversation the model has evaluated */
     int *prompt_ids;
 } srv_state_t;
 
-static int srv_is_stop_tok(const tokenizer *t, int id) {
-    return id == t->id_im_end || id == t->id_eot;
+static int srv_encode(srv_state_t *st, const char *prompt) {
+    return media_encode((tokenizer *)st->e->fmt.tok, prompt, st->prompt_ids, st->e->n_ctx + 16, 1);
 }
 
-static int srv_argmax(const float *l, int n) {
-    int b = 0;
-    float bv = l[0];
-    for (int i = 1; i < n; i++) if (l[i] > bv) { bv = l[i]; b = i; }
-    return b;
+static long srv_avail_mb(void) {
+    long kb = -1; char l[128]; FILE *f = fopen("/proc/meminfo", "r"); if (!f) return -1;
+    while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld", &kb) == 1) break;
+    fclose(f); return kb < 0 ? -1 : kb / 1024;
+}
+
+/* Under memory pressure, drop spare checkpoints and shrink the expert cache before lmkd kills Termux. */
+static void srv_mem_guard(srv_state_t *st) {
+    static long thr = -2;
+    if (thr == -2) { const char *v = getenv("FOLD8_MEM_GUARD_MB"); thr = v && *v ? atol(v) : 1300; }
+    if (thr <= 0) return;
+    long mb = srv_avail_mb();
+    if (mb < 0 || mb >= thr) return;
+    size_t freed = session_trim(&st->s, 1);
+    if (st->e->trim) {
+        long lack = thr - mb + 256;
+        if (lack < 256) lack = 256;
+        freed += st->e->trim(st->e, (size_t)lack << 20);
+    }
+    mb = srv_avail_mb();
+    if (mb >= 0 && mb < thr) freed += session_trim(&st->s, 0);
+    if (freed) fprintf(stderr, "srv: low memory guard released %.0f MB (avail %ld MB)\n",
+                       (double)freed / 1048576.0, srv_avail_mb());
 }
 
 /* Find longest trailing prefix of `buf` that matches a prefix of `tag` */
@@ -1222,12 +433,35 @@ typedef struct {
     int n_stops;
     int stream;
     int raw; /* /v1/completions or /api/generate raw prompt */
+    uint64_t seed; /* 0 = none given */
     int want_usage;
+    jrule *rule;   /* the reply is JSON of this form */
+    sb_t note;     /* and this tells the model so */
 } gen_params_t;
 
 static void gen_params_free(gen_params_t *gp) {
     for (int i = 0; i < gp->n_stops; i++) free(gp->stops[i]);
     gp->n_stops = 0;
+    jrule_free(gp->rule); gp->rule = NULL; sb_free(&gp->note);
+}
+
+/* A wanted form of the reply: OpenAI response_format, Ollama format ("json" or a schema), Anthropic
+ * output_config.format. Answers the request and returns -1 when it cannot be used. */
+static int gen_params_set_format(srv_state_t *st, int fd, gen_params_t *gp, const jval_t *f, const jval_t *tools) {
+    st->e->fmt.note = NULL;
+    if (!f || f->type == J_NULL || (f->type == J_STR && !f->slen)) return 0;
+    const char *t = f->type == J_STR ? f->str : f->type == J_OBJ ? j_str(f, "type", "") : "?"; const jval_t *schema = NULL; char err[256] = "";
+    if (!strcmp(t, "text")) return 0;
+    if (!strcmp(t, "json_schema")) { schema = j_get(f, "json_schema"); schema = j_get(schema ? schema : f, "schema"); if (!schema) snprintf(err, sizeof err, "json_schema without a schema"); }
+    else if (f->type == J_OBJ && strcmp(t, "json_object")) schema = f;              /* Ollama: the schema itself */
+    else if (strcmp(t, "json") && strcmp(t, "json_object")) snprintf(err, sizeof err, "Unknown format");
+    if (tools && tools->type == J_ARR && tools->count) snprintf(err, sizeof err, "A JSON format cannot be combined with tools");
+    if (!err[0]) gp->rule = jrule_new(schema, err, sizeof err);
+    if (!gp->rule) { send_json_error(fd, 400, "Bad Request", "invalid_request_error", err); gen_params_free(gp); return -1; }
+    sb_init(&gp->note);
+    if (schema) { sb_append(&gp->note, "Answer only with JSON that fits this JSON schema: "); sb_jval_dump(&gp->note, schema); } else sb_append(&gp->note, "Answer only with a JSON object.");
+    if (!gp->raw) st->e->fmt.note = gp->note.data;                               /* chat_prompt() takes it */
+    return 0;
 }
 
 static void gen_params_add_stop(gen_params_t *gp, const jval_t *sv) {
@@ -1243,6 +477,15 @@ static void gen_params_add_stop(gen_params_t *gp, const jval_t *sv) {
     }
 }
 
+/* "seed" of a request (Ollama: in options): the same request then gives the same text */
+static void gen_params_set_seed(gen_params_t *gp, const jval_t *o) {
+    const jval_t *v = o ? j_get(o, "seed") : NULL;
+    if (!v || v->type != J_NUM) return;
+    uint64_t x = (uint64_t)(int64_t)v->num + 0x9e3779b97f4a7c15ull;   /* splitmix64: 0, 1, 2 .. must not look alike */
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull; x = (x ^ (x >> 27)) * 0x94d049bb133111ebull; x ^= x >> 31;
+    gp->seed = x ? x : 1;
+}
+
 typedef int (*emit_cb_t)(void *ctx, int is_think, const char *piece, size_t len);
 
 typedef struct {
@@ -1251,6 +494,7 @@ typedef struct {
     double prefill_s;
     double decode_s;
     int hit_stop_seq;
+    const char *stop_seq;    /* the one that was hit, belongs to the gen_params_t */
     int hit_length;
     int hit_eos;
     int client_gone;
@@ -1261,41 +505,57 @@ typedef struct {
 typedef struct {
     int in_think;
     int in_tool;
+    int marks;               /* <think> may come anywhere in the reply */
+    int plain;               /* JSON: no tool calls in it */
+    chat_json_state json;    /* lexical state of bytes already handed to cb */
     sb_t pend;
     emit_cb_t cb;
     void *cb_ctx;
     int dead;
 } stream_filt_t;
 
+static void sf_advance(stream_filt_t *sf, const char *p, size_t n) {
+    if (sf->plain && !sf->in_think) chat_json_advance(&sf->json, p, n);
+}
+
 static void sf_flush_safe(stream_filt_t *sf, int force) {
     if (sf->dead || sf->in_tool || !sf->cb || sf->pend.len == 0) return;
     if (force) {
-        if (sf->pend.len > 0) {
-            if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, sf->pend.len) != 0) sf->dead = 1;
-            sf->pend.len = 0;
-            sf->pend.data[0] = '\0';
-        }
+        sf_advance(sf, sf->pend.data, sf->pend.len);
+        if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, sf->pend.len) != 0) sf->dead = 1;
+        sf->pend.len = 0;
+        sf->pend.data[0] = '\0';
         return;
     }
     while (!sf->dead && !sf->in_tool && sf->pend.len > 0) {
         const char *tag = sf->in_think ? "</think>" : "<tool_call>";
-        size_t tlen = strlen(tag);
-        const char *hit = strstr(sf->pend.data, tag);
+        const int look = sf->in_think || !sf->plain;
+        size_t hold = 0, k = 0;
+        const char *hit = look ? chat_mark(sf->pend.data, sf->pend.len, tag,
+                                           sf->plain && !sf->in_think, sf->json, &k) : NULL;
+        if (look) hold = k;
+        if (sf->marks && !sf->in_think) {
+            const char *th = chat_mark(sf->pend.data, sf->pend.len, "<think>", sf->plain, sf->json, &k);
+            if (k > hold) hold = k;
+            if (th && (!hit || th < hit)) { hit = th; tag = "<think>"; }
+        }
         if (hit) {
             size_t before = (size_t)(hit - sf->pend.data);
             if (before > 0) {
+                sf_advance(sf, sf->pend.data, before);
                 if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, before) != 0) {
                     sf->dead = 1;
                     return;
                 }
             }
-            if (sf->in_think) {
-                sf->in_think = 0;
-                size_t skip = before + tlen;
+            if (sf->in_think || !strcmp(tag, "<think>")) {
+                sf->in_think = !sf->in_think;
+                size_t skip = before + strlen(tag);
                 while (skip < sf->pend.len && (sf->pend.data[skip] == '\n' || sf->pend.data[skip] == '\r'))
                     skip++;
                 memmove(sf->pend.data, sf->pend.data + skip, sf->pend.len - skip + 1);
                 sf->pend.len -= skip;
+                sf->json = (chat_json_state){0};
                 continue;
             } else {
                 sf->in_tool = 1;
@@ -1304,10 +564,10 @@ static void sf_flush_safe(stream_filt_t *sf, int force) {
                 return;
             }
         }
-        size_t hold = partial_tag_len(sf->pend.data, sf->pend.len, tag);
         size_t safe = sf->pend.len - hold;
         safe = complete_utf8_len(sf->pend.data, safe);
         if (safe == 0) break;
+        sf_advance(sf, sf->pend.data, safe);
         if (sf->cb(sf->cb_ctx, sf->in_think, sf->pend.data, safe) != 0) {
             sf->dead = 1;
             return;
@@ -1323,17 +583,43 @@ static void sf_push(stream_filt_t *sf, const char *p, size_t n) {
     sf_flush_safe(sf, 0);
 }
 
+/* Add a token's text and look for stop strings. Text before a stop string is always sent, the string itself
+ * never: bytes that could be the beginning of one wait in raw_out until the next token decides. */
+static void emit_piece(gen_res_t *gr, const gen_params_t *gp, stream_filt_t *sf, size_t *fed, const char *p, size_t n) {
+    sb_t *o = &gr->raw_out;
+    const size_t old = o->len;
+    sb_append_mem(o, p, n);
+    size_t cut = o->len, hold = 0;
+    for (int i = 0; i < gp->n_stops; i++) {
+        const char *st = gp->stops[i];
+        const size_t sl = strlen(st), from = old >= sl ? old - sl + 1 : 0;   /* a match must end in the new piece */
+        const char *hit = o->len >= sl ? memmem(o->data + from, o->len - from, st, sl) : NULL;
+        if (hit) {
+            const size_t at = (size_t)(hit - o->data);
+            if (!gr->hit_stop_seq || at < cut) { cut = at; gr->stop_seq = st; }
+            gr->hit_stop_seq = 1;
+        } else {
+            const size_t k = partial_tag_len(o->data, o->len, st);
+            if (k > hold) hold = k;
+        }
+    }
+    if (gr->hit_stop_seq) { o->len = cut; o->data[cut] = '\0'; hold = 0; }
+    if (o->len > *fed + hold) { sf_push(sf, o->data + *fed, o->len - hold - *fed); *fed = o->len - hold; }
+}
+
 static int run_generate(srv_state_t *st, const char *prompt_text,
                         const gen_params_t *gp, emit_cb_t cb, void *cb_ctx,
                         gen_res_t *gr) {
     memset(gr, 0, sizeof(*gr));
     sb_init(&gr->raw_out);
-    qwen4_model *m = st->m;
-    const tokenizer *tok = qwen4_tokenizer(m);
-    int n_ctx = qwen4_n_ctx(m);
-    int n_vocab = qwen4_n_vocab(m);
+    engine *e = st->e;
+    const int n_ctx = e->n_ctx;
+    int *hist = st->s.ids;
 
-    int np = media_encode((tokenizer *)tok, prompt_text, st->prompt_ids, n_ctx + 16, 1);
+    int np;
+    if (gp->raw && e->fmt.kind == CHAT_GEMMA && strncmp(prompt_text, "<bos>", 5)) {
+        sb_t b; sb_init(&b); sb_printf(&b, "<bos>%s", prompt_text); np = srv_encode(st, b.data); sb_free(&b);
+    } else np = srv_encode(st, prompt_text);
     if (np <= 0) return -2;
     if (np >= n_ctx - 4) return -3; /* context length exceeded */
 
@@ -1343,165 +629,81 @@ static int run_generate(srv_state_t *st, const char *prompt_text,
 
     gr->prompt_tok = np;
 
-    /* Prefix cache check: reuse only when cached_n < np so we always eval >= 1 token */
-    int common = 0;
-    if (st->cached_n > 0 && np > st->cached_n &&
-        memcmp(st->cached_ids, st->prompt_ids, (size_t)st->cached_n * sizeof(int)) == 0) {
-        common = st->cached_n;
+    /* length of the system prompt in tokens; it ends in front of a control token, so it can be counted alone */
+    int head = 0;
+    if (!gp->raw && e->fmt.head > 0 && e->fmt.head < strlen(prompt_text)) {
+        int *t = (int *)malloc(sizeof(int) * (size_t)(np + 16)); char *p = strndup(prompt_text, e->fmt.head);
+        if (t && p) { head = media_encode((tokenizer *)e->fmt.tok, p, t, np + 16, 1); if (head < 1 || head >= np || memcmp(t, st->prompt_ids, sizeof(int) * (size_t)head)) head = 0; }
+        free(t); free(p);
     }
-    /* The last reply may come back re-rendered (trimmed, thinking dropped) or
-     * be regenerated: the recurrent state cannot be cut, so fall back to the
-     * checkpoint taken at the end of the last prompt. */
-    int from_ck = 0;
-    if (common == 0 && st->ck_n > 0 && np >= st->ck_n &&
-        memcmp(st->ck_ids, st->prompt_ids, (size_t)st->ck_n * sizeof(int)) == 0) {
-        common = st->ck_n;
-        from_ck = 1;
-    }
-    gr->prefix_reused = common;
-
-    qwen4_mtp_context(m, !st->o->no_mtp_spec);
     double t0 = srv_now_sec();
-    float *logits = NULL;
-    if (common == 0) {
-        qwen4_reset(m);
-        st->cached_n = st->ck_n = 0;
-        logits = qwen4_eval(m, st->prompt_ids, np, 0);
-    } else {
-        if (from_ck) { qwen4_ckpt_load(m, st->ck); st->cached_n = common; }
-        logits = common < np ? qwen4_eval(m, st->prompt_ids + common, np - common, common)
-                             : qwen4_logits(m);
-    }
-    if (qwen4_ckpt_save(m, &st->ck, np) == 0) {
-        memcpy(st->ck_ids, st->prompt_ids, (size_t)np * sizeof(int));
-        st->ck_n = np;
-    } else st->ck_n = 0;
+    srv_mem_guard(st);
+    const int common = session_read(&st->s, st->prompt_ids, np, head);
+    if (common < 0) return -2;
+    gr->prefix_reused = common;
     gr->prefill_s = srv_now_sec() - t0;
-
-    /* All np prompt tokens are now evaluated in model state */
-    memcpy(st->cached_ids, st->prompt_ids, (size_t)np * sizeof(int));
-    int n_proc = np;
-    st->cached_n = n_proc;
 
     sampler s;
     s.temp = gp->temp;
     s.top_k = gp->top_k > 0 ? gp->top_k : st->o->default_top_k;
     s.top_p = gp->top_p > 0.0f ? gp->top_p : st->o->default_top_p;
     s.rep_pen = gp->rep_pen > 0.0f ? gp->rep_pen : st->o->default_rep_pen;
-    s.rng = (uint64_t)srv_now_ns() ^ ((uint64_t)getpid() << 20);
-    /* Speculation is exact for sampling too: every emitted token is drawn
-     * from the verify row's own distribution (one rng draw per token, as in
-     * the plain loop); the guess is kept only when the draw equals it. */
-    int spec = !st->o->no_mtp_spec && qwen4_spec_ok(m);
+    s.rng = gp->seed ? gp->seed : (uint64_t)srv_now_ns() ^ ((uint64_t)getpid() << 20);
 
     stream_filt_t sf;
     memset(&sf, 0, sizeof(sf));
-    sf.in_think = (!gp->raw && gp->think) ? 1 : 0;
+    if (gp->raw) e->fmt.in_think = 0;
+    e->fmt.mode = 0;
+    e->fmt.plain = gp->rule != NULL;
+    sf.in_think = e->fmt.in_think;
+    sf.plain = e->fmt.plain;
+    sf.marks = e->fmt.kind == CHAT_GEMMA || e->fmt.kind == CHAT_INKLING;
     sf.cb = cb;
     sf.cb_ctx = cb_ctx;
     sb_init(&sf.pend);
 
     double t1 = srv_now_sec();
-    int pending = -1;
-    int gen = 0;
-
-    /* Helper macro to emit one token piece and check stop sequences */
-#define EMIT_ONE(tok_id) do { \
-    char _sb[64]; \
-    int _sn = tok_decode((tokenizer *)tok, (tok_id), _sb, (int)sizeof(_sb)); \
-    if (_sn > 0) { \
-        sb_append_mem(&gr->raw_out, _sb, (size_t)_sn); \
-        for (int _si = 0; _si < gp->n_stops; _si++) { \
-            const char *_st = gp->stops[_si]; \
-            size_t _sl = strlen(_st); \
-            if (_sl > 0 && gr->raw_out.len >= _sl) { \
-                const char *_hit = strstr(gr->raw_out.data + (gr->raw_out.len > _sl + 64 ? gr->raw_out.len - _sl - 64 : 0), _st); \
-                if (_hit) { \
-                    gr->raw_out.len = (size_t)(_hit - gr->raw_out.data); \
-                    gr->raw_out.data[gr->raw_out.len] = '\0'; \
-                    gr->hit_stop_seq = 1; \
-                    break; \
-                } \
-            } \
-        } \
-        if (!gr->hit_stop_seq) sf_push(&sf, _sb, (size_t)_sn); \
-    } \
-} while (0)
-
-    int first = qwen4_sample(m, logits, &s, st->cached_ids, n_proc);
-    if (srv_is_stop_tok(tok, first)) {
-        gr->hit_eos = 1;
-    } else {
-        gen++;
-        EMIT_ONE(first);
-        if (!gr->hit_stop_seq && !sf.dead) {
-            st->cached_ids[n_proc] = first;
-            pending = first;
-        }
-    }
-
-    while (pending >= 0 && gen < max_new && !gr->hit_eos && !gr->hit_stop_seq && !sf.dead && !g_stop) {
-        if (spec && n_proc + 2 < n_ctx && gen + 1 < max_new) {
-            float *dl = qwen4_mtp_draft(m, pending, qwen4_mtp_h(m), n_proc);
-            if (!dl) { spec = 0; continue; }
-            int xhat = srv_argmax(dl, n_vocab);
-            st->cached_ids[n_proc + 1] = xhat;
-            qwen4_spec_snapshot(m);
-            qwen4_eval_verify(m, st->cached_ids + n_proc, 2, n_proc, st->r0);
-            int v0 = qwen4_sample(m, st->r0, &s, st->cached_ids, n_proc + 1);
-            if (v0 == xhat) {
-                n_proc += 2;
-                st->cached_n = n_proc;
-                pending = -1;
-                if (srv_is_stop_tok(tok, xhat)) { gr->hit_eos = 1; break; }
-                gen++;
-                EMIT_ONE(xhat);
-                if (gr->hit_stop_seq || sf.dead || gen >= max_new) break;
-                int f = qwen4_sample(m, qwen4_logits(m), &s, st->cached_ids, n_proc);
-                if (srv_is_stop_tok(tok, f)) { gr->hit_eos = 1; break; }
-                gen++;
-                EMIT_ONE(f);
-                if (gr->hit_stop_seq || sf.dead) break;
-                st->cached_ids[n_proc] = f;
-                pending = f;
-            } else {
-                qwen4_spec_reject(m, pending);
-                n_proc += 1;
-                st->cached_n = n_proc;
-                pending = -1;
-                if (srv_is_stop_tok(tok, v0)) { gr->hit_eos = 1; break; }
-                gen++;
-                EMIT_ONE(v0);
-                if (gr->hit_stop_seq || sf.dead) break;
-                st->cached_ids[n_proc] = v0;
-                pending = v0;
-            }
-        } else {
-            if (n_proc + 1 >= n_ctx) { gr->hit_length = 1; break; }
-            logits = qwen4_eval(m, st->cached_ids + n_proc, 1, n_proc);
-            n_proc += 1;
-            st->cached_n = n_proc;
-            pending = -1;
-            int nx = qwen4_sample(m, logits, &s, st->cached_ids, n_proc);
-            if (srv_is_stop_tok(tok, nx)) { gr->hit_eos = 1; break; }
+    size_t fed = 0;   /* bytes of raw_out handed to the filter */
+    int gen = 0, fresh = 1, at = np, gen_err = 0;       /* hist[at .. at+fresh) is chosen but not shown */
+    e->rule = gp->rule;
+    e->rule_wait = !gp->rule || gp->raw ? 0 : e->fmt.in_think ? 1 : gp->think && sf.marks ? 2 : 0;
+    hist[np] = e->sample(e, &s, hist, np);
+    if (hist[np] < 0) { gen_err = 1; session_drop(&st->s); }
+    for (; !gen_err;) {
+        for (int i = 0; i < fresh && !gr->hit_stop_seq && !sf.dead && gen < max_new; i++) {
+            if (engine_stops(e, hist[at + i])) { gr->hit_eos = 1; break; }
+            char piece[512];
+            const int n = chat_piece(&e->fmt, hist[at + i], piece, (int)sizeof(piece));
             gen++;
-            EMIT_ONE(nx);
-            if (gr->hit_stop_seq || sf.dead) break;
-            st->cached_ids[n_proc] = nx;
-            pending = nx;
+            if (n > 0) emit_piece(gr, gp, &sf, &fed, piece, (size_t)n);
         }
+        if (gr->hit_eos || gr->hit_stop_seq || sf.dead || gen >= max_new || g_stop) break;
+        const int pos = at + fresh - 1;    /* the last chosen token is the one to evaluate */
+        if (pos + 1 >= n_ctx) { gr->hit_length = 1; break; }
+        const int k = e->step(e, &s, hist, pos, max_new - gen, &st->s.n);
+        if (k < 1) { gen_err = 1; session_drop(&st->s); break; }
+        at = pos + 1;
+        fresh = k;
     }
-#undef EMIT_ONE
 
+    e->rule = NULL;
+    if (gen_err) {
+        gr->gen_tok = gen;
+        gr->decode_s = srv_now_sec() - t1;
+        sb_free(&sf.pend);
+        return -4;
+    }
     if (!gr->hit_eos && !gr->hit_stop_seq && !sf.dead && gen >= max_new) gr->hit_length = 1;
-    if (!gr->hit_stop_seq && !sf.dead) sf_flush_safe(&sf, 1);
+    if (!sf.dead && gr->raw_out.len > fed) sf_push(&sf, gr->raw_out.data + fed, gr->raw_out.len - fed);
+    if (!sf.dead) sf_flush_safe(&sf, 1);
     gr->client_gone = sf.dead;
     gr->gen_tok = gen;
     gr->decode_s = srv_now_sec() - t1;
     sb_free(&sf.pend);
     fprintf(stderr, "srv: prefill %d (reused %d) in %.2fs | gen %d in %.2fs (%.2f tok/s) | ctx %d/%d\n",
             np, common, gr->prefill_s, gen, gr->decode_s,
-            gr->decode_s > 0 ? (double)gen / gr->decode_s : 0.0, n_proc, n_ctx);
+            gr->decode_s > 0 ? (double)gen / gr->decode_s : 0.0, st->s.n, n_ctx);
+    srv_mem_guard(st);
     return 0;
 }
 
@@ -1553,10 +755,12 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
     const jval_t *so = j_get(req, "stream_options");
     if (so && so->type == J_OBJ) gp.want_usage = j_bool(so, "include_usage", 0);
     gen_params_add_stop(&gp, j_get(req, "stop"));
+    gen_params_set_seed(&gp, req);
+    if (gen_params_set_format(st, fd, &gp, j_get(req, "response_format"), j_get(req, "tools"))) return;
 
     const jval_t *msgs = j_get(req, "messages");
     const jval_t *tools = j_get(req, "tools");
-    char *prompt = format_chat_prompt(NULL, msgs, tools, gp.think);
+    char *prompt = chat_prompt(&st->e->fmt, NULL, msgs, tools, gp.think);
 
     char id[32];
     snprintf(id, sizeof(id), "chatcmpl-%llu", (unsigned long long)(g_req_seq++));
@@ -1574,7 +778,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
         free(prompt);
         if (rc != 0) {
             sb_t e; sb_init(&e);
-            sb_append(&e, "{\"error\":{\"message\":\"context_length_exceeded\"}}");
+            sb_printf(&e, "{\"error\":{\"message\":\"%s\"}}", rc == -3 ? "context_length_exceeded" : "generation_failed");
             send_sse_data(fd, e.data, e.len);
             sb_free(&e);
             send_chunk_end(fd);
@@ -1583,7 +787,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
             return;
         }
         parsed_out_t po;
-        parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+        parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
         if (!gr.client_gone && po.n_tcs > 0) {
             sb_t s; sb_init(&s);
             sb_printf(&s, "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":", id, (long long)created);
@@ -1616,8 +820,8 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
                 s.len = 0; s.data[0] = '\0';
                 sb_printf(&s, "{\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,\"model\":", id, (long long)created);
                 sb_json_cstr(&s, model);
-                sb_printf(&s, ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                          gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok);
+                sb_printf(&s, ",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+                          gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok, gr.prefix_reused);
                 send_sse_data(fd, s.data, s.len);
             }
             sb_free(&s);
@@ -1641,7 +845,7 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
         sb_free(&gr.raw_out); gen_params_free(&gp); return;
     }
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     const char *fr = po.n_tcs > 0 ? "tool_calls" : (gr.hit_length ? "length" : "stop");
 
     sb_t b; sb_init(&b);
@@ -1668,8 +872,8 @@ static void handle_oai_chat(srv_state_t *st, int fd, const jval_t *req) {
         }
         sb_append_char(&b, ']');
     }
-    sb_printf(&b, "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-              fr, gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok);
+    sb_printf(&b, "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+              fr, gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok, gr.prefix_reused);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
     parsed_out_free(&po);
@@ -1709,6 +913,7 @@ static void handle_oai_completions(srv_state_t *st, int fd, const jval_t *req) {
     gp.stream = j_bool(req, "stream", 0);
     gp.raw = 1;
     gen_params_add_stop(&gp, j_get(req, "stop"));
+    gen_params_set_seed(&gp, req);
     const char *prompt = j_str(req, "prompt", "");
     char id[32];
     snprintf(id, sizeof(id), "cmpl-%llu", (unsigned long long)(g_req_seq++));
@@ -1740,8 +945,8 @@ static void handle_oai_completions(srv_state_t *st, int fd, const jval_t *req) {
     sb_json_cstr(&b, st->o->model_name);
     sb_append(&b, ",\"choices\":[{\"index\":0,\"text\":");
     sb_json_str(&b, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len);
-    sb_printf(&b, ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-              gr.hit_length ? "length" : "stop", gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok);
+    sb_printf(&b, ",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+              gr.hit_length ? "length" : "stop", gr.prompt_tok, gr.gen_tok, gr.prompt_tok + gr.gen_tok, gr.prefix_reused);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b); sb_free(&gr.raw_out); gen_params_free(&gp);
 }
@@ -1806,9 +1011,11 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
         else if (strcmp(tp, "disabled") == 0) gp.think = 0;
     }
     gen_params_add_stop(&gp, j_get(req, "stop_sequences"));
+    const jval_t *oc = j_get(req, "output_config");
+    if (gen_params_set_format(st, fd, &gp, oc && oc->type == J_OBJ ? j_get(oc, "format") : j_get(req, "output_format"), j_get(req, "tools"))) return;
 
     const char *model = j_str(req, "model", st->o->model_name);
-    char *prompt = format_chat_prompt(j_get(req, "system"), j_get(req, "messages"),
+    char *prompt = chat_prompt(&st->e->fmt, j_get(req, "system"), j_get(req, "messages"),
                                       j_get(req, "tools"), gp.think);
     char id[32];
     snprintf(id, sizeof(id), "msg_%llu", (unsigned long long)(g_req_seq++));
@@ -1816,7 +1023,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
 
     if (gp.stream) {
         if (send_stream_headers(fd, "text/event-stream") != 0) { free(prompt); gen_params_free(&gp); return; }
-        int in_tok = media_encode((tokenizer *)qwen4_tokenizer(st->m), prompt, st->prompt_ids, qwen4_n_ctx(st->m) + 16, 1);
+        int in_tok = srv_encode(st, prompt);
         if (in_tok < 0) in_tok = 0;
         sb_t ms; sb_init(&ms);
         sb_printf(&ms, "{\"type\":\"message_start\",\"message\":{\"id\":\"%s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":", id);
@@ -1830,7 +1037,9 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
         free(prompt);
         if (rc != 0) {
             sb_t e; sb_init(&e);
-            sb_append(&e, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"context_length_exceeded\"}}");
+            sb_printf(&e, "{\"type\":\"error\",\"error\":{\"type\":\"%s\",\"message\":\"%s\"}}",
+                      rc == -3 ? "invalid_request_error" : "api_error",
+                      rc == -3 ? "context_length_exceeded" : "generation_failed");
             send_sse_event(fd, "error", e.data, e.len);
             sb_free(&e);
             send_chunk_end(fd);
@@ -1839,7 +1048,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
             return;
         }
         parsed_out_t po;
-        parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+        parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
         if (!gr.client_gone) {
             anth_close_block(&ctx);
             for (size_t i = 0; i < po.n_tcs; i++) {
@@ -1863,8 +1072,9 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
             }
             const char *sr = po.n_tcs > 0 ? "tool_use" : (gr.hit_length ? "max_tokens" : (gr.hit_stop_seq ? "stop_sequence" : "end_turn"));
             sb_t md; sb_init(&md);
-            sb_printf(&md, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":%d}}",
-                      sr, gr.gen_tok);
+            sb_printf(&md, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":", sr);
+            if (gr.stop_seq) sb_json_cstr(&md, gr.stop_seq); else sb_append(&md, "null");
+            sb_printf(&md, "},\"usage\":{\"output_tokens\":%d}}", gr.gen_tok);
             send_sse_event(fd, "message_delta", md.data, md.len);
             sb_free(&md);
             send_sse_event(fd, "message_stop", "{\"type\":\"message_stop\"}", 23);
@@ -1880,7 +1090,7 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
     if (rc != 0) { send_json_error(fd, 500, "Internal Server Error", "api_error", "Generation failed"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
 
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     const char *sr = po.n_tcs > 0 ? "tool_use" : (gr.hit_length ? "max_tokens" : (gr.hit_stop_seq ? "stop_sequence" : "end_turn"));
 
     sb_t b; sb_init(&b);
@@ -1912,8 +1122,9 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
         sb_append_char(&b, '}');
         first = 0;
     }
-    sb_printf(&b, "],\"stop_reason\":\"%s\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}",
-              sr, gr.prompt_tok, gr.gen_tok);
+    sb_printf(&b, "],\"stop_reason\":\"%s\",\"stop_sequence\":", sr);
+    if (gr.stop_seq) sb_json_cstr(&b, gr.stop_seq); else sb_append(&b, "null");
+    sb_printf(&b, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}", gr.prompt_tok, gr.gen_tok);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
     parsed_out_free(&po);
@@ -1923,10 +1134,9 @@ static void handle_anthropic_messages(srv_state_t *st, int fd, const jval_t *req
 
 static void handle_anthropic_count_tokens(srv_state_t *st, int fd, const jval_t *req) {
     int think = st->o->think;
-    char *prompt = format_chat_prompt(j_get(req, "system"), j_get(req, "messages"),
+    char *prompt = chat_prompt(&st->e->fmt, j_get(req, "system"), j_get(req, "messages"),
                                       j_get(req, "tools"), think);
-    int n_ctx = qwen4_n_ctx(st->m);
-    int n = media_encode((tokenizer *)qwen4_tokenizer(st->m), prompt, st->prompt_ids, n_ctx + 16, 1);
+    int n = srv_encode(st, prompt);
     free(prompt);
     if (n < 0) n = 0;
     char buf[64];
@@ -1986,9 +1196,11 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
     gp.stream = j_bool(req, "stream", 1); /* Ollama defaults to streaming NDJSON */
     gp.think = j_bool(req, "think", st->o->think);
     if (opt) gen_params_add_stop(&gp, j_get(opt, "stop"));
+    gen_params_set_seed(&gp, opt);
+    if (gen_params_set_format(st, fd, &gp, j_get(req, "format"), j_get(req, "tools"))) return;
 
     const char *model = j_str(req, "model", st->o->model_name);
-    char *prompt = format_chat_prompt(NULL, j_get(req, "messages"), j_get(req, "tools"), gp.think);
+    char *prompt = chat_prompt(&st->e->fmt, NULL, j_get(req, "messages"), j_get(req, "tools"), gp.think);
     gen_res_t gr;
     char ts[32];
 
@@ -1999,7 +1211,7 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
         free(prompt);
         if (rc == 0 && !gr.client_gone) {
             parsed_out_t po;
-            parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+            parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
             srv_iso_now(ts, sizeof(ts));
             sb_t s; sb_init(&s);
             sb_append(&s, "{\"model\":");
@@ -2036,7 +1248,7 @@ static void handle_ollama_chat(srv_state_t *st, int fd, const jval_t *req) {
     if (rc != 0) { send_json_error(fd, 500, "Internal Server Error", "server_error", "Generation failed"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
 
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, gp.think, &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     srv_iso_now(ts, sizeof(ts));
     sb_t s; sb_init(&s);
     sb_append(&s, "{\"model\":");
@@ -2084,19 +1296,21 @@ static void handle_ollama_generate(srv_state_t *st, int fd, const jval_t *req) {
     gp.raw = j_bool(req, "raw", 0);
     gp.think = j_bool(req, "think", st->o->think);
     if (opt) gen_params_add_stop(&gp, j_get(opt, "stop"));
+    gen_params_set_seed(&gp, opt);
+    if (gen_params_set_format(st, fd, &gp, j_get(req, "format"), NULL)) return;
 
     const char *model = j_str(req, "model", st->o->model_name);
     const char *pstr = j_str(req, "prompt", "");
-    const char *sys = j_str(req, "system", NULL);
     char *prompt = NULL;
     if (gp.raw) {
         prompt = strdup(pstr);
     } else {
-        sb_t s; sb_init(&s);
-        sb_printf(&s, "<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n", gp.think ? "high" : "off");
-        if (sys && *sys) sb_printf(&s, "<|im_start|>system\n%s<|im_end|>\n", sys);
-        sb_printf(&s, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>%s", pstr, gp.think ? "" : "</think>");
-        prompt = s.data;
+        /* the same as a chat with one message */
+        jval_t role = { .type = J_STR, .str = "user", .slen = 4 }, text = { .type = J_STR, .str = (char *)pstr, .slen = strlen(pstr) };
+        char *keys[] = { "role", "content", "images" }; jval_t *vals[] = { &role, &text, j_get(req, "images") };
+        jval_t msg = { .type = J_OBJ, .keys = keys, .items = vals, .count = vals[2] ? 3 : 2 }, *one[] = { &msg };
+        const jval_t msgs = { .type = J_ARR, .items = one, .count = 1 }, *sv = j_get(req, "system");
+        prompt = chat_prompt(&st->e->fmt, sv && sv->type == J_STR && sv->slen ? sv : NULL, &msgs, NULL, gp.think);
     }
 
     gen_res_t gr;
@@ -2128,7 +1342,7 @@ static void handle_ollama_generate(srv_state_t *st, int fd, const jval_t *req) {
     if (rc == -3) { send_json_error(fd, 400, "Bad Request", "invalid_request_error", "Prompt exceeds context length"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
     if (rc != 0) { send_json_error(fd, 500, "Internal Server Error", "server_error", "Generation failed"); sb_free(&gr.raw_out); gen_params_free(&gp); return; }
     parsed_out_t po;
-    parse_full_output(gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, (!gp.raw && gp.think), &po);
+    parse_full_output(&st->e->fmt, gr.raw_out.data ? gr.raw_out.data : "", gr.raw_out.len, &po);
     srv_iso_now(ts, sizeof(ts));
     int64_t pe_ns = (int64_t)(gr.prefill_s * 1e9);
     int64_t ev_ns = (int64_t)(gr.decode_s * 1e9);
@@ -2155,8 +1369,8 @@ static void handle_health(srv_state_t *st, int fd) {
     sb_append(&b, "{\"status\":\"ok\",\"model\":");
     sb_json_cstr(&b, st->o->model_name);
     sb_printf(&b, ",\"ctx\":%d,\"kv_type\":\"%s\",\"kv_mb\":%.1f,\"cached_tokens\":%d}",
-              qwen4_n_ctx(st->m), qwen4_kv_type_name(st->m),
-              (double)qwen4_kv_bytes(st->m) / 1048576.0, st->cached_n);
+              st->e->n_ctx, st->e->kv_type,
+              (double)st->e->kv_bytes / 1048576.0, st->s.n);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
 }
@@ -2166,9 +1380,16 @@ static void handle_v1_models(srv_state_t *st, int fd) {
     sb_append(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
     sb_json_cstr(&b, st->o->model_name);
     sb_printf(&b, ",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"fold8\",\"context_length\":%d}]}",
-              (long long)time(NULL), qwen4_n_ctx(st->m));
+              (long long)time(NULL), st->e->n_ctx);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
+}
+
+/* family, size and quantization as the model file states them */
+static void sb_details(sb_t *b, const srv_state_t *st) {
+    sb_printf(b, "{\"format\":\"gguf\",\"family\":\"%s\",\"parameter_size\":", st->e->arch);
+    sb_json_cstr(b, st->o->model_size ? st->o->model_size : "");
+    sb_append(b, ",\"quantization_level\":"); sb_json_cstr(b, st->o->model_quant ? st->o->model_quant : ""); sb_append(b, "}");
 }
 
 static void handle_api_tags(srv_state_t *st, int fd) {
@@ -2179,19 +1400,19 @@ static void handle_api_tags(srv_state_t *st, int fd) {
     sb_json_cstr(&b, st->o->model_name);
     sb_append(&b, ",\"model\":");
     sb_json_cstr(&b, st->o->model_name);
-    sb_printf(&b, ",\"modified_at\":\"%s\",\"size\":9752076384,\"digest\":\"fold8-qwen4\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen4exp\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"UD-IQ1_S\"}}]}", ts);
+    sb_printf(&b, ",\"modified_at\":\"%s\",\"size\":%lld,\"digest\":\"fold8-%s\",\"details\":", ts, (long long)st->o->model_bytes, st->e->arch);
+    sb_details(&b, st);
+    sb_append(&b, "}]}");
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
 }
 
 static void handle_api_show(srv_state_t *st, int fd) {
+    const engine *e = st->e; const char *a = e->arch;
     sb_t b; sb_init(&b);
-    sb_printf(&b,
-        "{\"license\":\"Apache-2.0\",\"parameters\":\"num_ctx %d\",\"template\":\"qwen4-native\","
-        "\"capabilities\":[\"completion\",\"tools\",\"thinking\"],"
-        "\"details\":{\"format\":\"gguf\",\"family\":\"qwen4exp\",\"parameter_size\":\"35B-A3B\",\"quantization_level\":\"UD-IQ1_S\"},"
-        "\"model_info\":{\"general.architecture\":\"qwen4exp\",\"qwen4exp.context_length\":%d,\"fold8.kv_type\":\"%s\"}}",
-        qwen4_n_ctx(st->m), qwen4_n_ctx(st->m), qwen4_kv_type_name(st->m));
+    sb_printf(&b, "{\"parameters\":\"num_ctx %d\",\"template\":\"built in\",\"capabilities\":[\"completion\",\"tools\",\"thinking\"%s],\"details\":", e->n_ctx, media_can_see() ? ",\"vision\"" : "");
+    sb_details(&b, st);
+    sb_printf(&b, ",\"model_info\":{\"general.architecture\":\"%s\",\"%s.context_length\":%d,\"fold8.kv_type\":\"%s\"}}", a, a, e->n_ctx, e->kv_type);
     send_http(fd, 200, "OK", "application/json", b.data, b.len);
     sb_free(&b);
 }
@@ -2222,7 +1443,7 @@ static void handle_transcription(int fd, const http_req_t *r) {
     free(t);
 }
 
-int fold8_serve(qwen4_model *m, const server_opts *o) {
+int fold8_serve(engine *e, const server_opts *o) {
     const char *host = (o->host && *o->host) ? o->host : "127.0.0.1";
     int port = o->port > 0 ? o->port : 8080;
 
@@ -2262,21 +1483,14 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
         return 1;
     }
 
-    int n_ctx = qwen4_n_ctx(m);
+    const int n_ctx = e->n_ctx, cap = n_ctx + 32;
     srv_state_t st;
     memset(&st, 0, sizeof(st));
-    st.m = m;
+    st.e = e;
     st.o = o;
-    st.cap = n_ctx + 32;
-    st.cached_ids = (int *)calloc((size_t)st.cap, sizeof(int));
-    st.prompt_ids = (int *)calloc((size_t)st.cap, sizeof(int));
-    st.ck_ids = (int *)calloc((size_t)st.cap, sizeof(int));
-    st.r0 = (float *)malloc((size_t)qwen4_n_vocab(m) * sizeof(float));
-    if (!st.cached_ids || !st.prompt_ids || !st.ck_ids || !st.r0) {
-        free(st.cached_ids); free(st.prompt_ids); free(st.ck_ids); free(st.r0);
-        close(lfd);
-        return 1;
-    }
+    st.prompt_ids = (int *)calloc((size_t)cap, sizeof(int));
+    if (session_init(&st.s, e) || !st.prompt_ids) { free(st.prompt_ids); session_free(&st.s); close(lfd); return 1; }
+    if (o->cache_dir && session_disk(&st.s, o->cache_dir, o->cache_bytes, o->model_id)) { free(st.prompt_ids); session_free(&st.s); close(lfd); return 1; }
 
     fprintf(stderr,
         "fold8 server listening on http://%s:%d\n"
@@ -2284,12 +1498,14 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
         "  OpenAI:    GET /v1/models | POST /v1/chat/completions | POST /v1/completions | POST /v1/audio/transcriptions\n"
         "  Anthropic: POST /v1/messages | POST /v1/messages/count_tokens\n"
         "  Ollama:    GET /api/version | GET /api/tags | GET /api/ps | POST /api/show | POST /api/chat | POST /api/generate\n",
-        host, port, o->model_name, n_ctx, qwen4_kv_type_name(m),
-        (double)qwen4_kv_bytes(m) / 1048576.0);
+        host, port, o->model_name, n_ctx, e->kv_type,
+        (double)e->kv_bytes / 1048576.0);
 
     while (!g_stop) {
         struct sockaddr_in cli;
         socklen_t clen = sizeof(cli);
+        /* nothing to do for a while: write the conversation down, Android may end the process at any time */
+        if (o->cache_dir) { struct pollfd pf = { lfd, POLLIN, 0 }; const int r = poll(&pf, 1, 10000); if (r < 0) continue; if (!r) { session_flush(&st.s); if (poll(&pf, 1, -1) < 0) continue; } }
         int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
         if (cfd < 0) {
             if (errno == EINTR) continue;
@@ -2297,8 +1513,9 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
             break;
         }
         {
-            struct timeval tv = { 15, 0 };
-            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            struct timeval rtv = { 15, 0 }, stv = { 30, 0 };
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
         }
         http_req_t req;
         if (read_http_req(cfd, &req) != 0) {
@@ -2331,7 +1548,7 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
             sb_json_cstr(&pb, o->model_name);
             sb_append(&pb, ",\"model\":");
             sb_json_cstr(&pb, o->model_name);
-            sb_printf(&pb, ",\"size\":9752076384,\"context_length\":%d,\"size_vram\":0}]}", n_ctx);
+            sb_printf(&pb, ",\"size\":%lld,\"context_length\":%d,\"size_vram\":0}]}", (long long)o->model_bytes, n_ctx);
             send_http(cfd, 200, "OK", "application/json", pb.data, pb.len);
             sb_free(&pb);
         } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/show") == 0) {
@@ -2366,11 +1583,9 @@ int fold8_serve(qwen4_model *m, const server_opts *o) {
         close(cfd);
     }
 
-    free(st.cached_ids);
+    session_flush(&st.s);
     free(st.prompt_ids);
-    free(st.ck_ids);
-    qwen4_ckpt_free(st.ck);
-    free(st.r0);
+    session_free(&st.s);
     close(lfd);
     return 0;
 }

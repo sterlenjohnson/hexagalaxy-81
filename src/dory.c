@@ -6,6 +6,7 @@
  * DORY_ROLLBACK tokens needs no copies of the 786 KB states. */
 #define _GNU_SOURCE
 #include "dory.h"
+#include "state.h"
 #include "rt.h"
 #include "cols.h"
 enum { MAXL = 96, MAXSLOT = 256, MAXLOOP = 4, PR = 16, DC = 3 };
@@ -124,9 +125,11 @@ static void gdp_heads(void *a, int tid, int nt, int n_) {
         }
     }
 }
+static void gdp_alloc(const dory *m, slot_t *S) { if (!S->S) { S->S = calloc((size_t)m->hv * m->sv * m->sk, 4); S->mix = calloc((size_t)PR * m->cd, 4); S->ups = malloc(sizeof(float) * (size_t)PR * m->ulen); } }
+static void att_alloc(const dory *m, slot_t *S) { const size_t b = 2 * (size_t)m->KV * m->n_ctx * m->hd; if (!S->K) { S->K = malloc(b); S->V = malloc(b); } }
 static void gdp(dory *m, const layer *L, slot_t *S, const act *a, float *y, int pos, int T, int final) {
     const int cd = m->cd, vd = m->vd, hv = m->hv, c1 = m->m * vd, c2 = c1 + m->m * m->kd; double t0 = now();
-    if (!S->S) { S->S = calloc((size_t)hv * m->sv * m->sk, 4); S->mix = malloc(sizeof(float) * (size_t)PR * cd); S->ups = malloc(sizeof(float) * (size_t)PR * m->ulen); }
+    gdp_alloc(m, S);
     if (pos < S->cpos || pos - S->cpos > DORY_ROLLBACK) { fprintf(stderr, "dory: cannot go back to position %d (state is at %d)\n", pos, S->cpos); abort(); }
     /* projections go straight into the [v|k|q] layout of the convolution */
     float *x = sgetf(m, (size_t)T * cd), *z = sgetf(m, (size_t)T * vd), *al = sgetf(m, (size_t)T * hv), *be = sgetf(m, (size_t)T * m->m * hv), *o = sgetf(m, (size_t)T * vd);
@@ -187,7 +190,7 @@ __attribute__((target("fp16fml"))) static void attn_worker(void *a, int tid, int
 }
 static void attention(dory *m, const layer *L, slot_t *S, const act *a, float *y, int pos, int T) {
     const int D = m->hd, H = m->H, KV = m->KV, C = m->n_ctx; double t0 = now();
-    if (!S->K) { S->K = malloc((size_t)KV * C * D * 2); S->V = malloc((size_t)KV * C * D * 2); }
+    att_alloc(m, S);
     float *q = sgetf(m, (size_t)T * H * D), *k = sgetf(m, (size_t)T * KV * D), *v = sgetf(m, (size_t)T * KV * D), *o = sgetf(m, (size_t)T * H * D);
     task tk[3] = { mk(m, &L->q, a, q), mk(m, &L->k, a, k), mk(m, &L->v, a, v) }; run_tasks(m, tk, 3);
     double t1 = now(); m->t[P_PROJ] += t1 - t0;
@@ -323,6 +326,37 @@ dory *dory_load(const char *path, int n_ctx, int threads, int batch, int loops, 
     fprintf(stderr, "loaded %s: dory2 %d+%d+%d layers, %d loop%s (%s KV), embd %d | %d threads, ctx %d, batch %d\n  weights %.2f GB pinned, states %.0f MB, KV up to %.0f MB, %.1f s\n", path, m->nin, m->nrec, m->nout, m->loops, m->loops > 1 ? "s" : "", m->last_loop ? "last-loop" : "per-loop", m->E, threads, n_ctx, m->batch,
             pinned * 1e-9, nm * (double)m->hv * m->sv * m->sk * 4e-6, na * 4e-6 * m->KV * m->hd * n_ctx, now() - t0);
     return m;
+}
+/* slots in use: input block, shared block once per loop, output block; then the same for the draft stream */
+static int slots(const dory *m, int draft, int *kind) {
+    int n = 0; for (int i = 0; i < m->nin; i++) kind[n++] = m->L[i].kind;
+    for (int st = 0; st <= draft; st++) {
+        for (int k = 0; k < (st ? 1 : m->loops); k++) for (int i = 0; i < m->nrec; i++) { const char c = m->L[m->nin + i].kind; kind[n++] = c == '*' && k && m->last_loop ? 0 : c; }
+        for (int i = 0; i < m->nout; i++) kind[n++] = m->L[m->nin + m->nrec + i].kind;
+    }
+    return n;
+}
+size_t dory_state(dory *m, int dir, int pos, int draft, void *buf) {
+    int kind[MAXSLOT]; const int n = slots(m, draft, kind); st_io o = { dir, buf, 0 };
+    for (int i = 0; i < n; i++) if (kind[i] && kind[i] != '*' && kind[i] != '-') {
+        slot_t *S = &m->S[i]; gdp_alloc(m, S);
+        if (dir == ST_SAVE && S->cpos != pos) return 0;                       /* tokens that may still be taken back */
+        st_copy(&o, S->S, 4 * (size_t)m->hv * m->sv * m->sk); st_copy(&o, S->mix, 4 * (size_t)PR * m->cd); if (dir == ST_LOAD) S->cpos = pos;
+    }
+    if (dir == ST_LOAD) for (int i = 0; i < m->hr; i++) m->hpos[i] = -1;
+    return o.n;
+}
+size_t dory_rows(dory *m, int dir, int from, int to, int draft, void *buf) {
+    int kind[MAXSLOT]; const int n = slots(m, draft, kind); st_io o = { dir, buf, 0 };
+    for (int i = 0; i < n; i++) if (kind[i] == '*') {
+        slot_t *S = &m->S[i]; att_alloc(m, S);
+        for (int h = 0; h < m->KV; h++) { const size_t at = ((size_t)h * m->n_ctx + (size_t)from) * m->hd, b = 2 * (size_t)(to - from) * m->hd; st_copy(&o, S->K + at, b); st_copy(&o, S->V + at, b); }
+    }
+    return o.n;
+}
+size_t dory_kv_bytes(const dory *m) {
+    size_t n = 0; for (int i = 0; i < m->nin + m->nrec + m->nout; i++) if (m->L[i].kind == '*') n += i >= m->nin && i < m->nin + m->nrec && !m->last_loop ? (size_t)m->loops : 1;
+    return n * 4 * (size_t)m->KV * (size_t)m->n_ctx * (size_t)m->hd;
 }
 void dory_reset(dory *m) { for (int i = 0; i < MAXSLOT; i++) { slot_t *s = &m->S[i]; s->cpos = 0; if (s->S) memset(s->S, 0, sizeof(float) * (size_t)m->hv * m->sv * m->sk); } for (int i = 0; i < m->hr; i++) m->hpos[i] = -1; }
 void dory_free(dory *m) { if (!m) return; pool_destroy(m->pool); free(m); }
