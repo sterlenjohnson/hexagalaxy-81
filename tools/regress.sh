@@ -42,7 +42,8 @@ run qwen4-cpu   2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 10
 run qwen4-plain 2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 1024 -n 48 -p "$CODE" --no-mtp-spec
 run qwen4-long  2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
 run qwen4-npu   2300 "$Q4" "${SMALL[@]}" -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
-run dory        3300 "$DO" -- -c 1024 -n 48 -p "$CODE"
+run dory        3300 "$DO" FOLD8_DORY_NPU=0 -- -c 1024 -n 48 -p "$CODE"
+run dory-npu    3300 "$DO" -- -c 1024 -n 48 -p "$CODE"
 # free memory picks the draft length, and batches of another size can flip a near-tie word: fix both
 GD=(GEMMA_DRAFT=4 GEMMA_PMIN=0.8)
 run gemma-e4b   4300 "$G4" "${GD[@]}" -- -c 1024 -n 48 -p "$CODE"

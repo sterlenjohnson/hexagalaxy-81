@@ -9,27 +9,36 @@
 #include "quant.h"
 
 #include <arm_neon.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
 enum { TMAX = 256, XELEMS = 1 << 20, MMAX = 12288, XB = XELEMS * 2, YB = TMAX * MMAX * 2, NREG = 16 };
+struct npu_dma_req { uint64_t len; uint32_t fd, fd_flags; uint64_t heap_flags; };
+#define NPU_DMA_ALLOC _IOWR('H', 0, struct npu_dma_req)
 
 static struct { const uint8_t *va; size_t size; int fd; uint32_t dsp; } R[NREG];
 static int n_reg, up;
 static uint8_t *ar; static uint32_t ar_off;
-static double t_wait, t_dsp, t_all; static long n_jobs, n_calls, n_redo;
+static uint8_t *stage_va; static size_t stage_sz; static uint32_t stage_dsp;
+static double t_wait, t_dsp, t_all, t_stage; static long n_jobs, n_calls, n_redo;
 static double h_wait, h_dsp, h_all; static long h_jobs, h_calls, h_redo;
 static double e_wait, e_dsp, e_all, e_x; static long e_jobs, e_calls, e_redo, e_items;
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void report(void) {
-    if (n_calls) fprintf(stderr, "npu mm: %ld calls, %ld jobs, %.2f s (dsp %.2f, waited %.2f), %ld redone on the CPU\n",
-                         n_calls, n_jobs, t_all, t_dsp, t_wait, n_redo);
+    if (n_calls) {
+        fprintf(stderr, "npu mm: %ld calls, %ld jobs, %.2f s (dsp %.2f, waited %.2f", n_calls, n_jobs, t_all, t_dsp, t_wait);
+        if (t_stage > 0.0) fprintf(stderr, ", stage %.2f", t_stage);
+        fprintf(stderr, "), %ld redone on the CPU\n", n_redo);
+    }
     if (h_calls) fprintf(stderr, "npu hc: %ld calls, %ld jobs, %.2f s (dsp %.2f, waited %.2f), %ld redone on the CPU\n",
                          h_calls, h_jobs, h_all, h_dsp, h_wait, h_redo);
     if (e_calls) fprintf(stderr, "npu moe: %ld calls, %ld jobs, %ld experts, %.2f s (input %.2f, dsp %.2f, waited %.2f), %ld redone on the CPU\n",
@@ -48,6 +57,7 @@ enum { ME_IT = 64, ME_G = 128, ME_TMAX = 2048, ME_XB = ME_TMAX * 4096, ME_BB = M
 typedef struct { uint32_t gw, uw, dw, tok, y, g, pad[2]; } me_item;    /* same as in tools/htp/npu_moe.h */
 
 size_t npu_mm_arena(void) { return (size_t)ME_OFF + ME_XB + ME_BB + 2 * (size_t)ME_BUF; }
+size_t npu_mm_arena_dense(void) { return (size_t)ME_OFF; }
 
 int npu_mm_init(void) {
     if (up) return 0;
@@ -67,11 +77,46 @@ int npu_mm_init(void) {
     return 0;
 }
 
+int npu_mm_init_staged(void) {
+    if (up && stage_va) return 0;
+    static int tried;
+    if (tried) return (up && stage_va) ? 0 : -1;
+    tried = 1;
+    const size_t sz = 36u << 20;
+    int hfd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (hfd < 0) return -1;
+    struct npu_dma_req req = { .len = sz, .fd_flags = O_RDWR | O_CLOEXEC };
+    if (ioctl(hfd, NPU_DMA_ALLOC, &req) != 0) { close(hfd); return -1; }
+    close(hfd);
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, (int)req.fd, 0);
+    if (p == MAP_FAILED) { close((int)req.fd); return -1; }
+    if (!npu_gdn_ready() && npu_gdn_init(0, npu_mm_arena_dense()) != 0) {
+        munmap(p, sz); close((int)req.fd); return -1;
+    }
+    const int idx = n_reg;
+    npu_mm_region(p, (int)req.fd, sz);
+    if (!up) {
+        if (npu_mm_init() != 0) return -1;
+    } else if (idx < n_reg) {
+        npu_gdn_cache_flush(R[idx].va, R[idx].size);
+        if (npu_gdn_map(R[idx].va, R[idx].fd, R[idx].size, &R[idx].dsp) != 0) {
+            R[idx].dsp = 0; return -1;
+        }
+    }
+    if (idx < n_reg && R[idx].dsp) {
+        stage_va = (uint8_t *)p;
+        stage_sz = sz;
+        stage_dsp = R[idx].dsp;
+        return 0;
+    }
+    return -1;
+}
+
 int npu_mm_ready(void) { return up && npu_gdn_ready(); }
 
 typedef struct {
     const float *A; const int *idx; float *C;
-    int K, M;
+    int K, M, lda, ldc, accum;
     int st0, stn; uint16_t *x; float *xs;        /* stage tokens [st0, st0 + stn) */
     int dr0, drn; const uint8_t *y; const float *ys;   /* drain */
     atomic_int next, bad;
@@ -89,7 +134,7 @@ static void stage_row(const float *a, int K, uint16_t *x, float *back) {
     *back = ldexpf(1.0f, e - 1);
 }
 
-static int drain_row(const uint8_t *y, size_t ys, int M, float s, float *c) {
+static int drain_row_ex(const uint8_t *y, size_t ys, int M, float s, float *c, int accum) {
     const int nc = (M + 31) / 32;
     for (int i = 0; i < nc; i++) __asm__ volatile("dc civac, %0" :: "r"(y + (size_t)i * ys) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
@@ -102,12 +147,23 @@ static int drain_row(const uint8_t *y, size_t ys, int M, float s, float *c) {
         for (int r = 0; r < 32; r += 8) {
             float16x8_t v = vld1q_f16(h + r);
             float32x4_t a = vmulq_n_f32(vcvt_f32_f16(vget_low_f16(v)), s), b = vmulq_n_f32(vcvt_high_f32_f16(v), s);
+            if (accum && n >= 32) {
+                a = vaddq_f32(vld1q_f32(o + r), a);
+                b = vaddq_f32(vld1q_f32(o + r + 4), b);
+            }
             vst1q_f32(o + r, a); vst1q_f32(o + r + 4, b);
             if (n >= 32) mx = vmaxq_f32(mx, vmaxq_f32(vabsq_f32(a), vabsq_f32(b)));
         }
-        if (n < 32) for (int r = 0; r < n; r++) { c[i * 32 + r] = tail[r]; mx = vmaxq_f32(mx, vdupq_n_f32(fabsf(tail[r]))); }
+        if (n < 32) for (int r = 0; r < n; r++) {
+            float val = accum ? c[i * 32 + r] + tail[r] : tail[r];
+            c[i * 32 + r] = val;
+            mx = vmaxq_f32(mx, vdupq_n_f32(fabsf(val)));
+        }
     }
     return !isfinite(vmaxvq_f32(mx));     /* FMAX passes NaN on */
+}
+static int drain_row(const uint8_t *y, size_t ys, int M, float s, float *c) {
+    return drain_row_ex(y, ys, M, s, c, 0);
 }
 
 static void cvt_worker(void *arg, int tid, int nt, int n) {
@@ -119,13 +175,13 @@ static void cvt_worker(void *arg, int tid, int nt, int n) {
         if (b >= n) break;
         for (int i = b; i < b + 8 && i < n; i++) {
             if (i < j->drn) {
-                if (drain_row(j->y + (size_t)i * 64, ys, j->M, j->ys[i], j->C + (size_t)(j->dr0 + i) * j->M))
+                if (drain_row_ex(j->y + (size_t)i * 64, ys, j->M, j->ys[i], j->C + (size_t)(j->dr0 + i) * j->ldc, j->accum))
                     atomic_store_explicit(&j->bad, 1, memory_order_relaxed);
             }
             else if (i >= TMAX && i - TMAX < j->stn) {
                 int t = j->st0 + i - TMAX;
                 uint16_t *x = j->x + (size_t)(i - TMAX) * j->K;
-                stage_row(j->A + (size_t)(j->idx ? j->idx[t] : t) * j->K, j->K, x, &j->xs[i - TMAX]);
+                stage_row(j->A + (size_t)(j->idx ? j->idx[t] : t) * j->lda, j->K, x, &j->xs[i - TMAX]);
                 npu_gdn_cache_flush(x, (size_t)j->K * 2);
             }
         }
@@ -140,18 +196,13 @@ static uint32_t region_dsp(const void *w, size_t bytes) {
     return 0;
 }
 
-int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
-               const float *A, const int *idx, int T, float *C) {
-    if (!up || !npu_gdn_ready() ||
-        (type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) ||
-        K < 256 || K > 8192 || (K & 255) || M < 1 || M > MMAX || T < 1) return 0;
-    const uint32_t wd = region_dsp(w, q4_row_bytes(type, (uint64_t)K) * (size_t)M);
-    if (!wd) return 0;
+static int npu_mm_run_dsp(pool_t *pool, uint32_t type, uint32_t wd, int K, int M,
+                          const float *A, int lda, const int *idx, int T, float *C, int ldc, int accum) {
     int tc = (XELEMS / K) & ~31; if (tc > TMAX) tc = TMAX;
     const int n = (T + tc - 1) / tc;
     float sc[2][TMAX];
     double t0 = now();
-    cvt_job j = { .A = A, .idx = idx, .C = C, .K = K, .M = M };
+    cvt_job j = { .A = A, .idx = idx, .C = C, .K = K, .M = M, .lda = lda, .ldc = ldc, .accum = accum };
     int prev = 0;
     for (int i = -1; i <= n; i++) {        /* the DSP runs chunk i during this step */
         int rn = i >= 0 && i < n ? (T - i * tc < tc ? T - i * tc : tc) : 0;
@@ -180,6 +231,121 @@ int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
     }
     n_calls++; t_all += now() - t0;
     if (atomic_load(&j.bad)) { n_redo++; return 0; }
+    return 1;
+}
+
+int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
+               const float *A, const int *idx, int T, float *C) {
+    if (!up || !npu_gdn_ready() ||
+        (type != Q4_T_Q4_0 && type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) ||
+        K < 256 || K > 8192 || (K & 255) || M < 1 || M > MMAX || T < 1) return 0;
+    const uint32_t wd = region_dsp(w, q4_row_bytes(type, (uint64_t)K) * (size_t)M);
+    if (!wd) return 0;
+    return npu_mm_run_dsp(pool, type, wd, K, M, A, K, idx, T, C, M, 0);
+}
+
+typedef struct {
+    int fd; off_t base_off; uint8_t *dst;
+    size_t rb_full, rb_tile, k_byte_off;
+    int dm, cont;
+    atomic_int err;
+} sw_job;
+
+static int pread_all(int fd, uint8_t *dst, size_t n, off_t off) {
+    size_t d = 0;
+    while (d < n) {
+        ssize_t k = pread(fd, dst + d, n - d, off + (off_t)d);
+        if (k <= 0) return -1;
+        d += (size_t)k;
+    }
+    return 0;
+}
+
+static void sw_worker(void *arg, int tid, int nt, int n) {
+    (void)n;
+    sw_job *j = arg;
+    const int r0 = j->dm * tid / nt, r1 = j->dm * (tid + 1) / nt;
+    if (r0 >= r1) return;
+    if (j->cont) {
+        const size_t len = (size_t)(r1 - r0) * j->rb_full;
+        uint8_t *dst = j->dst + (size_t)r0 * j->rb_full;
+        if (pread_all(j->fd, dst, len, j->base_off + (off_t)((size_t)r0 * j->rb_full))) {
+            atomic_store_explicit(&j->err, 1, memory_order_relaxed);
+            return;
+        }
+        npu_gdn_cache_flush(dst, len);
+        return;
+    }
+    const int CH = 64;
+    uint8_t *tmp = malloc((size_t)CH * j->rb_full);
+    if (!tmp) { atomic_store_explicit(&j->err, 1, memory_order_relaxed); return; }
+    for (int r = r0; r < r1; r += CH) {
+        const int nr = r1 - r < CH ? r1 - r : CH;
+        if (pread_all(j->fd, tmp, (size_t)nr * j->rb_full, j->base_off + (off_t)((size_t)r * j->rb_full))) {
+            atomic_store_explicit(&j->err, 1, memory_order_relaxed);
+            break;
+        }
+        uint8_t *dst0 = j->dst + (size_t)r * j->rb_tile;
+        for (int i = 0; i < nr; i++)
+            memcpy(dst0 + (size_t)i * j->rb_tile, tmp + (size_t)i * j->rb_full + j->k_byte_off, j->rb_tile);
+        npu_gdn_cache_flush(dst0, (size_t)nr * j->rb_tile);
+    }
+    free(tmp);
+}
+
+static int mem_avail_low(void) {
+    static int tick = 0, low = 0;
+    if ((tick++ & 15) == 0) {
+        FILE *f = fopen("/proc/meminfo", "r");
+        if (f) {
+            char line[128]; long kb = 0;
+            while (fgets(line, sizeof line, f))
+                if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
+            fclose(f);
+            low = (kb > 0 && kb < 1500 * 1024);
+        }
+    }
+    return low;
+}
+
+int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K, int M,
+                  const float *A, int lda, int T, float *C, int ldc) {
+    if (!up || !stage_va || !npu_gdn_ready() || fd < 0 || file_off < 0 ||
+        (type != Q4_T_Q4_0 && type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) ||
+        K < 256 || (K & 255) || M < 1 || T < 1) return 0;
+    const size_t rb_full = q4_row_bytes(type, (uint64_t)K);
+    const int nk = (K + 8191) / 8192;
+    int k_tile = ((K / nk) + 255) & ~255;
+    if (k_tile > 8192) k_tile = 8192;
+    if (k_tile < 256) k_tile = 256;
+    const int drop_pc = mem_avail_low();
+    for (int k0 = 0; k0 < K; k0 += k_tile) {
+        const int dk = K - k0 < k_tile ? K - k0 : k_tile;
+        const size_t rb_tile = q4_row_bytes(type, (uint64_t)dk);
+        const size_t k_boff = q4_row_bytes(type, (uint64_t)k0);
+        int m_max = (int)(stage_sz / rb_tile);
+        if (m_max > MMAX) m_max = MMAX;
+        m_max &= ~31;
+        if (m_max < 32) m_max = 32;
+        for (int m0 = 0; m0 < M; m0 += m_max) {
+            const int dm = M - m0 < m_max ? M - m0 : m_max;
+            double ts0 = now();
+            sw_job sj = {
+                .fd = fd, .base_off = (off_t)file_off + (off_t)((size_t)m0 * rb_full),
+                .dst = stage_va, .rb_full = rb_full, .rb_tile = rb_tile,
+                .k_byte_off = k_boff, .dm = dm, .cont = (dk == K), .err = 0
+            };
+            if (pool && pool_size(pool) > 1 && dm >= 64)
+                pool_run(pool, sw_worker, &sj, dm);
+            else
+                sw_worker(&sj, 0, 1, dm);
+            if (drop_pc) posix_fadvise(fd, sj.base_off, (off_t)((size_t)dm * rb_full), POSIX_FADV_DONTNEED);
+            t_stage += now() - ts0;
+            if (atomic_load(&sj.err)) return 0;
+            if (!npu_mm_run_dsp(pool, type, stage_dsp, dk, dm, A + k0, lda, NULL, T, C + m0, ldc, k0 > 0))
+                return 0;
+        }
+    }
     return 1;
 }
 

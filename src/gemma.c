@@ -358,7 +358,8 @@ static int arr(gguf_file *g, const char *k, int i, int d) {      /* integer or b
 static mat lazy(rt *r, int il, const char *n) {
     gguf_tensor *t = rt_ten(r, il, n, 1);
     const int i8 = rt_p8_i8_on();
-    mat w = { t->type, NULL, (int)t->dims[0], (int)t->dims[1], q4_row_bytes(t->type, t->dims[0]), xp_for(t->type), i8 ? xp_i8_for(t->type) : NULL, 1, 0 };
+    const long long foff = (long long)((const uint8_t *)t->data - (const uint8_t *)r->g.maps[0]);
+    mat w = { t->type, NULL, (int)t->dims[0], (int)t->dims[1], q4_row_bytes(t->type, t->dims[0]), xp_for(t->type), i8 ? xp_i8_for(t->type) : NULL, 1, 0, foff };
     if (i8 && w.p8i8) r->pk_h32 = 1; else r->pk_h16 = 1;
     return w;
 }

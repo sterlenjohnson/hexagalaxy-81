@@ -431,7 +431,7 @@ done:
 
 /* ---- loading ---- */
 static mat expm(ink2 *m, int il, const char *n, size_t *bytes, uint64_t *off) {
-    gguf_tensor *t = ten(m, il, n, 1); mat w = { t->type, t->data, (int)t->dims[0], (int)t->dims[1], q4_row_bytes(t->type, t->dims[0]), NULL, NULL, 0, 0 };
+    gguf_tensor *t = ten(m, il, n, 1); mat w = { t->type, t->data, (int)t->dims[0], (int)t->dims[1], q4_row_bytes(t->type, t->dims[0]), NULL, NULL, 0, 0, -1 };
     if (!q4_hl_mt_for(t->type)) { fprintf(stderr, "ink2: unsupported expert type %u\n", t->type); exit(1); }
     *bytes = w.rb * (size_t)w.n_out; *off = (uint64_t)((const uint8_t *)t->data - (const uint8_t *)m->g.maps[0]); return w;
 }

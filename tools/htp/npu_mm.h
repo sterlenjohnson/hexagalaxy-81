@@ -13,8 +13,8 @@
 #include "../../src/quant_iq2s.h"
 #include "../../src/quant_iq3.h"
 
-#define MM_VERSION 5u     /* mailbox job format, checked by src/npu_gdn.c */
-enum { MM_Q8_0 = 8, MM_Q4_K = 12, MM_Q5_K = 13, MM_Q6_K = 14, MM_IQ2_XXS = 16, MM_IQ2_XS = 17,
+#define MM_VERSION 6u     /* mailbox job format, checked by src/npu_gdn.c */
+enum { MM_Q4_0 = 2, MM_Q8_0 = 8, MM_Q4_K = 12, MM_Q5_K = 13, MM_Q6_K = 14, MM_IQ2_XXS = 16, MM_IQ2_XS = 17,
        MM_IQ3_XXS = 18, MM_IQ1_S = 19, MM_IQ3_S = 21, MM_IQ2_S = 22, MM_IQ1_M = 29 };
 enum { MM_RAW = 64 << 10, MM_TMAX = 256, MM_YSLOT = MM_TMAX * 64, MM_SMAX = 24, MM_XAREA = 2 << 20 };
 
@@ -52,7 +52,7 @@ static struct {
     int mode, grp;                    /* 0: results go to y; 1, 2: hyper-connections (npu_hc.h), grp columns at a time */
     const uint8_t *xt;                /* X tiles */
     uint32_t rb, rc;                  /* row bytes: whole row, one chunk */
-    uint32_t slot, ys;                /* W slot, Y bytes per tile column */
+    uint32_t slot, xslot, ys;         /* W slot (64KB aligned), X block stride, Y bytes per tile column */
     atomic_uint unp, hmx, cons, xnext;
     atomic_uint ready[MM_SMAX], freed[MM_SMAX];
 } J;
@@ -103,7 +103,7 @@ static int mm_setup(void) {
 static uint32_t mm_block(int type) {
     return type == MM_IQ1_S ? 50 : type == MM_IQ1_M ? 56 : type == MM_IQ2_XXS ? 66 : type == MM_IQ2_XS ? 74 :
            type == MM_IQ2_S ? 82 : type == MM_IQ3_XXS ? 98 : type == MM_IQ3_S ? 110 :
-           type == MM_Q4_K ? 144 : type == MM_Q5_K ? 176 : type == MM_Q6_K ? 210 : type == MM_Q8_0 ? 272 : 0;
+           type == MM_Q4_0 ? 144 : type == MM_Q4_K ? 144 : type == MM_Q5_K ? 176 : type == MM_Q6_K ? 210 : type == MM_Q8_0 ? 272 : 0;
 }
 
 #define VSPL(odd, even) Q6_V_vsplat_R((int)(((uint32_t)(uint16_t)(odd) << 16) | (uint16_t)(even)))
@@ -151,6 +151,37 @@ static inline void mm_put8_iq3(HVX_Vector *d, HVX_Vector s, HVX_Vector tab, HVX_
 static const uint16_t mm_val_q4[64] __attribute__((aligned(128))) = {   /* 0..15 */
     0, 0, 0x3c00, 0, 0x4000, 0, 0x4200, 0, 0x4400, 0, 0x4500, 0, 0x4600, 0, 0x4700, 0,
     0x4800, 0, 0x4880, 0, 0x4900, 0, 0x4980, 0, 0x4a00, 0, 0x4a80, 0, 0x4b00, 0, 0x4b80, 0 };
+static const uint16_t mm_val_q4_0[64] __attribute__((aligned(128))) = { /* -8..+7 */
+    0xc800, 0, 0xc700, 0, 0xc600, 0, 0xc500, 0, 0xc400, 0, 0xc200, 0, 0xc000, 0, 0xbc00, 0,
+    0x0000, 0, 0x3c00, 0, 0x4000, 0, 0x4200, 0, 0x4400, 0, 0x4500, 0, 0x4600, 0, 0x4700, 0 };
+
+/* Q4_0: 18 bytes per 32 weights (2B fp16 d + 16B qs; low nibbles cols 0..15, high nibbles cols 16..31) */
+static void mm_unpack32_q4_0(const uint8_t *raw, uint32_t R, int ntile, HVX_Vector *dst, HVX_Vector *g,
+                             HVX_Vector row, HVX_Vector row2, HVX_Vector vb) {
+    const uint32_t M = 32 * R;
+    const HVX_Vector tab = *(const HVX_Vector *)mm_val_q4_0;
+    for (int t0 = 0; t0 < ntile; t0 += 4) {
+        for (int t = 0; t < 4; t++) {
+            const uint8_t *p = raw + 18 * (t0 + t);
+            GATH(&g[5 * t], p, M, row);
+            for (int i = 0; i < 4; i++) GATH(&g[5 * t + 1 + i], p + 2 + 4 * i, M, row2);
+        }
+        for (int t = 0; t < 4; t++, dst += 16) {
+            HVX_Vector dq = Q6_Vqf16_vmpy_VhfVhf(g[5 * t], vb);
+            for (int i = 0; i < 4; i++) {
+                HVX_Vector q = g[5 * t + 1 + i];
+                HVX_VectorPair a = Q6_Wh_vlut16_VbVhR_nomatch(q, tab, 0);
+                HVX_VectorPair b = Q6_Wh_vlut16_VbVhR_nomatch(Q6_Vuh_vlsr_VuhR(q, 4), tab, 0);
+                a = Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(a), Q6_V_lo_W(a));
+                b = Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(b), Q6_V_lo_W(b));
+                dst[2 * i]     = MULQ(dq, Q6_V_lo_W(a));
+                dst[2 * i + 1] = MULQ(dq, Q6_V_hi_W(a));
+                dst[8 + 2 * i]     = MULQ(dq, Q6_V_lo_W(b));
+                dst[8 + 2 * i + 1] = MULQ(dq, Q6_V_hi_W(b));
+            }
+        }
+    }
+}
 
 /* Q4_K, Q5_K: value = d * scale * q - dmin * min, scale and min per 32 weights */
 static void mm_unpack32_k(int type, const uint8_t *raw, uint32_t R, int nsb, HVX_Vector *dst, HVX_Vector *g,
@@ -275,6 +306,7 @@ static void mm_unpack32(int type, const uint8_t *raw, uint32_t R, int nsb, HVX_V
     const HVX_Vector tab = type == MM_IQ1_S || type == MM_IQ1_M ? *(const HVX_Vector *)mm_val_iq1 : *(const HVX_Vector *)mm_val_iq2;
     HVX_Vector *gl = g + 32;
     HVX_Vector H[8], DQ;
+    if (type == MM_Q4_0) { mm_unpack32_q4_0(raw, R, nsb * 8, dst, g, row, row2, vb); return; }
     if (type == MM_Q4_K || type == MM_Q5_K) { mm_unpack32_k(type, raw, R, nsb, dst, g, row, row2, vb); return; }
     if (type == MM_Q6_K) { mm_unpack32_q6k(raw, R, nsb, dst, g, row, row2, vb); return; }
     if (type == MM_Q8_0) { mm_unpack32_q8(raw, R, nsb * 8, dst, g, row, row2, vb); return; }
@@ -578,7 +610,7 @@ static void mm_dma2d(hvx_dma_desc0_t *d, const void *src, uint32_t sstride, void
 static void mm_packx(int tid) {
     mm_thr *T = &g_mm_thr[tid];
     const uint32_t rb = (uint32_t)J.K * 2;
-    int n = (int)(2 * MM_RAW / rb); if (n > 32) n = 32;
+    int n = 32; while (n > 2 && (uint32_t)n * rb > 2 * MM_RAW) n >>= 1;
     const int tpad = J.nbt * 32;
     for (;;) {
         int t0 = (int)atomic_fetch_add_explicit(&J.xnext, (unsigned)n, memory_order_relaxed);
@@ -587,7 +619,7 @@ static void mm_packx(int tid) {
         if (have > 0) { hmx_dma_fill_link(&g_mm_desc[tid][0], 0, J.x + (size_t)t0 * rb, T->raw[0], (uint32_t)have * rb, 1u); Q6_dmstart_A(&g_mm_desc[tid][0].d); (void)Q6_R_dmwait(); }
         for (int t = 0; t < n; t += 2) {
             const HVX_Vector *a = (const HVX_Vector *)(T->raw[0] + (size_t)t * rb), *b = (const HVX_Vector *)(T->raw[0] + (size_t)(t + 1) * rb);
-            HVX_Vector *o = (HVX_Vector *)(g_mm_x + (size_t)((t0 + t) / 32) * 32 * rb) + ((t0 + t) & 31) / 2;
+            HVX_Vector *o = (HVX_Vector *)(g_mm_x + (size_t)((t0 + t) / 32) * J.xslot) + ((t0 + t) & 31) / 2;
             for (int k = 0; k < J.K / 64; k++, o += 32) {
                 HVX_VectorPair p = Q6_W_vshuff_VVR(t + 1 < have ? b[k] : Q6_V_vzero(), t < have ? a[k] : Q6_V_vzero(), -2);
                 o[0] = Q6_V_lo_W(p); o[16] = Q6_V_hi_W(p);
@@ -600,13 +632,15 @@ static void mm_mult(int c) {
     const uint8_t *w = g_mm_w + (uint32_t)(c % J.S) * J.slot;
     uint8_t *y = g_mm_y + (uint32_t)(c % J.S) * MM_YSLOT;
     for (int bt = 0; bt < J.nbt; bt++) {
-        const uint8_t *x = J.xt + (size_t)bt * (size_t)J.K * 64;
+        const uint8_t *x = J.xt + (size_t)bt * J.xslot;
         __asm__ volatile("mxclracc.hf\n" ::: "memory");
-        for (int k = 0; k < J.K / 32; k += 32) {
-            int n = J.K / 32 - k; if (n > 32) n = 32;
+        for (int k = 0; k < J.K / 32; ) {
+            int rem = J.K / 32 - k;
+            int n = rem >= 32 ? 32 : rem >= 16 ? 16 : 8;
             uint32_t r = (uint32_t)n * 2048u - 1u;
             __asm__ volatile("{ activation.hf = mxmem(%0,%2):deep\n  weight.hf = mxmem(%1,%2) }\n"
                              :: "r"(x + k * 2048), "r"(w + k * 2048), "r"(r) : "memory");
+            k += n;
         }
         __asm__ volatile("mxmem(%0,%1):after.hf = acc\n" :: "r"(y + bt * 2048), "r"(0) : "memory");
     }
@@ -709,7 +743,11 @@ static int mm_run(const uint8_t *w, int type, int K, int M, int T, const uint8_t
     if (ck < 256) return -11;
     J.ck = ck;
     J.nk = K / J.ck; J.rb = (uint32_t)(K / 256) * b; J.rc = (uint32_t)(J.ck / 256) * b;
-    J.ys = (uint32_t)((T + 1) & ~1) * 64u; J.slot = (uint32_t)K * 64u; J.S = (int)(g_mm_wsz / J.slot); if (J.S > MM_SMAX) J.S = MM_SMAX;
+    J.ys = (uint32_t)((T + 1) & ~1) * 64u;
+    J.slot = ((uint32_t)K * 64u + 65535u) & ~65535u;
+    J.xslot = (J.mode == 2) ? (uint32_t)K * 64u : J.slot;
+    if ((uint32_t)J.nbt * J.xslot > MM_XAREA) return -10;
+    J.S = (int)(g_mm_wsz / J.slot); if (J.S > MM_SMAX) J.S = MM_SMAX;
     if (J.S < 2) return -12;
     atomic_store(&J.unp, 0); atomic_store(&J.hmx, 0); atomic_store(&J.cons, 0); atomic_store(&J.xnext, 0);
     for (int i = 0; i < MM_SMAX; i++) { atomic_store(&J.ready[i], 0); atomic_store(&J.freed[i], 0); }

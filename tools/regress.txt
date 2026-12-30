@@ -1,4 +1,5 @@
 dory a7e330641be6
+dory-npu 0529412977b6
 gemma-e4b 86c4b9ca8188
 gemma-long 4ea96b87a693
 inkling 47c59d4b2da3

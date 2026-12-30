@@ -6,6 +6,7 @@
 #include "quant.h"
 #include "pack8.h"
 #include "sme.h"
+#include "npu_mm.h"
 #include <arm_neon.h>
 #include <fcntl.h>
 #include <math.h>
@@ -17,9 +18,9 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
-#define RT_FIELDS gguf_file g; int fd_g; pool_t *pool; int nth; uint8_t *sbuf; size_t sused, scap; int pk, pk_h32, pk_h256, pk_h16, pk_unp, pk_i8_off   /* pk: 1 = some matrices packed, 2 = all of them */
+#define RT_FIELDS gguf_file g; int fd_g; pool_t *pool; int nth; uint8_t *sbuf; size_t sused, scap; int pk, pk_h32, pk_h256, pk_h16, pk_unp, pk_i8_off, npu_on, npu_mint   /* pk: 1 = some matrices packed, 2 = all of them */
 typedef struct { RT_FIELDS; } rt;
-typedef struct { uint32_t type; const uint8_t *w; int n_in, n_out; size_t rb; p8_fn p8; p8_i8_fn p8i8; int raw, d256; } mat;   /* p8/p8i8: eight rows per rb * 8 bytes */
+typedef struct { uint32_t type; const uint8_t *w; int n_in, n_out; size_t rb; p8_fn p8; p8_i8_fn p8i8; int raw, d256; long long file_off; } mat;   /* p8/p8i8: eight rows per rb * 8 bytes */
 typedef struct {                        /* activations of one input matrix; pl = planar copy for one-token kernels */
     int T; const float *x; int n; int8_t *hl; float *dy, *bs; int8_t *pl;
     int8_t *px; float *pd; int32_t *p16, *p32, *pb8;            /* for int16 packed matrices */
@@ -31,6 +32,7 @@ typedef struct {
     const int8_t **xs; const float **dys, **bss; const float **xf; float **ys; uint32_t type;
     p8_fn p8; const p8_act *pa; p8_i8_fn p8i8; p8_i8_batch ia; int raw; /* raw: rows as in the file, packed eight at a time while computing */
     const uint16_t *ap; const float *sa; float *y_base; size_t y_ldc;
+    const float *x_raw; long long file_off; const mat *mat_src;
 } task;
 static int exact_mode;
 static __attribute__((unused)) double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -202,8 +204,39 @@ static __attribute__((unused)) void run_worker(void *a, int tid, int nt, int n) 
         run_rows(&R->tk[k], r0, r1);
     }
 }
+static __attribute__((unused)) act rt_quantize(rt *m, const float *x, const float *const *rows, int T, int n);
+static __attribute__((unused)) task rt_mk(rt *m, const mat *w, const act *c, float *y);
+static __attribute__((unused)) int rt_npu_ok(const rt *m, uint32_t type, int K, int M, int T, long long foff) {
+    if (!m->npu_on || m->fd_g < 0 || foff < 0 || T < m->npu_mint || exact_mode) return 0;
+    if (type != Q4_T_Q4_0 && type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) return 0;
+    return K >= 256 && (K & 255) == 0 && (uint64_t)K * (uint64_t)M >= (512u << 10);
+}
 static __attribute__((unused)) void rt_run_tasks(rt *m, const task *tk, int n) {
     if (n <= 0) return;
+    task rem[16]; int nr = 0;
+    for (int i = 0; i < n; i++) {
+        const task *k = &tk[i];
+        if (k->x_raw && k->y_base && rt_npu_ok(m, k->type, k->n_in, k->n_out, k->nt, k->file_off)) {
+            if (npu_mm_run_fd(m->pool, k->type, m->fd_g, k->file_off, k->n_in, k->n_out,
+                              k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc))
+                continue;
+            if (!npu_mm_ready()) m->npu_on = 0;
+            /* Rebuild CPU fallback task if quantization was deferred */
+            if (k->mat_src && !k->p8i8 && !k->p8 && !k->fn) {
+                const int saved = m->npu_on; m->npu_on = 0;
+                act fa = rt_quantize(m, k->x_raw, NULL, k->nt, k->n_in);
+                task fk = rt_mk(m, k->mat_src, &fa, k->y_base);
+                fk.y_ldc = k->y_ldc;
+                for (int t = 0; t < k->nt; t++) fk.ys[t] = k->ys[t];
+                m->npu_on = saved;
+                if (nr < 16) rem[nr++] = fk;
+                continue;
+            }
+        }
+        if (nr < 16) rem[nr++] = *k;
+    }
+    if (nr == 0) return;
+    tk = rem; n = nr;
     size_t mark = m->sused;
     int *cum = rt_sget(m, sizeof(int) * (size_t)(n + 1)); long rows = 0;
     int any_sme = 0;
@@ -247,6 +280,8 @@ static __attribute__((unused)) void sa_worker(void *a, int tid, int nt, int n) {
 }
 static __attribute__((unused)) act rt_quantize(rt *m, const float *x, const float *const *rows, int T, int n) {
     act c = { .T = T, .x = x, .n = n };
+    if (m->npu_on && !rows && !exact_mode && T >= m->npu_mint && n >= 256 && (n & 255) == 0)
+        return c;   /* defer CPU quantization until an un-offloaded matrix actually needs it */
     const int pk = n % 32 ? 0 : m->pk;
     const int thr32 = rt_sme_min_for(1), thr_k = rt_sme_min_for(0);
     const int has32 = m->pk_h32 || (!m->pk_h256 && !m->pk_h16);
@@ -285,9 +320,19 @@ static __attribute__((unused)) act rt_quantize(rt *m, const float *x, const floa
 }
 /* y [T][n_out] = W x for a quantized activation set */
 static __attribute__((unused)) task rt_mk(rt *m, const mat *w, const act *c, float *y) {
-    int T = c->T; task k = { NULL, NULL, w->w, w->rb, w->n_in, w->n_out, T, NULL, NULL, NULL, NULL, rt_sget(m, sizeof(float *) * (size_t)T), 0, NULL, NULL, NULL, {0}, 0, c->ap, c->sa, y, (size_t)w->n_out };
+    int T = c->T; task k = { NULL, NULL, w->w, w->rb, w->n_in, w->n_out, T, NULL, NULL, NULL, NULL, rt_sget(m, sizeof(float *) * (size_t)T), 0, NULL, NULL, NULL, {0}, 0, c->ap, c->sa, y, (size_t)w->n_out, c->x, w->file_off, w };
     for (int t = 0; t < T; t++) k.ys[t] = y + (size_t)t * w->n_out;
     k.type = w->type;
+    if (rt_npu_ok(m, w->type, w->n_in, w->n_out, T, w->file_off) && c->x) return k;
+    /* If rt_quantize deferred CPU quantization (npu_on), quantize lazily for CPU fallback matrices */
+    act tmp_a;
+    if (w->type != Q4_T_F32 && !exact_mode && !c->q32 && !c->q256 && !c->px && !c->hl && !c->ap && c->x) {
+        const int saved = m->npu_on; m->npu_on = 0;
+        tmp_a = rt_quantize(m, c->x, NULL, T, c->n);
+        m->npu_on = saved;
+        c = &tmp_a;
+        k.ap = c->ap; k.sa = c->sa;
+    }
     if (w->type == Q4_T_F32 || exact_mode) {
         k.xf = rt_sget(m, sizeof(float *) * (size_t)T);
         for (int t = 0; t < T; t++) k.xf[t] = c->x + (size_t)t * c->n;
@@ -347,7 +392,9 @@ static __attribute__((unused)) const float *rt_vecf(rt *m, int il, const char *n
 }
 /* q8: small unquantized matrices are stored as Q8_0 */
 static __attribute__((unused)) mat rt_matf(rt *m, int il, const char *n, int q8) {
-    gguf_tensor *t = rt_ten(m, il, n, 1); mat w = { t->type, NULL, (int)t->dims[0], (int)t->dims[1], q4_row_bytes(t->type, t->dims[0]), NULL, NULL, 0, 0 };
+    gguf_tensor *t = rt_ten(m, il, n, 1);
+    const long long foff = (long long)((const uint8_t *)t->data - (const uint8_t *)m->g.maps[0]);
+    mat w = { t->type, NULL, (int)t->dims[0], (int)t->dims[1], q4_row_bytes(t->type, t->dims[0]), NULL, NULL, 0, 0, foff };
     size_t b = w.rb * (size_t)w.n_out;
     const int i8 = rt_p8_i8_on();
     const int xq = t->type == Q4_T_Q4_0 || t->type == Q4_T_Q8_0;
@@ -365,7 +412,7 @@ static __attribute__((unused)) mat rt_matf(rt *m, int il, const char *n, int q8)
     if (q4_hl_mt_for(t->type)) { uint8_t *d = dalloc(b); rt_readw(m, t, d, b); w.w = d; m->pk_unp = 1; return w; }
     uint8_t *tmp = malloc(b); rt_readw(m, t, tmp, b); float *row = malloc(sizeof(float) * (size_t)w.n_in);
     const int pack_q8 = q8 && m->pk && !exact_mode && w.n_in % 32 == 0 && w.n_out % 8 == 0;
-    w.type = q8 ? Q4_T_Q8_0 : Q4_T_F32; w.rb = q4_row_bytes(w.type, (uint64_t)w.n_in); uint8_t *d = pack_q8 ? malloc(w.rb * (size_t)w.n_out) : dalloc(w.rb * (size_t)w.n_out);
+    w.type = q8 ? Q4_T_Q8_0 : Q4_T_F32; w.file_off = -1; w.rb = q4_row_bytes(w.type, (uint64_t)w.n_in); uint8_t *d = pack_q8 ? malloc(w.rb * (size_t)w.n_out) : dalloc(w.rb * (size_t)w.n_out);
     for (int r = 0; r < w.n_out; r++) { q4_dequant_row(t->type, tmp + (size_t)r * (b / (size_t)w.n_out), row, (uint64_t)w.n_in); if (q8) q4_quant_row_q8_0(row, d + (size_t)r * w.rb, (uint64_t)w.n_in); else memcpy(d + (size_t)r * w.rb, row, w.rb); }
     free(tmp); free(row);
     if (pack_q8) {
