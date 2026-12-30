@@ -147,13 +147,13 @@ static void usage(void) {
         "                          (off by default: the files contain the text of the conversations)\n"
         "      --cache-size-mb <n> server: most space the kept conversations may use (default 2048)\n"
         "      --model-name <id>   reported model id in server responses\n"
-        "  -t, --threads <f>       threads or fractional CPUs (e.g. 6, 4.5 = 450%%; default min(CPUs, 6))\n"
+        "  -t, --threads <f>       threads or fractional CPUs (0.01..max, e.g. 4.37 = 437%%; default min(CPUs, 6))\n"
         "      --prefill-t <f>     CPU budget during prefill (e.g. 6)\n"
-        "      --decode-t <f>      CPU budget during decode (e.g. 4.5)\n"
+        "      --decode-t <f>      CPU budget during decode (e.g. 4.25)\n"
         "      --cpu-limit <v>     Docker-style CPU cap: percentage (50%%) or CPUs (3.0)\n"
         "      --cpu-period <ms>   CPU limiter pacing window in ms (default 25)\n"
-        "      --cpu-dyn[=<m>]     dynamic temp+ctx governor: balanced (default) or cool\n"
-        "      --cpu-dyn-style <s> hybrid (default), threads, or duty\n"
+        "      --cpu-dyn[=<m>]     continuous dynamic temp+ctx governor: balanced (default) or cool\n"
+        "      --cpu-dyn-style <s> fractional (default, ceil(t) threads), threads (int), or duty (burst)\n"
         "      --cpu-dyn-min <f>, --cpu-dyn-max <f>, --thermal-target <0.5-1.0>\n"
         "  -b, --batch <n>         prefill batch (default 256; Qwen4 evaluates sequentially)\n"
         "      --temp <f>          temperature, 0 = greedy (default 0.7)\n"
@@ -1614,7 +1614,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--kv-type")) o.kv_type = NEXT();
         else if (!strcmp(a, "--model-name")) o.model_name = NEXT();
         else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o.ctx = atoi(NEXT());
-        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o.threads_f = atof(NEXT()); if (o.threads_f < 0.1) o.threads_f = 1.0; }
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o.threads_f = atof(NEXT()); if (o.threads_f < 0.01) o.threads_f = 0.01; }
         else if (!strcmp(a, "--prefill-t")) o.prefill_t = atof(NEXT());
         else if (!strcmp(a, "--decode-t")) o.decode_t = atof(NEXT());
         else if (!strcmp(a, "--cpu-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.cpu_limit_pct, &o.cpu_limit_cpus) != 0) { fprintf(stderr, "invalid --cpu-limit\n"); return 1; } }

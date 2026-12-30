@@ -91,10 +91,43 @@ int main(void) {
         pool_set_pace(p, NULL, NULL);
     }
 
-    /* 4. Dynamic governor responds to simulated temperature AND context length */
+    /* 4. Full .01..99 fractional scale maps to exact nt = ceil(target) and duty cap */
+    {
+        const double pts[] = { 0.01, 0.25, 0.50, 0.99, 1.01, 1.50, 2.37, 3.00, 3.73, 4.25, 5.75, 5.99, 6.00 };
+        const int want_nt[] = { 1, 1, 1, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6 };
+        for (int i = 0; i < (int)(sizeof pts / sizeof pts[0]); i++) {
+            cpu_gov g;
+            cpu_gov_init(&g, 6, pts[i], 0, 0, 0.0, 0.0, CPU_GOV_STATIC, CPU_STYLE_HYBRID, 0, 0, 0, 20);
+            int nt = 0; double lim_t = 0.0;
+            cpu_gov_compute(&g, CPU_PHASE_DECODE, 128, 0, 0.5f, 1.0, &nt, &lim_t);
+            double expect_lim = (pts[i] < (double)want_nt[i] - 1e-4) ? pts[i] : 0.0;
+            if (nt != want_nt[i] || fabs(lim_t - expect_lim) > 1e-4) {
+                fprintf(stderr, "cpu_limit: frac %.2f wrong (nt=%d want=%d lim=%.2f want=%.2f)\n",
+                        pts[i], nt, want_nt[i], lim_t, expect_lim);
+                pool_destroy(p); return 1;
+            }
+        }
+        /* Sub-1-core live burn: -t 0.50 -> 1 active thread, ~50% CPU */
+        cpu_gov g;
+        cpu_gov_init(&g, 6, 0.50, 0, 0, 0.0, 0.0, CPU_GOV_STATIC, CPU_STYLE_HYBRID, 0, 0, 0, 20);
+        cpu_gov_attach(&g, p);
+        cpu_gov_update(&g, CPU_PHASE_DECODE, 128, 1);
+        double t0 = cpu_lim_wall_s();
+        burn_job bj; memset(&bj, 0, sizeof bj); bj.iters = 200000;
+        while (cpu_lim_wall_s() - t0 < 0.25) pool_run(p, burn_fn, &bj, 16);
+        cpu_lim_pace(&g.lim, 1);
+        double m50 = cpu_lim_pct(&g.lim, CPU_PHASE_DECODE);
+        if (pool_size(p) != 1 || m50 > 85.0 || m50 < 20.0) {
+            fprintf(stderr, "cpu_limit: 0.50t measured %.1f%% (nt=%d) out of range\n", m50, pool_size(p));
+            pool_destroy(p); return 1;
+        }
+        pool_set_pace(p, NULL, NULL);
+    }
+
+    /* 5. Continuous dynamic heat-mitigation scales smoothly (.01..99) with headroom + context */
     {
         cpu_gov g;
-        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 0.0, CPU_GOV_BALANCED, CPU_STYLE_HYBRID, 2.0, 6.0, 0.85, 25);
+        cpu_gov_init(&g, 6, 6.0, 0, 0, 0.0, 0.0, CPU_GOV_BALANCED, CPU_STYLE_HYBRID, 0.50, 6.0, 0.85, 25);
         int nt_cool_short = 0, nt_cool_long = 0, nt_crit = 0;
         double t_cool_short = 0, t_cool_long = 0, t_crit = 0;
         cpu_gov_compute(&g, CPU_PHASE_DECODE, 256, 0, 0.55f, 1.0, &nt_cool_short, &t_cool_short);
@@ -105,9 +138,30 @@ int main(void) {
         double eff_short = t_cool_short > 0 ? t_cool_short : (double)nt_cool_short;
         double eff_long  = t_cool_long  > 0 ? t_cool_long  : (double)nt_cool_long;
         double eff_crit  = t_crit       > 0 ? t_crit       : (double)nt_crit;
-        if (!(eff_long > eff_short && eff_short > eff_crit && eff_crit <= 3.1)) {
-            fprintf(stderr, "cpu_limit: dynamic ordering wrong (long=%.2f short=%.2f crit=%.2f)\n",
-                    eff_long, eff_short, eff_crit);
+        if (!(eff_long > eff_short && eff_short > eff_crit && nt_crit <= 2 && eff_crit <= 2.0)) {
+            fprintf(stderr, "cpu_limit: dynamic ordering wrong (long=%.2f short=%.2f crit=%.2f nt=%d)\n",
+                    eff_long, eff_short, eff_crit, nt_crit);
+            pool_destroy(p); return 1;
+        }
+        /* Monotonic continuous sweep across headroom 0.55 .. 1.15 must hit fractional values */
+        double prev = 7.0; int frac_hits = 0;
+        for (int k = 0; k <= 12; k++) {
+            float hr = 0.55f + 0.05f * (float)k;
+            int nt = 0; double lt = 0.0;
+            g.last_eval_s = 0.0;
+            cpu_gov_compute(&g, CPU_PHASE_DECODE, 1024, k >= 9 ? 3 : k >= 6 ? 2 : k >= 3 ? 1 : 0,
+                            hr, 10.0 + k, &nt, &lt);
+            double eff = lt > 0 ? lt : (double)nt;
+            if (eff > prev + 1e-6 || nt != (int)ceil(eff - 1e-6)) {
+                fprintf(stderr, "cpu_limit: continuous curve non-monotonic at hr=%.2f (eff=%.2f prev=%.2f nt=%d)\n",
+                        hr, eff, prev, nt);
+                pool_destroy(p); return 1;
+            }
+            if (fabs(eff - floor(eff + 0.5)) > 0.01) frac_hits++;
+            prev = eff;
+        }
+        if (frac_hits < 6) {
+            fprintf(stderr, "cpu_limit: expected continuous fractional steps, got %d\n", frac_hits);
             pool_destroy(p); return 1;
         }
     }

@@ -60,7 +60,8 @@ static inline void cpu_lim_pace(cpu_limiter *l, int force) {
         const double want_w = c_dt / l->target_cpus;
         if (want_w > w_dt + 0.0005) {
             double sl = want_w - w_dt;
-            if (sl > 0.5) sl = 0.5; /* keep interactive cancellation responsive */
+            const double max_sl = l->target_cpus < 0.2 ? 5.0 : 1.0;
+            if (sl > max_sl) sl = max_sl; /* keep cancellation responsive while supporting 0.01..0.99 */
             struct timespec req;
             req.tv_sec = (time_t)sl;
             req.tv_nsec = (long)((sl - (double)req.tv_sec) * 1e9);
