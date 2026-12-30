@@ -9,18 +9,24 @@ I saw an X post about an engine that Gemini Neon made on the Fold 8. I wanted to
 something similar from scratch for the Galaxy Z Fold 8 Ultra and explore local inference without
 root.
 
-## Current state (2026-12-26)
+## Current state (2026-12-29)
 
 This section is current. Detailed design notes, benchmarks, and the historical optimization log
 are linked below.
 
-| Model | On disk | Writing, tok/s | Pictures | Sound |
-|---|---|---|---|---|
-| Qwen4-35B-A3B | 21.3 GB | 20-25 (cool, 64 tokens), about 10 over 1,500 tokens | yes | as text |
-| Gemma 4 E4B QAT | 4.2 GB | 16.4 plain / 29.1 code spec / 19.0 prose spec (warm ~55 C; up to 36 code cooler) | yes | yes, plus labels |
-| Gemma 4 12B QAT | 6.7 GB | about 4.0 (does not fit; part is read from flash in every pass) | yes | yes, plus labels |
-| Inkling 2 Mini | 9.0 GB | 6.0-7.0 with DSpark (warm ~55 C; 5-6 over 256 tokens) | yes | as text |
-| Dory 2.0 4B | 2.7 GB | 14-19 cool, 10.6-10.8 warm at 2 loops (prefill 25.2 tok/s warm at T=128) | no | as text |
+| Model | On disk | Reading (NPU prefill) | Writing, tok/s | Pictures | Sound |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B (`UD-IQ1_S`, UD 3.5 ready) | 21.3 GB | **267-278** (1K) / **224-235** (4K) | 20-25 (cool, 64 tok), ~10 over 1,500 tok | yes | as text |
+| Gemma 4 E4B QAT (`Q4_0`) | 4.0 GB | **370.1** (`PP512`, 4.8× CPU) / **87.3** (`PP128`) | 16.4 plain / 29.1 code spec / 19.0 prose spec | yes | yes, plus labels |
+| Gemma 4 12B QAT (`Q4_0`, flash) | 6.3 GB | **102.8** (`PP512`, 6.3× CPU, 0 ms flash wait) | ~4.0 (flash-streamed) | yes | yes, plus labels |
+| Dory 2.0 4B (`Q4_K_M`, 2 loops) | 2.6 GB | **129.6** (`PP512`, 4.1× CPU) / **108.1** (`1.2K`) | 14-19 cool, 12-13 warm | no | as text |
+| Inkling 2 Mini (`IQ2_S` / `GQ3`) | 8.4 GB | 19.5 (CPU; 72% MoE experts) | 6.0-7.0 with DSpark (warm) | yes | as text |
+
+Key capabilities:
+- **Multi-model HTTP server (`--serve`)**: serves Qwen4, Gemma 4, Dory 2.0, and Inkling 2 over OpenAI, Anthropic, and Ollama endpoints with multi-checkpoints (`FOLD8_CKPTS`), persistent disk resume (`--cache-dir`), guaranteed JSON schema (`response_format` / `format`), and low-memory pressure guard (`FOLD8_MEM_GUARD_MB`).
+- **Continuous fractional CPU budgeting & dynamic heat mitigation**: fractional `-t 0.01..max` (e.g. `-t 4.25`), separate `--prefill-t` / `--decode-t` budgets, Docker-style `--cpu-limit 50%`, and `--cpu-dyn=balanced|cool` continuous `.01`-precision ADPF headroom + context-length scaling.
+- **Zero-compute prompt-lookup drafting & deterministic cache routing**: `FOLD8_PROMPT_DRAFT=1` across all 4 models and `FOLD8_ROUTE_DET=1` for bit-repeatable Qwen4 cache-aware routing.
+- **Unsloth Dynamic 3.5 support**: CPU SMMLA and Hexagon v81 HVX/HMX kernels for `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1_S/M`, `IQ2_XXS/XS/S`, `IQ3_XXS/S` (`MM_VERSION` 6).
 
 ## Build and run
 
@@ -31,6 +37,8 @@ If you have another Galaxy Z Fold 8 Ultra or another ARM64 Android phone, please
     make
     ./fold8 -m MODEL.gguf --chat                     # /image FILE, /audio FILE, /reset, /exit
     ./fold8 -m MODEL.gguf -p "..." --image a.jpg --audio b.mp3
+    ./fold8 -m MODEL.gguf --prefill-t 6 --decode-t 4.25 -p "..."   # full prefill, cooler decode
+    ./fold8 -m MODEL.gguf -t 6 --cpu-dyn=balanced -p "..."         # continuous ADPF heat mitigation
     ./fold8 -m MODEL.gguf --serve   # OpenAI, Anthropic, Ollama formats; add --cache-dir DIR to resume conversations after restarts
 
 - **`--serve`** listens on `127.0.0.1:8080`. Web pages may call it only from `localhost`, `*.localhost`, `127.x.x.x` or
@@ -59,17 +67,20 @@ Hexagon SDK (default `$HOME/hexsdk/6.7.0.0`, or set `HEXAGON_SDK_ROOT`).
   the vendor graphics libraries into `tools/gpu/out/icd`, then start `fold8` with
   `OCL_ICD_VENDORS=$PWD/tools/gpu/out/icd LD_LIBRARY_PATH=$PWD/tools/gpu/out/icd`.
 - **`--npu`** needs `tools/htp/out/fastrpc_lib`, which `tools/htp/run_fastrpc_test.sh` builds.
-- **Qwen4** reads prompts on the NPU by default: about 270 tok/s at 1K tokens and 230 at 4K, against 135 and 75
-  with only its GDN blocks there (`FOLD8_NPU_MM=0`). `FOLD8_NPU_GDN=0` turns it off.
-  `INSTALL=1 tools/htp/build_npu_mm.sh MODEL.gguf` builds, tests and installs that library. It also needs an `llvm-mc` with HMX
-  support and a copy of hexagon-qwen4 in `~/refs/hexagon-qwen4`. Without the library the engine
-  stays on the CPU.
+- **NPU prompt reading** is on by default for **Qwen4** (~270 tok/s at 1K, ~230 at 4K), **Gemma 4 E4B** (370 tok/s at 512),
+  **Gemma 4 12B** (103 tok/s at 512, flash-streamed), and **Dory 2.0** (130 tok/s at 512).
+  `FOLD8_NPU_MM=0` (or per-model `FOLD8_NPU_GDN=0`, `FOLD8_DORY_NPU=0`, `FOLD8_GEMMA_NPU=0`) falls back to CPU.
+  `INSTALL=1 sh tools/htp/build_npu_mm.sh MODEL.gguf` builds, verifies and installs `libhmxgdn_skel.so` (`MM_VERSION` 6).
+  It needs an `llvm-mc` with HMX support and a copy of hexagon-qwen4 in `~/refs/hexagon-qwen4`. Without the library the engine
+  stays cleanly on the CPU.
 
 ## Source layout
 
 Sources: `src/qwen4.c`, `src/gemma.c`, `src/ink2.c`, `src/dory.c` (models), `src/rt.h`, `src/pack8.h`,
-`src/xpack.h`, `src/cols.h` (shared math and weight layouts), `src/enc.h`, `src/vision.c`,
-`src/audio.c`, `src/gemma_enc.c`, `src/media.c` (pictures and sound), `src/server.c`.
+`src/xpack.h`, `src/cols.h`, `src/npu_mm.c`, `src/npu_gdn.c` (shared math, weight layouts, and Hexagon v81 NPU prefill),
+`src/pool.c`, `src/cpu_limit.h`, `src/cpu_gov.h`, `src/thermal.h`, `src/route_cache.h`, `src/prompt_draft.h` (runtime & speculation),
+`src/engine.c`, `src/server.c`, `src/session.c`, `src/session_disk.h`, `src/jrule.c` (HTTP server, persistence, JSON schema),
+`src/enc.h`, `src/vision.c`, `src/audio.c`, `src/gemma_enc.c`, `src/media.c` (pictures and sound).
 
 ## Documentation
 
@@ -80,6 +91,7 @@ differ from the table above, the table is newer.
 - [Validation and benchmarks](docs/validation-benchmarks.md)
 - [Testing](docs/testing.md)
 - [Reading prompts on the NPU](docs/npu-matmul.md)
+- [Runtime switches and CLI reference](docs/switches.md)
 - [Long prompts on the CPU](docs/long-prompts.md)
 - [Optimization log: 2026-12-17 to 2026-12-19](docs/optimization-2026-12-17-19.md)
 - [Optimization log: 2026-12-20 to 2026-12-22](docs/optimization-2026-12-20-22.md)

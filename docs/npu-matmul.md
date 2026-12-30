@@ -147,3 +147,28 @@ Tested offloading `T=2` MTP verify to the Hexagon v81 NPU (`FOLD8_NPU_MM_MINT=2`
 | NPU dense + HC + MoE (`MINT=2`, `MOE=1`) | 9.55 (-11.7%) | 164.8 | 474% | `42°C → 51°C` | `3302/3648 → 1555/1497` | 78.2K / 29.4 s (19.3 s DSP) |
 
 Verdict: **no-go** (Step 4.4b whole-layer NPU decode stays gated off). `npu_gdn_wait()` busy-spins and `pool_run()` spins all 6 threads across 35K–78K tiny `T=2` staging/drain calls, so CPU usage barely drops (`474–504%` vs `511%`) while adding up to 19.3 s of active HMX/HVX DSP heat inside the same SoC thermal envelope (`51°C` vs `49°C`). Fixed a latent `hc_pend` flush bug in `src/qwen4.c` where `hc_mix_batch()` could take the CPU `T==2` fused path while `hc_npu_on()` had deferred residual updates.
+
+## Dory 2.0 and Gemma 4 prompt reading on the NPU (2026-12-29, Steps 5.1 & 5.2)
+
+Generalized `tools/htp/npu_mm.h` (`MM_VERSION` 6) and `src/npu_mm.c` for non-Qwen4 models without duplicating weights in RAM:
+- Fixed `mm_packx()` to use power-of-2 token chunks (`<= 32`), `mm_mult()` to decompose `K / 32` into power-of-2 HMX `mxmem` steps, and 64 KB-aligned VTCM slots (preserving `K=256` `H.lo` stride for `npu_hc`), supporting any `K % 256 == 0`.
+- Added the `MM_Q4_0` HVX unpacker (`Q4_0` 2560×2560 `2.06e-4` at 7,495 GMAC/s; 3840×3840 `2.08e-4` at 5,401 GMAC/s).
+- Added dense-only initialization (`npu_mm_init_staged()`, 16 MB X/Y arena + 36 MB reusable staging dma-buf), host-side K-tiling (`K > 8192`) and M-striping (`M > 12288`), `npu_mm_run_fd()` (resident models), and `npu_mm_run_mem()` (flash-streamed raw buffers).
+
+| Model | Batch | CPU prefill | NPU prefill | Speedup | KL vs CPU (mean / max, top-1) |
+|---|---:|---:|---:|---:|---|
+| Dory 2.0 4B (`Q4_K_M`) | `PP128` | 38.30 tok/s | **61.19 tok/s** | 1.60× | `0.000022` / `0.000183` (99.2%, 128 rows) |
+| Dory 2.0 4B (`Q4_K_M`) | `PP512` | 31.32 tok/s | **129.60 tok/s** | **4.14×** | — |
+| Dory 2.0 4B (`Q4_K_M`) | `PP1248` (`long.txt`) | 29.12 tok/s | **108.09 tok/s** | **3.71×** | exact greedy md5 (`c2ce02d12e52`), decode `13.23` vs `12.78 tok/s` |
+| Gemma 4 E4B (`Q4_0`) | `PP128` | 39.85 tok/s | **87.32 tok/s** | 2.19× | `0.000004` / `0.000023` (**100.0%**, 128 rows) |
+| Gemma 4 E4B (`Q4_0`) | `PP512` | 76.74 tok/s | **370.08 tok/s** | **4.82×** | — |
+| Gemma 4 12B (`Q4_0`, flash) | `PP512` | 16.40 tok/s | **102.76 tok/s** | **6.27×** | `0.000020` / `0.000179` (**100.0%**, 32 rows; `0.00 ms/tok` flash wait) |
+
+Switches: `FOLD8_DORY_NPU=0` and `FOLD8_GEMMA_NPU=0` force CPU prefill (both default on when the DSP library is present).
+
+## Inkling 2 Mini profile (2026-12-29, Step 5.3 — gated no-go)
+
+Profiled `Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf` (`INK2_PROF=1`, 198-token prompt, `19.50 tok/s` = `51.18 ms/tok`):
+- **Experts dominate prefill (`36.84 ms/tok`, 72.0%)**, using `embd=2304`, fused `gate+up`, and `situ` activation across 128 experts (`GQ3`/`T42` 20.8%, `IQ4_NL` 12.5%, `IQ1`/`IQ2` 66.7%).
+- **Dense matrices are 19.1% (`9.78 ms/tok`)**, of which 81.0% are `IQ4_XS` (50.8%) and `BF16` (30.2%); already-supported `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` represent only **~3% of total prefill time**.
+- Verdict: **no-go** (below the 70% coverage gate without writing a new `embd=2304` fused-`gu` DSP MoE kernel plus `GQ3` and `IQ4_NL` HVX unpackers).
