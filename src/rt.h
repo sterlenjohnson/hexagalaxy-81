@@ -213,34 +213,37 @@ static __attribute__((unused)) int rt_npu_ok(const rt *m, uint32_t type, int K, 
 }
 static __attribute__((unused)) void rt_run_tasks(rt *m, const task *tk, int n) {
     if (n <= 0) return;
-    task rem[16]; int nr = 0;
-    for (int i = 0; i < n; i++) {
-        const task *k = &tk[i];
-        if (k->x_raw && k->y_base && rt_npu_ok(m, k->type, k->n_in, k->n_out, k->nt, k->file_off)) {
-            const int ok = (k->raw && k->w)
-                ? npu_mm_run_mem(m->pool, k->type, k->w, k->n_in, k->n_out,
-                                 k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc)
-                : npu_mm_run_fd(m->pool, k->type, m->fd_g, k->file_off, k->n_in, k->n_out,
-                                k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc);
-            if (ok) continue;
-            if (!npu_mm_ready()) m->npu_on = 0;
-            /* Rebuild CPU fallback task if quantization was deferred */
-            if (k->mat_src && !k->p8i8 && !k->p8 && !k->fn) {
-                const int saved = m->npu_on; m->npu_on = 0;
-                act fa = rt_quantize(m, k->x_raw, NULL, k->nt, k->n_in);
-                task fk = rt_mk(m, k->mat_src, &fa, k->y_base);
-                fk.y_ldc = k->y_ldc;
-                for (int t = 0; t < k->nt; t++) fk.ys[t] = k->ys[t];
-                m->npu_on = saved;
-                if (nr < 16) rem[nr++] = fk;
-                continue;
-            }
-        }
-        if (nr < 16) rem[nr++] = *k;
-    }
-    if (nr == 0) return;
-    tk = rem; n = nr;
     size_t mark = m->sused;
+    if (m->npu_on) {
+        task *rem = rt_sget(m, sizeof(task) * (size_t)n);
+        int nr = 0;
+        for (int i = 0; i < n; i++) {
+            const task *k = &tk[i];
+            if (k->x_raw && k->y_base && rt_npu_ok(m, k->type, k->n_in, k->n_out, k->nt, k->file_off)) {
+                const int ok = (k->raw && k->w)
+                    ? npu_mm_run_mem(m->pool, k->type, k->w, k->n_in, k->n_out,
+                                     k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc)
+                    : npu_mm_run_fd(m->pool, k->type, m->fd_g, k->file_off, k->n_in, k->n_out,
+                                    k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc);
+                if (ok) continue;
+                if (!npu_mm_ready()) m->npu_on = 0;
+                /* Rebuild CPU fallback task if quantization was deferred */
+                if (k->mat_src && !k->p8i8 && !k->p8 && !k->fn) {
+                    const int saved = m->npu_on; m->npu_on = 0;
+                    act fa = rt_quantize(m, k->x_raw, NULL, k->nt, k->n_in);
+                    task fk = rt_mk(m, k->mat_src, &fa, k->y_base);
+                    fk.y_ldc = k->y_ldc;
+                    for (int t = 0; t < k->nt; t++) fk.ys[t] = k->ys[t];
+                    m->npu_on = saved;
+                    rem[nr++] = fk;
+                    continue;
+                }
+            }
+            rem[nr++] = *k;
+        }
+        if (nr == 0) { m->sused = mark; return; }
+        tk = rem; n = nr;
+    }
     int *cum = rt_sget(m, sizeof(int) * (size_t)(n + 1)); long rows = 0;
     int any_sme = 0;
     for (int i = 0; i < n; i++) { rows += tk[i].n_out; if (rt_sme_eligible(&tk[i])) any_sme = 1; }
