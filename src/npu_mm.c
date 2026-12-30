@@ -142,11 +142,11 @@ static uint32_t region_dsp(const void *w, size_t bytes) {
 
 int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
                const float *A, const int *idx, int T, float *C) {
-    if (!up || !npu_gdn_ready() || (type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q8_0) ||
+    if (!up || !npu_gdn_ready() ||
+        (type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) ||
         K < 256 || K > 8192 || (K & 255) || M < 1 || M > MMAX || T < 1) return 0;
     const uint32_t wd = region_dsp(w, q4_row_bytes(type, (uint64_t)K) * (size_t)M);
     if (!wd) return 0;
-    if (type == Q4_T_Q8_0 ? K % 1024 : K > 2048 && K % 2048) return 0;
     int tc = (XELEMS / K) & ~31; if (tc > TMAX) tc = TMAX;
     const int n = (T + tc - 1) / tc;
     float sc[2][TMAX];
@@ -228,7 +228,8 @@ static void me_worker(void *arg, int tid, int nt, int n) {
 
 int npu_moe_run(pool_t *pool, uint32_t gt, uint32_t ut, uint32_t dt, const float *x, int T, int *staged,
                 const npu_moe_ex *ex, int n, const int *tok, float *down) {
-#define IQ(t) ((t) == Q4_T_IQ1_S || (t) == Q4_T_IQ1_M || (t) == Q4_T_IQ2_XXS || (t) == Q4_T_IQ2_XS)
+#define IQ(t) ((t) == Q4_T_IQ1_S || (t) == Q4_T_IQ1_M || (t) == Q4_T_IQ2_XXS || (t) == Q4_T_IQ2_XS || \
+               (t) == Q4_T_IQ2_S || (t) == Q4_T_IQ3_XXS || (t) == Q4_T_IQ3_S)
     if (!up || !npu_gdn_ready() || !IQ(gt) || !IQ(ut) || !IQ(dt) || T < 1 || T > ME_TMAX) return 0;
     if (n < 1) return 1;
     double t0 = now();
@@ -321,10 +322,11 @@ static void hc_worker(void *arg, int tid, int nt, int n) {
         }
 }
 
-int npu_hc_run(pool_t *pool, const void *down, const void *upw, int T, void (*prep)(void *ctx, int t, float *x),
-               void *ctx, float *mixed, float *inject) {
-    if (!up || !npu_gdn_ready() || T < 1) return -1;
-    const uint32_t wd = region_dsp(down, q4_row_bytes(Q4_T_Q8_0, HC_K) * 260), wu = region_dsp(upw, q4_row_bytes(Q4_T_Q4_K, 256) * HC_K);
+int npu_hc_run(pool_t *pool, const void *down, uint32_t up_type, const void *upw, int T,
+               void (*prep)(void *ctx, int t, float *x), void *ctx, float *mixed, float *inject) {
+    if (!up || !npu_gdn_ready() || T < 1 ||
+        (up_type != Q4_T_Q4_K && up_type != Q4_T_Q5_K && up_type != Q4_T_Q6_K && up_type != Q4_T_Q8_0)) return -1;
+    const uint32_t wd = region_dsp(down, q4_row_bytes(Q4_T_Q8_0, HC_K) * 260), wu = region_dsp(upw, q4_row_bytes(up_type, 256) * HC_K);
     if (!wd || !wu) return -1;
     double t0 = now();
     const int n = (T + HC_T - 1) / HC_T;
@@ -335,7 +337,7 @@ int npu_hc_run(pool_t *pool, const void *down, const void *upw, int T, void (*pr
         const int rn = i >= 0 && i < n && !lost ? (T - i * HC_T < HC_T ? T - i * HC_T : HC_T) : 0;
         const uint32_t xo = ar_off + (uint32_t)(i & 1) * XB, yo = ar_off + 2u * XB + (uint32_t)(i & 1) * YB;
         if (rn) {
-            const uint32_t w[8] = { (uint32_t)rn, xo, yo + HC_Y + HC_I, yo, yo + HC_Y, wd, 3, wu };
+            const uint32_t w[8] = { (uint32_t)rn | (up_type << 16), xo, yo + HC_Y + HC_I, yo, yo + HC_Y, wd, 3, wu };
             npu_gdn_post(w, 8);
         }
         const int o = (i & 1) ^ 1;

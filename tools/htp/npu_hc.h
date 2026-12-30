@@ -70,10 +70,11 @@ static void hc_out(int c) {
     for (uint32_t i = 0; i < J.ys; i += 64) __asm__ volatile("dccleaninva(%0)" :: "r"((uint8_t *)out + i) : "memory");
 }
 
-/* mailbox job kind 3: mb[4..] = T, xn, back, mixed [64][T, made even][32], inject [T, made even][32], down, (kind), up */
+/* mailbox job kind 3: mb[4..] = T | (up_type << 16), xn, back, mixed [64][T, made even][32], inject [T, made even][32], down, (kind), up */
 static int hc_serve(uint8_t *ar, uint32_t asz, const volatile uint32_t *mb, uint32_t *us) {
-    const uint32_t T = mb[4], xo = mb[5], bo = mb[6], mo = mb[7], io = mb[8], wd = mb[9], wu = mb[11], ys = ((T + 1) & ~1u) * 64;
-    if (!T || T > 128 || !wd || !wu || xo + T * 16384 > asz || bo + T * 4 > asz || mo + 64 * ys > asz || io + ys > asz || ((mo | io) & 127)) return 0;
+    const uint32_t T = mb[4] & 0xffffu, ut_raw = mb[4] >> 16, xo = mb[5], bo = mb[6], mo = mb[7], io = mb[8], wd = mb[9], wu = mb[11], ys = ((T + 1) & ~1u) * 64;
+    const int ut = ut_raw ? (int)ut_raw : MM_Q4_K;
+    if (!T || T > 128 || (ut != MM_Q4_K && ut != MM_Q5_K && ut != MM_Q6_K && ut != MM_Q8_0) || !wd || !wu || xo + T * 16384 > asz || bo + T * 4 > asz || mo + 64 * ys > asz || io + ys > asz || ((mo | io) & 127)) return 0;
     uint64_t t0 = qurt_sysclock_get_hw_ticks();
     dc_range(ar + bo, T * 4, 1);
     H.back = (const float *)(ar + bo); H.mix = ar + mo; H.inj = ar + io;
@@ -84,7 +85,7 @@ static int hc_serve(uint8_t *ar, uint32_t asz, const volatile uint32_t *mb, uint
     if (!rc) {
         hc_lo();
         J.mode = 2; J.grp = 4; J.xt = H.lo;
-        rc = mm_run((const uint8_t *)(uintptr_t)wu, MM_Q4_K, 256, 8192, (int)T, 0, H.mix, 0);
+        rc = mm_run((const uint8_t *)(uintptr_t)wu, ut, 256, 8192, (int)T, 0, H.mix, 0);
     }
     compute_resource_hmx_unlock(g_vtcm_rctx);
     *us = (uint32_t)(((qurt_sysclock_get_hw_ticks() - t0) * 1000u) / 19200u);

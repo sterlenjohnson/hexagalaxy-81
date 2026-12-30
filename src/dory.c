@@ -365,6 +365,7 @@ int dory_batch(const dory *m) { return m->batch; }
 int dory_loops(const dory *m) { return m->loops; }
 int dory_eos(const dory *m) { return m->eos; }
 const tokenizer *dory_tokenizer(const dory *m) { return &m->tok; }
+struct pool *dory_pool(dory *m) { return m ? m->pool : NULL; }
 void dory_stats(dory *m, int tokens) {
     if (envi("DORY_PROF", 0) && tokens > 0) { fprintf(stderr, "ms per token:"); for (int i = 0; i < P_N; i++) fprintf(stderr, " %s %.2f%s", pname[i], 1e3 * m->t[i] / tokens, i + 1 < P_N ? "," : "\n"); fprintf(stderr, "mlp units on: %.1f%%\n", m->relu_n ? 100.0 * (double)m->relu_on / (double)m->relu_n : 0); }
     memset(m->t, 0, sizeof m->t); m->relu_on = m->relu_n = 0;

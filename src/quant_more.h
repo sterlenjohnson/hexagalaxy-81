@@ -6,6 +6,7 @@
  * the dot body is shared. Activations use the engine's int16 hi/lo split
  * (q4_quant_row_q8k_hl), so n only has to be a multiple of 32. */
 #include "quant_iq2s.h"
+#include "quant_iq3.h"
 
 typedef struct { int8x16_t w[4]; float s[4]; } q4x_dec;   /* s: r0a r1a r0b r1b */
 
@@ -53,6 +54,40 @@ static inline __attribute__((always_inline)) void q4x_dec_iq2_s(const uint8_t *w
     float d0 = fp16_to_f32(ld16(w0)), d1 = fp16_to_f32(ld16(w1));
     o->s[0] = d0 * iq2_sc16[s0 & 15]; o->s[2] = d0 * iq2_sc16[s0 >> 4];
     o->s[1] = d1 * iq2_sc16[s1 & 15]; o->s[3] = d1 * iq2_sc16[s1 >> 4];
+}
+static inline __attribute__((always_inline)) int8x16_t q4x_sign8x2(uint64_t g0, uint64_t g1, uint8_t s0, uint8_t s1) {
+    static const uint8_t bit[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    uint64x2_t g = vcombine_u64(vcreate_u64(g0), vcreate_u64(g1));
+    uint8x16_t s = vcombine_u8(vdup_n_u8(s0), vdup_n_u8(s1));
+    int8x16_t m = vreinterpretq_s8_u8(vtstq_u8(s, vcombine_u8(vld1_u8(bit), vld1_u8(bit))));
+    return vsubq_s8(veorq_s8(vreinterpretq_s8_u64(g), m), m);
+}
+static inline __attribute__((always_inline)) void q4x_dec_iq3_xxs(const uint8_t *w0, const uint8_t *w1, int ib, q4x_dec *o) {
+    const uint8_t *q0 = w0 + 2 + 8 * ib, *q1 = w1 + 2 + 8 * ib;
+    const uint32_t a0 = ld32(w0 + 66 + 4 * ib), a1 = ld32(w1 + 66 + 4 * ib);
+    for (int l = 0; l < 4; l++) {
+        uint64_t g0 = (uint64_t)iq3xxs_grid_u32[q0[2 * l]] | ((uint64_t)iq3xxs_grid_u32[q0[2 * l + 1]] << 32);
+        uint64_t g1 = (uint64_t)iq3xxs_grid_u32[q1[2 * l]] | ((uint64_t)iq3xxs_grid_u32[q1[2 * l + 1]] << 32);
+        o->w[l] = q4x_sign8x2(g0, g1, ksigns_iq2xs[(a0 >> (7 * l)) & 127], ksigns_iq2xs[(a1 >> (7 * l)) & 127]);
+    }
+    o->s[0] = o->s[2] = fp16_to_f32(ld16(w0)) * (0.5f + (float)(a0 >> 28)) * 0.5f;
+    o->s[1] = o->s[3] = fp16_to_f32(ld16(w1)) * (0.5f + (float)(a1 >> 28)) * 0.5f;
+}
+static inline __attribute__((always_inline)) void q4x_dec_iq3_s(const uint8_t *w0, const uint8_t *w1, int ib, q4x_dec *o) {
+    const uint8_t *q0 = w0 + 2 + 8 * ib, *q1 = w1 + 2 + 8 * ib;
+    const uint8_t *sg0 = w0 + 74 + 4 * ib, *sg1 = w1 + 74 + 4 * ib;
+    const unsigned h0 = w0[66 + ib], h1 = w1[66 + ib];
+    for (int l = 0; l < 4; l++) {
+        uint64_t g0 = (uint64_t)iq3s_grid_u32[q0[2 * l] | ((h0 << (8 - 2 * l)) & 256)] |
+                      ((uint64_t)iq3s_grid_u32[q0[2 * l + 1] | ((h0 << (7 - 2 * l)) & 256)] << 32);
+        uint64_t g1 = (uint64_t)iq3s_grid_u32[q1[2 * l] | ((h1 << (8 - 2 * l)) & 256)] |
+                      ((uint64_t)iq3s_grid_u32[q1[2 * l + 1] | ((h1 << (7 - 2 * l)) & 256)] << 32);
+        o->w[l] = q4x_sign8x2(g0, g1, sg0[l], sg1[l]);
+    }
+    const unsigned s0 = (w0[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+    const unsigned s1 = (w1[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+    o->s[0] = o->s[2] = fp16_to_f32(ld16(w0)) * (float)(1 + 2 * s0);
+    o->s[1] = o->s[3] = fp16_to_f32(ld16(w1)) * (float)(1 + 2 * s1);
 }
 static inline __attribute__((always_inline)) void q4x_unp2(const uint8_t *q, int8x16_t *a, int8x16_t *b) {
     static const uint8_t ia[16] = { 0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3 };
@@ -140,7 +175,9 @@ static void NAME##_mt(const uint8_t *w0, const uint8_t *w1, const int8_t *const 
 }
 Q4X_BODY(q4x_iq4_xs, q4x_dec_iq4_xs, 8, 136)
 Q4X_BODY(q4x_iq4_nl, q4x_dec_iq4_nl, 1, 18)
-Q4X_BODY(q4x_iq2_s,  q4x_dec_iq2_s,  8, 82)
+Q4X_BODY(q4x_iq2_s,   q4x_dec_iq2_s,   8, 82)
+Q4X_BODY(q4x_iq3_xxs, q4x_dec_iq3_xxs, 8, 98)
+Q4X_BODY(q4x_iq3_s,   q4x_dec_iq3_s,   8, 110)
 Q4X_BODY(q4x_q2_0,   q4x_dec_q2_0,   2, 18)
 Q4X_BODY(q4x_q6_k,   q4x_dec_q6_k,   8, 210)
 Q4X_BODY(q4x_q8_0,   q4x_dec_q8_0,   1, 34)
@@ -164,6 +201,8 @@ q4_hl_mt_fn q4_hl_mt_for(uint32_t type) {
     case Q4_T_IQ4_XS:  return q4x_iq4_xs_mt;
     case Q4_T_IQ4_NL:  return q4x_iq4_nl_mt;
     case Q4_T_IQ2_S:   return q4x_iq2_s_mt;
+    case Q4_T_IQ3_XXS: return q4x_iq3_xxs_mt;
+    case Q4_T_IQ3_S:   return q4x_iq3_s_mt;
     case Q4_T_Q2_0:    return q4x_q2_0_mt;
     case Q4_T_Q6_K:    return q4x_q6_k_mt;
     case Q4_T_Q8_0:    return q4x_q8_0_mt;
@@ -192,15 +231,19 @@ static void NAME(const uint8_t *p, float *y, uint64_t n) {                      
         }                                                                            \
 }
 Q4X_DEQ(deq_iq4_xs, q4x_dec_iq4_xs, 8, 136)
-Q4X_DEQ(deq_iq2_s,  q4x_dec_iq2_s,  8, 82)
-Q4X_DEQ(deq_q2_0,   q4x_dec_q2_0,   2, 18)
-Q4X_DEQ(deq_q6_k,   q4x_dec_q6_k,   8, 210)
+Q4X_DEQ(deq_iq2_s,   q4x_dec_iq2_s,   8, 82)
+Q4X_DEQ(deq_iq3_xxs, q4x_dec_iq3_xxs, 8, 98)
+Q4X_DEQ(deq_iq3_s,   q4x_dec_iq3_s,   8, 110)
+Q4X_DEQ(deq_q2_0,    q4x_dec_q2_0,    2, 18)
+Q4X_DEQ(deq_q6_k,    q4x_dec_q6_k,    8, 210)
 static void deq_more(uint32_t type, const uint8_t *p, float *y, uint64_t n) {
     switch (type) {
-    case Q4_T_IQ4_XS: deq_iq4_xs(p, y, n); break;
-    case Q4_T_IQ2_S:  deq_iq2_s(p, y, n); break;
-    case Q4_T_Q2_0:   deq_q2_0(p, y, n); break;
-    case Q4_T_Q6_K:   deq_q6_k(p, y, n); break;
+    case Q4_T_IQ4_XS:  deq_iq4_xs(p, y, n); break;
+    case Q4_T_IQ2_S:   deq_iq2_s(p, y, n); break;
+    case Q4_T_IQ3_XXS: deq_iq3_xxs(p, y, n); break;
+    case Q4_T_IQ3_S:   deq_iq3_s(p, y, n); break;
+    case Q4_T_Q2_0:    deq_q2_0(p, y, n); break;
+    case Q4_T_Q6_K:    deq_q6_k(p, y, n); break;
     default: break;
     }
 }

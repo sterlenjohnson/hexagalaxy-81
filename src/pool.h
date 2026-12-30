@@ -8,7 +8,10 @@ typedef struct pool pool_t;
 
 pool_t *pool_create(int nthreads);
 void pool_destroy(pool_t *p);
-int pool_size(pool_t *p);
+int pool_size(pool_t *p);           /* currently active participants (1..max_nt) */
+int pool_max_size(pool_t *p);       /* allocated capacity (nthreads passed to pool_create) */
+void pool_set_active(pool_t *p, int active_nt); /* park/unpark workers cleanly between dispatches */
+void pool_set_pace(pool_t *p, void (*fn)(void *ctx, int force), void *ctx); /* optional post-dispatch pacer */
 void pool_run(pool_t *p, pool_fn fn, void *arg, int n);
 /* Regime diagnostics: per-participant last observed CPU + migration count
  * (sampled at task boundaries when diagnostics are enabled). Diagnostics are

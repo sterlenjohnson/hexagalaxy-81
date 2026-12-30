@@ -440,6 +440,7 @@ int gemma_n_vocab(const gemma *m) { return m->V; }
 int gemma_n_embd(const gemma *m) { return m->E; }
 int gemma_batch(const gemma *m) { return m->batch; }
 const tokenizer *gemma_tokenizer(const gemma *m) { return &m->tok; }
+struct pool *gemma_pool(gemma *m) { return m ? m->pool : NULL; }
 void gemma_stats(gemma *m, int tokens) {
     if (envi("GEMMA_PROF", 0) && tokens > 0) { fprintf(stderr, "ms per token:"); for (int i = 0; i < P_N; i++) fprintf(stderr, " %s %.2f%s", pname[i], 1e3 * m->t[i] / tokens, i + 1 < P_N ? "," : "\n"); if (m->S.n) fprintf(stderr, "waiting for flash: %.2f ms per token\n", 1e3 * m->S.wait / tokens); }
     m->S.wait = 0;

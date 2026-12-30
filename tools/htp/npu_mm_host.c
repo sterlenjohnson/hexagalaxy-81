@@ -112,7 +112,7 @@ int main(int argc, char **argv) {
     }
     printf("all experts of 40 layers: %.2f s (gate: 1.5 s or less)\n", tot / 1e6);
     if (argc > 2) reps = atoi(argv[2]);
-    static const char *dn[] = { "blk.4.attn_qkv_gate.weight", "blk.4.ssm_out.weight", "blk.4.hc_attn_down_inject.weight", "blk.4.hc_attn_up.weight",
+    static const char *dn[] = { "blk.4.attn_qkv_gate.weight", "blk.4.ssm_out.weight", "blk.4.hc_attn_down_inject.weight", "blk.4.hc_attn_up.weight", "output_hc_up.weight",
                                 "blk.3.attn_q.weight", "blk.3.attn_output.weight", "blk.4.ffn_gate_shexp.weight", "blk.4.ffn_down_shexp.weight", "blk.4.ssm_beta_alpha.weight" };
     uint16_t *X = ralloc(25, 1, 2 << 20), *Y = ralloc(25, 1, 12288 * 256 * 2);
     uint8_t *W = ralloc(25, 1, 32 << 20);
@@ -161,6 +161,85 @@ int main(int argc, char **argv) {
             bad += !ok;
             printf("%-34s %-5s %5dx%-5d T=%-3d rc %d/%d rel err %.2e %8.0f us %7.0f GMAC/s %s\n", dn[i], q4_type_name(t->type), K, M, T, rc, (int)resp[0], rel, us, (double)K * M * T / us / 1e3, ok ? "ok" : "BAD");
             if (!T0) dtot += us;
+        }
+    }
+    /* Q8_0 at K=512 (UD 3.5 ffn_down_shexp shape), using real Q8_0 weight blocks */
+    {
+        gguf_tensor *t = gguf_find(&g, "blk.4.hc_attn_down_inject.weight");
+        if (t && t->type == Q4_T_Q8_0) {
+            const int K = 512, M = 2048, T = 256;
+            const size_t rb = q4_row_bytes(Q4_T_Q8_0, K);
+            memcpy(W, t->data, rb * M);
+            unsigned seed = 3;
+            for (int j = 0; j < T * K; j++) { float v = 0; for (int q = 0; q < 6; q++) v += (float)rand_r(&seed) / (float)RAND_MAX - 0.5f; _Float16 hv = v; memcpy(&X[j], &hv, 2); xf[j] = hv; }
+            uint32_t cmd[5] = { Q4_T_Q8_0, K, M, T, reps }, resp[4] = { 0 };
+            rarg b[5];
+            b[0].buf.pv = cmd; b[0].buf.nLen = sizeof cmd; b[1].buf.pv = W; b[1].buf.nLen = rb * M; b[2].buf.pv = X; b[2].buf.nLen = (size_t)T * K * 2;
+            b[3].buf.pv = resp; b[3].buf.nLen = sizeof resp; b[4].buf.pv = Y; b[4].buf.nLen = (size_t)((M + 31) / 32) * 32 * ((T + 1) & ~1) * 2;
+            memset(Y, 0xff, b[4].buf.nLen);
+            rc = rinv(h, MAKE_SC(11, 3, 2), b);
+            double e2 = 0, r2 = 0;
+            for (int r = 0; r < M; r++) {
+                if (r >= 160 && r < M - 100) continue;
+                q4_dequant_row(Q4_T_Q8_0, W + rb * r, rw, K);
+                for (int tt = 0; tt < T; tt++) {
+                    float s = dotf(rw, xf + (size_t)tt * K, K);
+                    float d = h2f(Y[(size_t)(r / 32) * ((T + 1) & ~1) * 32 + tt * 32 + r % 32]) - s;
+                    e2 += d * d; r2 += (double)s * s;
+                }
+            }
+            double rel = sqrt(e2 / r2), us = resp[1] / (double)cmd[4];
+            int ok = !rc && !resp[0] && rel < 2e-3;
+            bad += !ok;
+            printf("%-34s %-5s %5dx%-5d T=%-3d rc %d/%d rel err %.2e %8.0f us %7.0f GMAC/s %s\n", "q8_0_k512_shexp_shape", "Q8_0", K, M, T, rc, (int)resp[0], rel, us, (double)K * M * T / us / 1e3, ok ? "ok" : "BAD");
+        }
+    }
+    /* Synthetic tests for UD 3.5 formats: Q6_K (dense) and IQ2_S / IQ3_XXS / IQ3_S (experts) */
+    {
+        static const struct { uint32_t type; int K, M, T; const char *label; } syn[] = {
+            { Q4_T_Q6_K,    2048, 4096, 256, "synth_q6_k_dense" },
+            { Q4_T_Q6_K,    2048, 4096,  33, "synth_q6_k_t33" },
+            { Q4_T_IQ2_S,   2048,  512, 128, "synth_iq2_s_exp" },
+            { Q4_T_IQ3_XXS, 2048,  512, 128, "synth_iq3_xxs_exp" },
+            { Q4_T_IQ3_S,   2048,  512, 128, "synth_iq3_s_exp" },
+        };
+        for (size_t si = 0; si < sizeof syn / sizeof syn[0]; si++) {
+            const uint32_t ty = syn[si].type;
+            const int K = syn[si].K, M = syn[si].M, T = syn[si].T;
+            const size_t rb = q4_row_bytes(ty, K);
+            const size_t blk = q4_row_bytes(ty, 256);
+            unsigned seed = (unsigned)(101 + si * 37);
+            for (size_t k = 0; k < rb * (size_t)M; k++) W[k] = (uint8_t)(rand_r(&seed) & 255);
+            /* set valid non-overflowing FP16 block scales (~0.005..0.02) matching real model weights */
+            const uint16_t d_pool[4] = { 0x1e00, 0x2000, 0x2200, 0x2400 };
+            const size_t d_off = ty == Q4_T_Q6_K ? 208 : 0;
+            for (int r = 0; r < M; r++)
+                for (int sb = 0; sb < K / 256; sb++) {
+                    uint16_t dv = d_pool[rand_r(&seed) & 3];
+                    memcpy(W + (size_t)r * rb + (size_t)sb * blk + d_off, &dv, 2);
+                }
+            for (int j = 0; j < T * K; j++) { float v = 0; for (int q = 0; q < 6; q++) v += (float)rand_r(&seed) / (float)RAND_MAX - 0.5f; _Float16 hv = v; memcpy(&X[j], &hv, 2); xf[j] = hv; }
+            uint32_t cmd[5] = { ty, (uint32_t)K, (uint32_t)M, (uint32_t)T, (uint32_t)reps }, resp[4] = { 0 };
+            rarg b[5];
+            b[0].buf.pv = cmd; b[0].buf.nLen = sizeof cmd; b[1].buf.pv = W; b[1].buf.nLen = rb * (size_t)M; b[2].buf.pv = X; b[2].buf.nLen = (size_t)T * K * 2;
+            b[3].buf.pv = resp; b[3].buf.nLen = sizeof resp; b[4].buf.pv = Y; b[4].buf.nLen = (size_t)((M + 31) / 32) * 32 * ((T + 1) & ~1) * 2;
+            memset(Y, 0xff, b[4].buf.nLen);
+            rc = rinv(h, MAKE_SC(11, 3, 2), b);
+            double e2 = 0, r2 = 0;
+            for (int r = 0; r < M; r++) {
+                if (r >= 96 && r < M - 64) continue;
+                q4_dequant_row(ty, W + rb * (size_t)r, rw, K);
+                for (int tt = 0; tt < T; tt++) {
+                    float s = dotf(rw, xf + (size_t)tt * K, K);
+                    float d = h2f(Y[(size_t)(r / 32) * ((T + 1) & ~1) * 32 + (size_t)tt * 32 + (size_t)(r % 32)]) - s;
+                    e2 += d * d; r2 += (double)s * s;
+                }
+            }
+            double rel = r2 > 0 ? sqrt(e2 / r2) : 1.0, us = resp[1] / (double)cmd[4];
+            int ok = !rc && !resp[0] && rel < 2e-3;
+            bad += !ok;
+            printf("%-34s %-7s %5dx%-5d T=%-3d rc %d/%d rel err %.2e %8.0f us %7.0f GMAC/s %s\n",
+                   syn[si].label, q4_type_name(ty), K, M, T, rc, (int)resp[0], rel, us, (double)K * M * T / us / 1e3, ok ? "ok" : "BAD");
         }
     }
     if (argc > 3) {      /* stress: random T, every answer must equal the first one for that T */

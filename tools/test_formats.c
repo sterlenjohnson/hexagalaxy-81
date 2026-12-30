@@ -12,6 +12,7 @@ void dequantize_row_q6_K(const void *, float *, int64_t);   void dequantize_row_
 void dequantize_row_q4_K(const void *, float *, int64_t);   void dequantize_row_q5_K(const void *, float *, int64_t);
 void dequantize_row_iq2_xs(const void *, float *, int64_t); void dequantize_row_iq1_s(const void *, float *, int64_t);
 void dequantize_row_iq2_xxs(const void *, float *, int64_t); void dequantize_row_iq1_m(const void *, float *, int64_t);
+void dequantize_row_iq3_xxs(const void *, float *, int64_t); void dequantize_row_iq3_s(const void *, float *, int64_t);
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 int main(void) {
     struct { uint32_t t; void (*f)(const void *, float *, int64_t); int n; int doff; } T[] = {
@@ -20,6 +21,7 @@ int main(void) {
         { Q4_T_Q6_K, dequantize_row_q6_K, 2304, 208 }, { Q4_T_Q8_0, dequantize_row_q8_0, 2304, 0 },
         { Q4_T_Q4_K, dequantize_row_q4_K, 2304, 140 }, { Q4_T_Q5_K, dequantize_row_q5_K, 2304, 172 },
         { Q4_T_IQ2_XS, dequantize_row_iq2_xs, 2304, 0 }, { Q4_T_IQ2_XXS, dequantize_row_iq2_xxs, 2304, 0 },
+        { Q4_T_IQ3_XXS, dequantize_row_iq3_xxs, 2304, 0 }, { Q4_T_IQ3_S, dequantize_row_iq3_s, 2304, 0 },
         { Q4_T_IQ1_S, dequantize_row_iq1_s, 2304, 0 }, { Q4_T_IQ1_M, dequantize_row_iq1_m, 2304, 0 } };
     enum { ROWS = 2304 }; int bad = 0;
     srand(1);

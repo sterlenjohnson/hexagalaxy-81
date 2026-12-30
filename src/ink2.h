@@ -31,3 +31,5 @@ size_t ink2_kv_bytes(const ink2 *m);
 size_t ink2_cache_shrink(ink2 *m, size_t release_bytes);
 size_t ink2_state(ink2 *m, int dir, int pos, void *buf);                 /* see state.h */
 size_t ink2_rows(ink2 *m, int dir, int from, int to, void *buf);
+struct pool;
+struct pool *ink2_pool(ink2 *m);

@@ -23,7 +23,7 @@ typedef union { rbuf buf; uint64_t h64; } rarg;
 struct rpc_unsigned_module { int domain; int enable; };
 #define MAKE_SC(m, i, o) (((uint32_t)(m) << 24) | ((uint32_t)(i) << 16) | ((uint32_t)(o) << 8))
 #define HMX_FP16_MODE 0x484d5803u
-#define NPU_MM_VERSION 3u     /* same as MM_VERSION in tools/htp/npu_mm.h */
+#define NPU_MM_VERSION 5u     /* same as MM_VERSION in tools/htp/npu_mm.h */
 
 /* q4_cmd_hmx_dn_t (reference q4_npu_cmd.h), padded to the 128-byte packet */
 typedef struct {

@@ -14,6 +14,7 @@
 #include "npu_mm.h"
 #include "gx.h"
 #include "expert_cache.h"
+#include "route_cache.h"
 #include "async_io.h"
 #include "telemetry.h"
 #include "sme.h"
@@ -287,6 +288,7 @@ struct qwen4_model {
        footprint and keeps frequently routed experts resident even when the
        OS page cache would evict them under RAM pressure. */
     expert_cache *ecache;
+    route_cache *rcache, *rcache_snap, *rcache_snap0;
     /* Persistent hot-expert list (2026-12-18): routed-use counts per
        (layer, expert) this session, merged into hot_path at exit; with the
        cache on, the hottest entries are preloaded at startup. */
@@ -1202,6 +1204,20 @@ static void q4_expert_cache_init(qwen4_model *m, const char *main_path) {
         fprintf(stderr, "expert cache: %d MiB budget allocation failed; disabled\n", mb);
         return;
     }
+    if (q4_env_flag("FOLD8_ROUTE_DET", 1)) {
+        int rcap = q4_env_int("FOLD8_ROUTE_CACHE_CAP", 48);
+        m->rcache = (route_cache *)calloc(1, sizeof(*m->rcache));
+        m->rcache_snap = (route_cache *)calloc(1, sizeof(*m->rcache_snap));
+        m->rcache_snap0 = (route_cache *)calloc(1, sizeof(*m->rcache_snap0));
+        if (m->rcache && m->rcache_snap && m->rcache_snap0) {
+            rc_init(m->rcache, m->c.n_layer, m->c.n_expert, rcap);
+            rc_copy(m->rcache_snap, m->rcache);
+            rc_copy(m->rcache_snap0, m->rcache);
+        } else {
+            free(m->rcache); free(m->rcache_snap); free(m->rcache_snap0);
+            m->rcache = m->rcache_snap = m->rcache_snap0 = NULL;
+        }
+    }
     size_t maxslice = gate_max;
     if (up_max > maxslice) maxslice = up_max;
     if (down_max > maxslice) maxslice = down_max;
@@ -1786,6 +1802,19 @@ typedef void (*hl4_fn)(const uint8_t *, const uint8_t *, const uint8_t *, const 
 static hl4_fn hl4_for(uint32_t t) {
     return t == Q4_T_IQ2_XS ? q4_dot_4row_iq2_xs_hl : NULL;
 }
+static int q4_is_extra_hl(uint32_t t) {
+    return t == Q4_T_Q6_K || t == Q4_T_IQ2_S || t == Q4_T_IQ3_XXS ||
+           t == Q4_T_IQ3_S || t == Q4_T_IQ4_XS;
+}
+static int q4_is_exp_i8(uint32_t t) {
+    return t == Q4_T_IQ1_S || t == Q4_T_IQ1_M ||
+           t == Q4_T_IQ2_XXS || t == Q4_T_IQ2_XS;
+}
+static int q4_is_npu_moe(uint32_t t) {
+    return t == Q4_T_IQ1_S || t == Q4_T_IQ1_M || t == Q4_T_IQ2_XXS ||
+           t == Q4_T_IQ2_XS || t == Q4_T_IQ2_S || t == Q4_T_IQ3_XXS ||
+           t == Q4_T_IQ3_S;
+}
 
 static void mv_range(mv_job *j, uint64_t r0, uint64_t r1) {
     size_t rb = q4_row_bytes(j->type, j->n_in);
@@ -1819,6 +1848,27 @@ static void mv_range(mv_job *j, uint64_t r0, uint64_t r1) {
             j->y[r] = o[0];
         }
         return;
+    }
+    if (j->xq && j->kq8 == 9) {
+        q4_hl_mt_fn kmt = q4_hl_mt_for(j->type);
+        if (kmt) {
+            const int8_t *xs[1] = { j->xq };
+            const float *dys[1] = { j->xsx }, *bss[1] = { j->xbs };
+            uint64_t r = r0;
+            for (; r + 1 < r1; r += 2, p += 2 * rb) {
+                if (r + 3 < r1) {
+                    __builtin_prefetch(p + 2 * rb, 0, 0);
+                    __builtin_prefetch(p + 3 * rb, 0, 0);
+                }
+                kmt(p, p + rb, xs, dys, bss, j->n_in, 1, &j->y[r]);
+            }
+            if (r < r1) {
+                float o[2];
+                kmt(p, p, xs, dys, bss, j->n_in, 1, o);
+                j->y[r] = o[0];
+            }
+            return;
+        }
     }
     if (j->xq && j->kq8 == 4 && (j->type == Q4_T_IQ1_S || j->type == Q4_T_IQ1_M ||
         j->type == Q4_T_IQ2_XXS || j->type == Q4_T_IQ2_XS)) {
@@ -2220,6 +2270,13 @@ static void mv_prep(qwen4_model *m, mv_job *j, uint32_t type, const void *w,
             return;
         }
         j->xsx = m->x_sx; j->xbs = m->x_bsum;
+    } else if (q4_is_extra_hl(type) && iq1_int8_mode() == 3 &&
+               !(kq8_nohead_on() && n_out == (uint64_t)m->c.n_vocab) &&
+               n_in <= m->x_i8_cap && (n_in % 256) == 0) {
+        if (!(qhl_done & 1))
+            q4_quant_row_q8k_hl(x, m->x_hl, m->x_sx, m->x_bsum, n_in);
+        j->xq = m->x_hl; j->kq8 = 9;
+        j->xsx = m->x_sx; j->xbs = m->x_bsum;
     }
     /* pre-decoded K-quant scale sidecar (FOLD8_KQ_PRE): find this tensor */
     if (type == Q4_T_Q4_K || type == Q4_T_Q5_K)
@@ -2331,8 +2388,7 @@ static void matvec_cpu(qwen4_model *m, uint32_t type, const void *w,
     } else if (m->pool && pool_size(m->pool) > 1 && n_out >= 32 &&
         (uint64_t)n_in * n_out >= 65536 &&
         (uint64_t)n_in * n_out >= pool_min_macs()) {
-        if (m->exp_trace && (type == Q4_T_IQ1_S || type == Q4_T_IQ1_M ||
-                             type == Q4_T_IQ2_XXS || type == Q4_T_IQ2_XS))
+        if (m->exp_trace && (q4_is_exp_i8(type) || q4_is_extra_hl(type)))
             m->dbg_pool_expert++; /* step 1d: expert-type pool dispatches */
         pool_run_mv(m->pool, &j, (int)n_out);
     } else {
@@ -2555,8 +2611,7 @@ static void matvec_expert2(qwen4_model *m,
     b.start[2] = 2 * n_out;
     if (m->pool && pool_size(m->pool) > 1 && n_out >= 32 &&
         n_in * n_out >= 65536 && n_in * n_out >= pool_min_macs()) {
-        if (m->exp_trace && (tg == Q4_T_IQ1_S || tg == Q4_T_IQ1_M ||
-                             tg == Q4_T_IQ2_XXS || tg == Q4_T_IQ2_XS))
+        if (m->exp_trace && (q4_is_exp_i8(tg) || q4_is_extra_hl(tg)))
             m->dbg_pool_expert++; /* one dispatch for both jobs */
         pool_run_mvb(m->pool, &b, (int)(2 * n_out));
     } else {
@@ -2943,8 +2998,9 @@ static int bind_tensors(qwen4_model *m) {
     m->out_hc_down = need_t(g, "output_hc_down.weight", -1);
     m->out_hc_up = need_t(g, "output_hc_up.weight", -1);
     if (!m->tok_embd || !m->out_w || !m->out_hc_norm || !m->out_hc_down || !m->out_hc_up) return -1;
-    if (m->tok_embd->type != Q4_T_IQ4_NL || m->out_w->type != Q4_T_Q4_K) {
-        fprintf(stderr, "qwen4: unexpected embedding/output quant type\n");
+    if (!q4_row_bytes(m->tok_embd->type, (uint64_t)c->n_embd) || !q4_row_bytes(m->out_w->type, (uint64_t)c->n_embd)) {
+        fprintf(stderr, "qwen4: unsupported embedding/output quant type (%s / %s)\n",
+                q4_type_name(m->tok_embd->type), q4_type_name(m->out_w->type));
         return -1;
     }
 
@@ -3390,7 +3446,8 @@ qwen4_model *qwen4_load(const char *main_path, const char *sidecar_path,
        uploaded once and stay resident; only activations move per token.
        Default mode falls back to CPU per tensor, --gpu-strict does not. */
     if (gpu_requested(use_gpu)) {
-        m->gpu = gpu_head_create(m->out_w->data, m->out_w->dims[0], m->out_w->dims[1]);
+        if (m->out_w->type == Q4_T_Q4_K)
+            m->gpu = gpu_head_create(m->out_w->data, m->out_w->dims[0], m->out_w->dims[1]);
         if (!m->gpu && !gpu_strict())
             fprintf(stderr, "qwen4: GPU output head unavailable, falling back to CPU\n");
         /* FOLD8_GPU_HEAD_ONLY=1: only the output head goes to the GPU; the
@@ -3705,8 +3762,13 @@ void qwen4_free(qwen4_model *m) {
             { Q4_T_IQ1_M,   "IQ1_M~",  0.20 },
             { Q4_T_IQ2_XXS, "IQ2_XXS", 0.16 },
             { Q4_T_IQ2_XS,  "IQ2_XS",  0.19 },
+            { Q4_T_IQ2_S,   "IQ2_S~",  0.22 },
+            { Q4_T_IQ3_XXS, "IQ3_XXS~",0.22 },
+            { Q4_T_IQ3_S,   "IQ3_S~",  0.25 },
+            { Q4_T_IQ4_XS,  "IQ4_XS~", 0.20 },
             { Q4_T_Q4_K,    "Q4_K",    0.17 },
             { Q4_T_Q5_K,    "Q5_K",    0.13 },
+            { Q4_T_Q6_K,    "Q6_K~",   0.18 },
             { Q4_T_IQ4_NL,  "IQ4_NL",  0.21 },
             { Q4_T_BF16,    "BF16",    0.03 },
             { Q4_T_Q8_0,    "Q8_0~",   0.08 },
@@ -3918,6 +3980,7 @@ void qwen4_free(qwen4_model *m) {
     q4_t1_free(m);
     if (m->xpf) { xpf_commit_all(m); pfq_close(m->xpf); m->xpf = NULL; }
     expert_cache_free(m->ecache);
+    free(m->rcache); free(m->rcache_snap); free(m->rcache_snap0);
     afio_close(m->expert_io);
     free(m->ec_stage);
     gguf_close(&m->g);
@@ -3929,6 +3992,7 @@ void qwen4_reset(qwen4_model *m) {
     if (!m) return;
     m->prev1 = m->prev2 = -1;
     m->mtp_st_n = m->mtp_pd_n = 0; m->mtp_drafted = -1;
+    if (m->rcache) rc_reset(m->rcache);
     memset(m->res, 0, (size_t)m->c.hc_dim * sizeof(float));
     memset(m->ple_hist, 0, (size_t)(m->c.ple_conv_kernel - 1) * m->c.ple_ngram * m->c.hc_dim * sizeof(float));
     {
@@ -4921,6 +4985,45 @@ static void hl_rows(hl2_fn k2, const uint8_t *w, size_t rb, uint64_t r0, uint64_
     }
 }
 
+static int hl_ok(uint32_t t) {
+    return hl2_for(t) != NULL || q4_is_extra_hl(t);
+}
+static void hl_rows_t(uint32_t type, const uint8_t *w, size_t rb, uint64_t r0, uint64_t r1,
+                      uint64_t n_in, const int8_t *xhl, const float *dy, const float *bs,
+                      const int *tk, int g, float *out, uint64_t ldo) {
+    hl2_fn k2 = hl2_for(type);
+    if (k2) {
+        hl_rows(k2, w, rb, r0, r1, n_in, xhl, dy, bs, tk, g, out, ldo);
+        return;
+    }
+    q4_hl_mt_fn kmt = q4_hl_mt_for(type);
+    uint64_t nb = n_in / 32;
+    for (uint64_t r = r0; r < r1; r += 2) {
+        const uint8_t *w0 = w + r * rb;
+        const uint8_t *w1 = r + 1 < r1 ? w0 + rb : w0;
+        if (r + 3 < r1) {
+            __builtin_prefetch(w0 + 2 * rb, 0, 0);
+            __builtin_prefetch(w1 + 2 * rb, 0, 0);
+        }
+        for (int t0 = 0; t0 < g; t0 += 4) {
+            int nt = g - t0 < 4 ? g - t0 : 4;
+            const int8_t *xs[4]; const float *dys[4], *bss[4];
+            for (int t = 0; t < nt; t++) {
+                int ti = tk ? tk[t0 + t] : t0 + t;
+                xs[t] = xhl + (size_t)ti * 2 * n_in;
+                dys[t] = dy + (size_t)ti * nb;
+                bss[t] = bs + (size_t)ti * nb;
+            }
+            float o[8];
+            kmt(w0, w1, xs, dys, bss, n_in, nt, o);
+            for (int t = 0; t < nt; t++) {
+                out[(size_t)(t0 + t) * ldo + r] = o[2 * t];
+                if (r + 1 < r1) out[(size_t)(t0 + t) * ldo + r + 1] = o[2 * t + 1];
+            }
+        }
+    }
+}
+
 static void i8_rows(uint32_t type, const uint8_t *w, size_t rb, uint64_t r0, uint64_t r1,
                     uint64_t n_in, const int8_t *xq, const int8_t *xi8p,
                     const float *dy, const float *bs, const int *tk, int g,
@@ -4994,10 +5097,10 @@ static void moe_gu_worker(void *arg, int tid, int nt, int n) {
                 i8_rows(j->gt, e->gw, j->grb, r0, r1, j->n_embd, j->xhl, j->xi8p, j->xdy, j->xbs, tk, e->g, G, j->n_ff);
                 i8_rows(j->ut, e->uw, j->urb, r0, r1, j->n_embd, j->xhl, j->xi8p, j->xdy, j->xbs, tk, e->g, U, j->n_ff);
             } else {
-                hl_rows(hl2_for(j->gt), e->gw, j->grb, r0, r1, j->n_embd, j->xhl, j->xdy,
-                        j->xbs, tk, e->g, G, j->n_ff);
-                hl_rows(hl2_for(j->ut), e->uw, j->urb, r0, r1, j->n_embd, j->xhl, j->xdy,
-                        j->xbs, tk, e->g, U, j->n_ff);
+                hl_rows_t(j->gt, e->gw, j->grb, r0, r1, j->n_embd, j->xhl, j->xdy,
+                          j->xbs, tk, e->g, G, j->n_ff);
+                hl_rows_t(j->ut, e->uw, j->urb, r0, r1, j->n_embd, j->xhl, j->xdy,
+                          j->xbs, tk, e->g, U, j->n_ff);
             }
             float *H = j->hid + (size_t)e->pos * j->n_ff;
             for (int t = 0; t < e->g; t++)
@@ -5048,9 +5151,9 @@ static void moe_down_worker(void *arg, int tid, int nt, int n) {
                         j->hdy + (size_t)e->pos * nb, j->hbs + (size_t)e->pos * nb,
                         NULL, e->g, D, j->n_embd);
             } else {
-                hl_rows(hl2_for(j->dt), e->dw, j->drb, r0, r1, j->n_ff,
-                        j->hhl + (size_t)e->pos * 2 * j->n_ff, j->hdy + (size_t)e->pos * nb,
-                        j->hbs + (size_t)e->pos * nb, NULL, e->g, D, j->n_embd);
+                hl_rows_t(j->dt, e->dw, j->drb, r0, r1, j->n_ff,
+                          j->hhl + (size_t)e->pos * 2 * j->n_ff, j->hdy + (size_t)e->pos * nb,
+                          j->hbs + (size_t)e->pos * nb, NULL, e->g, D, j->n_embd);
             }
             continue;
         }
@@ -5248,7 +5351,7 @@ static void moe_route(qwen4_model *m, int il, const float *p, int *sel, float *w
 /* batched router softmax + top-k, parallel over tokens (2026-12-20: was a
  * serial 0.1-0.2 s per pp512). Bit-identical: each token is computed by the
  * same code; the hot-use counters are updated serially afterwards. */
-typedef struct { qwen4_model *m; int il, T; float *router; int *sel; float *wsel; } route_job;
+typedef struct { qwen4_model *m; int il, T, softmax_only; float *router; int *sel; float *wsel; } route_job;
 static void route_worker(void *arg, int tid, int nt, int n) {
     route_job *j = (route_job *)arg;
     q4_cfg *c = &j->m->c;
@@ -5266,7 +5369,8 @@ static void route_worker(void *arg, int tid, int nt, int n) {
         }
         float inv = 1.0f / sum;
         for (int e = 0; e < c->n_expert; e++) rt[e] *= inv;
-        moe_route_x(j->m, j->il, rt, j->sel + (size_t)t * used, j->wsel + (size_t)t * used, 0);
+        if (!j->softmax_only)
+            moe_route_x(j->m, j->il, rt, j->sel + (size_t)t * used, j->wsel + (size_t)t * used, 0);
     }
 }
 
@@ -5323,8 +5427,9 @@ static void moe_route_x(qwen4_model *m, int il, const float *p, int *sel, float 
         const int is_draft = (il == c->n_layer);
         const float eff_sw = is_draft ? dsw : sw;
         const int eff_rank = is_draft ? dsrank : srank;
-        if ((eff_sw >= 0.0f || tau > 0.0f) && used <= 16 && (m->t1 || m->ecache)) {
-#define Q4_RES(e) (q4_t1_has(m->t1, il, c->n_expert, (e)) || (m->ecache && expert_cache_contains(m->ecache, il, (e))))
+        const int use_rc = !is_draft && m->rcache != NULL;
+        if ((eff_sw >= 0.0f || tau > 0.0f) && used <= 16 && (use_rc || m->t1 || m->ecache)) {
+#define Q4_RES(e) (use_rc ? rc_has(m->rcache, il, (e)) : (q4_t1_has(m->t1, il, c->n_expert, (e)) || (m->ecache && expert_cache_contains(m->ecache, il, (e)))))
             int res[16];
             for (int k = 0; k < used; k++) res[k] = Q4_RES(sel[k]);
             if (eff_sw >= 0.0f)
@@ -5409,6 +5514,7 @@ static void moe_route_x(qwen4_model *m, int il, const float *p, int *sel, float 
     }
     if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
     for (int k = 0; k < used; k++) w[k] = (k < 16 && skipped[k]) ? 0.0f : w[k] / wsum;
+    if (m->rcache && il < m->rcache->n_layer) rc_touch_list(m->rcache, il, sel, w, used);
 }
 
 static int dpf_on; static long dpf_sel, dpf_hit;
@@ -5609,15 +5715,9 @@ static void moe_ffn(qwen4_model *m, int il, q4_layer *L, const float *x, float *
         for (int h = 0; h < nh; h++) {
             uint32_t gt = L->gate_exps->type, ut = L->up_exps->type,
                      dt = L->down_exps->type;
-            int ok = (gt == Q4_T_IQ1_S || gt == Q4_T_IQ1_M ||
-                      gt == Q4_T_IQ2_XXS || gt == Q4_T_IQ2_XS ||
-                      gt == Q4_T_Q4_K || gt == Q4_T_Q5_K) &&
-                     (ut == Q4_T_IQ1_S || ut == Q4_T_IQ1_M ||
-                      ut == Q4_T_IQ2_XXS || ut == Q4_T_IQ2_XS ||
-                      ut == Q4_T_Q4_K || ut == Q4_T_Q5_K) &&
-                     (dt == Q4_T_IQ1_S || dt == Q4_T_IQ1_M ||
-                      dt == Q4_T_IQ2_XXS || dt == Q4_T_IQ2_XS ||
-                      dt == Q4_T_Q4_K || dt == Q4_T_Q5_K);
+            int ok = (q4_is_exp_i8(gt) || q4_is_extra_hl(gt) || gt == Q4_T_Q4_K || gt == Q4_T_Q5_K) &&
+                     (q4_is_exp_i8(ut) || q4_is_extra_hl(ut) || ut == Q4_T_Q4_K || ut == Q4_T_Q5_K) &&
+                     (q4_is_exp_i8(dt) || q4_is_extra_hl(dt) || dt == Q4_T_Q4_K || dt == Q4_T_Q5_K);
             if (!ok) { batched = 0; break; }
         }
         if (batched) {
@@ -5788,6 +5888,13 @@ static void moe_ffn(qwen4_model *m, int il, q4_layer *L, const float *x, float *
                     q4_block_sums_f32(b2_hid[h], b2xbs[h], c->n_ff_exp);
                     dj.xq = b2xq[h];
                 }
+                dj.xsx = b2xsx[h];
+                dj.xbs = b2xbs[h];
+            } else if (iq1_int8_mode() == 3 && q4_is_extra_hl(dt) &&
+                       (c->n_ff_exp % 256) == 0 && (uint64_t)c->n_ff_exp <= m->x_i8_cap) {
+                q4_quant_row_q8k_hl(b2_hid[h], b2xhl[h], b2xsx[h], b2xbs[h], c->n_ff_exp);
+                dj.xq = b2xhl[h];
+                dj.kq8 = 9;
                 dj.xsx = b2xsx[h];
                 dj.xbs = b2xbs[h];
             }
@@ -6218,7 +6325,7 @@ static int draft_head_offload(qwen4_model *m, uint64_t nv, int setup) {
     if (mode < 0) {
         const char *e = getenv("FOLD8_DRAFT_HEAD");
         mode = 0;
-        if (e && !strcmp(e, "gpu")) {
+        if (e && !strcmp(e, "gpu") && m->out_w->type == Q4_T_Q4_K) {
             g = gpu_head_create(m->out_w->data, ni, nv);
             if (g) mode = 1;
         } else if (e && !strcmp(e, "npu") && m->out_w->type == Q4_T_Q4_K) {
@@ -6593,6 +6700,29 @@ static void mmhl_range(mmhl_job *j, uint64_t r0, uint64_t r1) {
                             j->xhl, j->dy, (size_t)nb, j->T, j->C, (int)j->n_out);
         return;
     }
+    if (q4_is_extra_hl(j->type)) {
+        q4_hl_mt_fn kmt = q4_hl_mt_for(j->type);
+        for (uint64_t r = r0; r < r1; r += 2) {
+            const uint8_t *w0 = j->w + (size_t)r * rb;
+            const uint8_t *w1 = r + 1 < r1 ? w0 + rb : w0;
+            for (int t0 = 0; t0 < j->T; t0 += 4) {
+                int nt = j->T - t0 < 4 ? j->T - t0 : 4;
+                const int8_t *xs[4]; const float *dys[4], *bss[4];
+                for (int t = 0; t < nt; t++) {
+                    xs[t] = j->xhl + (size_t)(t0 + t) * 2 * j->n_in;
+                    dys[t] = j->dy + (size_t)(t0 + t) * nb;
+                    bss[t] = j->bs + (size_t)(t0 + t) * nb;
+                }
+                float o[8];
+                kmt(w0, w1, xs, dys, bss, j->n_in, nt, o);
+                for (int t = 0; t < nt; t++) {
+                    j->C[(size_t)(t0 + t) * j->n_out + r] = o[2 * t];
+                    if (r + 1 < r1) j->C[(size_t)(t0 + t) * j->n_out + r + 1] = o[2 * t + 1];
+                }
+            }
+        }
+        return;
+    }
     for (uint64_t r = r0; r < r1; r += 2) {
         const uint8_t *w0 = j->w + (size_t)r * rb;
         const uint8_t *w1 = r + 1 < r1 ? w0 + rb : w0;
@@ -6727,12 +6857,16 @@ static int matmul_int16(qwen4_model *m, uint32_t type, const void *w,
             q8_0_matmul_hl(w, (int)n_out, (int)n_in, A, idx, T, C, m->pool);
         return 1;
     }
-    if (!((type == Q4_T_Q4_K || type == Q4_T_Q5_K) && kq8_sdot_on() &&
+    const int extra_hl = q4_is_extra_hl(type) && iq1_int8_mode() == 3 &&
+                         !(kq8_nohead_on() && n_out == (uint64_t)m->c.n_vocab) &&
+                         (n_in % 256) == 0;
+    if (!extra_hl &&
+        !((type == Q4_T_Q4_K || type == Q4_T_Q5_K) && kq8_sdot_on() &&
           kq8_i16_mode() == 1 && m->kq8_en_mask == 7 && !kq8_nohead_on() &&
           (n_in % 256) == 0))
         return 0;
     uint64_t nb = n_in / 32;
-    const int i8 = kq8_i8x2_on() && T <= kq8_i8_maxt();
+    const int i8 = !extra_hl && kq8_i8x2_on() && T <= kq8_i8_maxt();
     static int8_t *s_xhl; static size_t s_xhl_cap;
     static float *s_dy, *s_bs; static size_t s_f_cap;
     size_t need_x = (size_t)(T + 1) * 2 * n_in;
@@ -6957,7 +7091,8 @@ static int sme_cfg(int *min_t, uint32_t *types) {
         e = getenv("FOLD8_SME_TYPES");
         ty = e && *e ? (uint32_t)strtoul(e, NULL, 0)
                      : (1u << Q4_T_F32) | (1u << Q4_T_F16) | (1u << Q4_T_BF16) |
-                       (1u << Q4_T_Q8_0) | (1u << Q4_T_Q4_K) | (1u << Q4_T_Q5_K);
+                       (1u << Q4_T_Q8_0) | (1u << Q4_T_Q4_K) | (1u << Q4_T_Q5_K) |
+                       (1u << Q4_T_Q6_K);
         if (on) fprintf(stderr, "fold8: SME f16 prefill matmul on (min T %d, types 0x%x)\n", mt, ty);
     }
     *min_t = mt; *types = ty;
@@ -7206,6 +7341,7 @@ typedef struct {
     qwen4_model *m;
     const float *wn;
     const uint8_t *wd, *wu, *wu_dsc;
+    uint32_t up_type;
     size_t rb_dn, rb_up, wu_nsb;
     int8_t xi_xn[2 * 8192];
     float dy_xn[2 * 256], bs_xn[2 * 256];
@@ -7257,23 +7393,30 @@ static void hc_t2_fused_worker(void *arg, int tid, int nt, int n) {
     }
     while (!atomic_load_explicit(&j->down_done, memory_order_acquire))
         __asm__ volatile("yield" ::: "memory");
-    /* Phase 2: hc_up (Q4_K i8x2) + fused hc_gate_mix (2048 cols in chunks of 64 = 32 tasks) */
+    /* Phase 2: hc_up (Q4_K/Q5_K/Q8_0 i8x2) + fused hc_gate_mix (2048 cols in chunks of 64 = 32 tasks) */
     for (;;) {
         int ch = atomic_fetch_add_explicit(&j->up_next, 1, memory_order_relaxed);
         if (ch >= 32) break;
         int c0 = ch * 64;
         float hg[2][4][64];
-        for (int s = 0; s < 4; s++) {
-            for (int r = 0; r < 64; r += 2) {
-                uint64_t row = (uint64_t)s * 2048 + (uint64_t)(c0 + r);
-                const uint8_t *w0 = j->wu + row * j->rb_up;
-                const uint8_t *w1 = w0 + j->rb_up;
-                const uint8_t *d0 = j->wu_dsc ? j->wu_dsc + row * j->wu_nsb * 16 : NULL;
-                const uint8_t *d1 = d0 ? d0 + j->wu_nsb * 16 : NULL;
-                float o[4];
-                q4_dot_2row_kq8_i8x2(Q4_T_Q4_K, w0, w1, d0, d1, j->xi_lo, j->dy_lo, j->bs_lo, 8, 256, o);
-                hg[0][s][r]     = o[0]; hg[0][s][r + 1] = o[1];
-                hg[1][s][r]     = o[2]; hg[1][s][r + 1] = o[3];
+        if (j->up_type == Q4_T_Q8_0) {
+            for (int s = 0; s < 4; s++) {
+                const uint8_t *ws = j->wu + ((size_t)s * 2048 + (size_t)c0) * j->rb_up;
+                q8_0_dot_range_i8x2(ws, j->rb_up, 8, 0, 64, j->xi_lo, j->dy_lo, 8, 2, hg[0][s], 256);
+            }
+        } else {
+            for (int s = 0; s < 4; s++) {
+                for (int r = 0; r < 64; r += 2) {
+                    uint64_t row = (uint64_t)s * 2048 + (uint64_t)(c0 + r);
+                    const uint8_t *w0 = j->wu + row * j->rb_up;
+                    const uint8_t *w1 = w0 + j->rb_up;
+                    const uint8_t *d0 = j->wu_dsc ? j->wu_dsc + row * j->wu_nsb * 16 : NULL;
+                    const uint8_t *d1 = d0 ? d0 + j->wu_nsb * 16 : NULL;
+                    float o[4];
+                    q4_dot_2row_kq8_i8x2(j->up_type, w0, w1, d0, d1, j->xi_lo, j->dy_lo, j->bs_lo, 8, 256, o);
+                    hg[0][s][r]     = o[0]; hg[0][s][r + 1] = o[1];
+                    hg[1][s][r]     = o[2]; hg[1][s][r + 1] = o[3];
+                }
             }
         }
         for (int t = 0; t < 2; t++) {
@@ -7324,21 +7467,23 @@ static void hc_mix_batch(qwen4_model *m, gguf_tensor *w_norm, gguf_tensor *w_dow
                          gguf_tensor *w_up, int T) {
     q4_cfg *c = &m->c;
     q4_batch *B = &m->B;
+    const int up_ok = w_up->type == Q4_T_Q4_K || w_up->type == Q4_T_Q5_K || w_up->type == Q4_T_Q8_0;
     if (T == 2 && hc_fused_on() && !pf_on() && !m->i8_block &&
-        w_down->type == Q4_T_Q8_0 && w_up->type == Q4_T_Q4_K &&
-        q8_i8x2_on() && kq8_i8x2_on() && kq8_sdot_on() && kq8_i16_mode() == 1 &&
-        m->kq8_en_mask == 7 && m->pool && pool_size(m->pool) > 1 &&
+        w_down->type == Q4_T_Q8_0 && up_ok &&
+        q8_i8x2_on() && (w_up->type == Q4_T_Q8_0 || (kq8_i8x2_on() && kq8_sdot_on() && kq8_i16_mode() == 1 && m->kq8_en_mask == 7)) &&
+        m->pool && pool_size(m->pool) > 1 &&
         c->hc == 4 && c->n_embd == 2048 && c->hc_lr == 256) {
         size_t wu_nsb = 0;
-        const uint8_t *wu_dsc = kq_dsc_find(m, w_up->data, &wu_nsb);
+        const uint8_t *wu_dsc = w_up->type == Q4_T_Q8_0 ? NULL : kq_dsc_find(m, w_up->data, &wu_nsb);
         hc_t2_job hj;
         hj.m = m;
         hj.wn = (const float *)w_norm->data;
         hj.wd = (const uint8_t *)w_down->data;
         hj.wu = (const uint8_t *)w_up->data;
         hj.wu_dsc = wu_dsc;
+        hj.up_type = w_up->type;
         hj.rb_dn = q4_row_bytes(Q4_T_Q8_0, 8192);
-        hj.rb_up = q4_row_bytes(Q4_T_Q4_K, 256);
+        hj.rb_up = q4_row_bytes(w_up->type, 256);
         hj.wu_nsb = wu_nsb;
         atomic_init(&hj.norm_next, 0);
         atomic_init(&hj.norm_rem, 4);
@@ -7349,9 +7494,9 @@ static void hc_mix_batch(qwen4_model *m, gguf_tensor *w_norm, gguf_tensor *w_dow
         pool_run(m->pool, hc_t2_fused_worker, &hj, 32);
         return;
     }
-    if (w_down->type == Q4_T_Q8_0 && w_up->type == Q4_T_Q4_K && hc_npu_on(m, T)) {
+    if (w_down->type == Q4_T_Q8_0 && (up_ok || w_up->type == Q4_T_Q6_K) && hc_npu_on(m, T)) {
         hc_prep_ctx p = { m, (const float *)w_norm->data, B->hc_pend };
-        const int rc = npu_hc_run(m->pool, w_down->data, w_up->data, T, hc_prep, &p, B->mixed, B->inject);
+        const int rc = npu_hc_run(m->pool, w_down->data, w_up->type, w_up->data, T, hc_prep, &p, B->mixed, B->inject);
         if (rc >= 0) B->hc_pend = 0;
         if (rc == 1 && !npu_checking && npu_check_on()) {
             const size_t nm = (size_t)T * c->n_embd, ni = (size_t)T * 4;
@@ -8623,7 +8768,6 @@ static void moe_hl_fused_worker(void *arg, int tid, int nt, int n) {
     const int gu_tot = fj->nex * fj->gu_upe;
     const int dn_tot = fj->nex * fj->dn_upe;
     const uint64_t nbh = j->n_ff / 32;
-    const hl2_fn k_gt = hl2_for(j->gt), k_ut = hl2_for(j->ut), k_dt = hl2_for(j->dt);
     /* Phase 1: steal gate+up chunks; last chunk of an expert quantizes hid and publishes */
     for (;;) {
         int u = atomic_fetch_add_explicit(&fj->gu_next, 1, memory_order_relaxed);
@@ -8636,13 +8780,11 @@ static void moe_hl_fused_worker(void *arg, int tid, int nt, int n) {
         float *G = j->gate + (size_t)e->pos * j->n_ff;
         float *U = j->up + (size_t)e->pos * j->n_ff;
         if (j->hl == 2) {
-            i8_rows(k_gt == q4_dot_2row_iq1_s_hl ? Q4_T_IQ1_S : k_gt == q4_dot_2row_iq1_m_hl ? Q4_T_IQ1_M : k_gt == q4_dot_2row_iq2_xxs_hl ? Q4_T_IQ2_XXS : Q4_T_IQ2_XS,
-                    e->gw, j->grb, r0, r1, j->n_embd, j->xhl, j->xi8p, j->xdy, j->xbs, tk, e->g, G, j->n_ff);
-            i8_rows(k_ut == q4_dot_2row_iq1_s_hl ? Q4_T_IQ1_S : k_ut == q4_dot_2row_iq1_m_hl ? Q4_T_IQ1_M : k_ut == q4_dot_2row_iq2_xxs_hl ? Q4_T_IQ2_XXS : Q4_T_IQ2_XS,
-                    e->uw, j->urb, r0, r1, j->n_embd, j->xhl, j->xi8p, j->xdy, j->xbs, tk, e->g, U, j->n_ff);
+            i8_rows(j->gt, e->gw, j->grb, r0, r1, j->n_embd, j->xhl, j->xi8p, j->xdy, j->xbs, tk, e->g, G, j->n_ff);
+            i8_rows(j->ut, e->uw, j->urb, r0, r1, j->n_embd, j->xhl, j->xi8p, j->xdy, j->xbs, tk, e->g, U, j->n_ff);
         } else {
-            hl_rows(k_gt, e->gw, j->grb, r0, r1, j->n_embd, j->xhl, j->xdy, j->xbs, tk, e->g, G, j->n_ff);
-            hl_rows(k_ut, e->uw, j->urb, r0, r1, j->n_embd, j->xhl, j->xdy, j->xbs, tk, e->g, U, j->n_ff);
+            hl_rows_t(j->gt, e->gw, j->grb, r0, r1, j->n_embd, j->xhl, j->xdy, j->xbs, tk, e->g, G, j->n_ff);
+            hl_rows_t(j->ut, e->uw, j->urb, r0, r1, j->n_embd, j->xhl, j->xdy, j->xbs, tk, e->g, U, j->n_ff);
         }
         float *H = j->hid + (size_t)e->pos * j->n_ff;
         for (int t = 0; t < e->g; t++) {
@@ -8694,9 +8836,9 @@ static void moe_hl_fused_worker(void *arg, int tid, int nt, int n) {
                     j->hdy + (size_t)e->pos * nbh, j->hbs + (size_t)e->pos * nbh,
                     NULL, e->g, D, j->n_embd);
         } else {
-            hl_rows(k_dt, e->dw, j->drb, r0, r1, j->n_ff,
-                    j->hhl + (size_t)e->pos * 2 * j->n_ff, j->hdy + (size_t)e->pos * nbh,
-                    j->hbs + (size_t)e->pos * nbh, NULL, e->g, D, j->n_embd);
+            hl_rows_t(j->dt, e->dw, j->drb, r0, r1, j->n_ff,
+                      j->hhl + (size_t)e->pos * 2 * j->n_ff, j->hdy + (size_t)e->pos * nbh,
+                      j->hbs + (size_t)e->pos * nbh, NULL, e->g, D, j->n_embd);
         }
     }
 }
@@ -9121,9 +9263,18 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
 
     if (pf_on() && T < 16) { pv1 = pf_now(); pfv_r[0] += pv1 - pv0; }
     {
-        route_job rj = { m, il, T, B->router, B->sel, B->wsel };
+        const int det = m->rcache != NULL && il < m->rcache->n_layer;
+        route_job rj = { m, il, T, det, B->router, B->sel, B->wsel };
         if (m->pool && pool_size(m->pool) > 1 && T >= 16) pool_run(m->pool, route_worker, &rj, T);
         else route_worker(&rj, 0, 1, T);
+        if (det) {
+            for (int t = 0; t < T; t++) {
+                moe_route_x(m, il, B->router + (size_t)t * c->n_expert,
+                            B->sel + (size_t)t * used, B->wsel + (size_t)t * used, 0);
+                if (t == 0 && m->rcache_snap0)
+                    m->rcache_snap0->L[il] = m->rcache->L[il];
+            }
+        }
         if (m->hot_use) {
             if (il == 0) q4_hot_tokens(m, T);
             for (int i = 0; i < T * used; i++) q4_hot_count(m, il, B->sel[i], T >= 4 && !q4_in_verify);
@@ -9206,11 +9357,13 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
             static int on = -1;    /* FOLD8_NPU_MOE=0: the experts stay on the CPU */
             if (on < 0) on = q4_env_flag("FOLD8_NPU_MOE", 1);
             const int mint = on ? npu_mm_mint() : 0;
-            if (mint && T >= mint && !q4_in_verify && c->n_embd == 2048 && c->n_ff_exp == 512 && gdn_npu_on() && gdn_npu_setup(m)) mj.npu_T = T;
+            if (mint && T >= mint && !q4_in_verify && c->n_embd == 2048 && c->n_ff_exp == 512 &&
+                q4_is_npu_moe(mj.gt) && q4_is_npu_moe(mj.ut) && q4_is_npu_moe(mj.dt) &&
+                gdn_npu_on() && gdn_npu_setup(m)) mj.npu_T = T;
         }
         static int8_t *moe_hl_buf; static size_t moe_hl_cap;
         static float *moe_hl_f; static size_t moe_hl_fcap;
-        if (!mj.npu_T && iq1_int8_mode() == 3 && hl2_for(mj.gt) && hl2_for(mj.ut) && hl2_for(mj.dt) &&
+        if (!mj.npu_T && iq1_int8_mode() == 3 && hl_ok(mj.gt) && hl_ok(mj.ut) && hl_ok(mj.dt) &&
             (c->n_embd % 256) == 0 && (c->n_ff_exp % 256) == 0) {
             uint64_t nbx = c->n_embd / 32, nbh = c->n_ff_exp / 32;
             size_t need_b = (size_t)T * 2 * c->n_embd + (size_t)pos * 2 * c->n_ff_exp;
@@ -9225,7 +9378,8 @@ static void moe_ffn_batch(qwen4_model *m, int il, q4_layer *L, int T,
             }
             if (moe_hl_cap >= need_b && moe_hl_fcap >= need_f) {
                 int8_t *xq = moe_hl_buf; float *xd = moe_hl_f, *xb = moe_hl_f + (size_t)T * nbx;
-                if (exp_i8_on() && !m->i8_block && T <= kq8_i8_maxt()) {
+                if (exp_i8_on() && !m->i8_block && T <= kq8_i8_maxt() &&
+                    q4_is_exp_i8(mj.gt) && q4_is_exp_i8(mj.ut) && q4_is_exp_i8(mj.dt)) {
                     static int8_t xi8p_buf[2 * 2048];
                     for (int t = 0; t < T; t++)
                         q4_quant_row_q8k(x + (size_t)t * c->n_embd, xq + (size_t)t * c->n_embd,
@@ -10280,6 +10434,7 @@ size_t qwen4_state(qwen4_model *m, int dir, int pos, void *buf) {
         const size_t d = (size_t)m->idx_d; float none[256] = { 0 };
         st_copy(&o, b + k < pos ? m->idx_raw + ((size_t)s * QS_RING + (size_t)((b + k) % QS_RING)) * d : none, d * sizeof(float));
     }
+    if (m->rcache) st_copy(&o, m->rcache->L, (size_t)m->rcache->n_layer * sizeof(rc_layer));
     if (dir == ST_LOAD) {
         for (int il = 0; il < c->n_layer; il++) m->L[il].ngl_zero = 0;
         m->mtp_pd_n = 0; m->mtp_drafted = -1;
@@ -10311,6 +10466,7 @@ size_t qwen4_cache_shrink(qwen4_model *m, size_t release_bytes) {
                        (double)target / 1048576.0, (double)freed / 1048576.0);
     return freed;
 }
+struct pool *qwen4_pool(qwen4_model *m) { return m ? m->pool : NULL; }
 
 /* FOLD8_MTP_REPROCESS=1 selects the legacy rejection path (rollback to the
    pre-batch state + one sequential re-forward of row 0). Default rejection
@@ -10330,6 +10486,7 @@ int qwen4_spec_snapshot(qwen4_model *m) {
        a rejected draft must not leave the rejected token in it */
     m->spec_prev1 = m->prev1;
     m->spec_prev2 = m->prev2;
+    if (m->rcache && m->rcache_snap) rc_copy(m->rcache_snap, m->rcache);
     if (q4_mtp_reprocess_env())
         q4_spec_copy(m, 0, m->spec_snap);   /* pre-batch state for the legacy path */
     return 0;
@@ -10340,6 +10497,7 @@ void qwen4_spec_rollback(qwen4_model *m) {
     q4_spec_copy(m, 1, m->spec_snap);
     m->prev1 = m->spec_prev1;
     m->prev2 = m->spec_prev2;
+    if (m->rcache && m->rcache_snap) rc_copy(m->rcache, m->rcache_snap);
 }
 
 /* Default rejection: restore the post-row-0 checkpoint (row 0 was a real,
@@ -10350,6 +10508,7 @@ void qwen4_spec_reject(qwen4_model *m, int row0_tok) {
     q4_spec_copy(m, 1, m->spec_snap2);
     m->prev1 = row0_tok;
     m->prev2 = m->spec_prev1;
+    if (m->rcache && m->rcache_snap0) rc_copy(m->rcache, m->rcache_snap0);
     qwen4_mtp_use_h0(m);
 }
 

@@ -70,3 +70,5 @@ double qwen4_spec_state_sum(const qwen4_model *m);
 size_t qwen4_state(qwen4_model *m, int dir, int pos, void *buf);      /* see state.h; 0 = unavailable */
 size_t qwen4_rows(qwen4_model *m, int dir, int from, int to, void *buf);
 size_t qwen4_cache_shrink(qwen4_model *m, size_t release_bytes);
+struct pool;
+struct pool *qwen4_pool(qwen4_model *m);

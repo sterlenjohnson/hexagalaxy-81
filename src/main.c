@@ -11,6 +11,7 @@
 #include "state.h"
 #include "gpu.h"
 #include "npu.h"
+#include "cpu_gov.h"
 #include <stdio.h>
 #include <sys/stat.h>
 #include <math.h>
@@ -81,7 +82,24 @@ typedef struct {
     int serve, port;
     const char *host, *kv_type, *model_name, *cache_dir;
     int cache_mb;
+    double threads_f, prefill_t, decode_t;
+    double cpu_limit_pct, cpu_limit_cpus;
+    int cpu_period_ms, cpu_dyn_mode, cpu_dyn_style;
+    double cpu_dyn_min, cpu_dyn_max, thermal_target;
 } opts;
+
+static void opts_gov_start(const opts *o, cpu_gov *g, pool_t *p) {
+    cpu_gov_init(g, p ? pool_max_size(p) : o->threads, o->threads_f, o->prefill_t, o->decode_t,
+                 o->cpu_limit_pct, o->cpu_limit_cpus, o->cpu_dyn_mode, o->cpu_dyn_style,
+                 o->cpu_dyn_min, o->cpu_dyn_max, o->thermal_target, o->cpu_period_ms);
+    cpu_gov_attach(g, p);
+}
+static void opts_gov_stop(cpu_gov *g) {
+    if (!g) return;
+    if (g->active) cpu_lim_pace(&g->lim, 1);
+    if (g->pool) pool_set_pace(g->pool, NULL, NULL);
+    cpu_gov_report(g);
+}
 
 /* ---- pictures and sound: files of the command line, or /image and /audio lines in a chat, go with the next message ---- */
 static char *att_pic, *att_txt;
@@ -129,7 +147,14 @@ static void usage(void) {
         "                          (off by default: the files contain the text of the conversations)\n"
         "      --cache-size-mb <n> server: most space the kept conversations may use (default 2048)\n"
         "      --model-name <id>   reported model id in server responses\n"
-        "  -t, --threads <n>       threads (default: min(available CPUs, 6))\n"
+        "  -t, --threads <f>       threads or fractional CPUs (0.01..max, e.g. 4.37 = 437%%; default min(CPUs, 6))\n"
+        "      --prefill-t <f>     CPU budget during prefill (e.g. 6)\n"
+        "      --decode-t <f>      CPU budget during decode (e.g. 4.25)\n"
+        "      --cpu-limit <v>     Docker-style CPU cap: percentage (50%%) or CPUs (3.0)\n"
+        "      --cpu-period <ms>   CPU limiter pacing window in ms (default 25)\n"
+        "      --cpu-dyn[=<m>]     continuous dynamic temp+ctx governor: balanced (default) or cool\n"
+        "      --cpu-dyn-style <s> fractional (default, ceil(t) threads), threads (int), or duty (burst)\n"
+        "      --cpu-dyn-min <f>, --cpu-dyn-max <f>, --thermal-target <0.5-1.0>\n"
         "  -b, --batch <n>         prefill batch (default 256; Qwen4 evaluates sequentially)\n"
         "      --temp <f>          temperature, 0 = greedy (default 0.7)\n"
         "      --top-k <n>         top-k (default 40)\n"
@@ -384,6 +409,8 @@ static int run_qwen4_chat(qwen4_model *m, const opts *o) {
     qwen4_mtp_context(m, spec);
     const char *effort = o->think ? "high" : "off";
     int n_proc = 0, pending = -1, stop_done = 0, turns = 0;
+    cpu_gov qgov;
+    opts_gov_start(o, &qgov, qwen4_pool(m));
     fprintf(stderr, "chat: ctx %d, max %d tokens per reply, %s%s. /reset clears, /exit quits, end a line with \\ to continue it.\n",
             n_ctx, n_predict, greedy ? "greedy" : "sampling", spec ? " + MTP speculation" : "");
     for (;;) {
@@ -432,11 +459,13 @@ static int run_qwen4_chat(qwen4_model *m, const opts *o) {
         if (nf == -1) { fprintf(stderr, "[tokenization failed]\n"); continue; }
         if (nf == -2) { fprintf(stderr, "[message too long for the %d-token context]\n", n_ctx); continue; }
         memcpy(ids + n_proc, ft, sizeof(int) * (size_t) nf);
+        cpu_gov_update(&qgov, CPU_PHASE_PREFILL, n_proc + nf, 1);
         double t0 = now_sec();
         float *logits = qwen4_eval(m, ids + n_proc, nf, n_proc);
         double t_pp = now_sec() - t0;
         n_proc += nf; pending = -1; stop_done = 0;
         int gen = 0;
+        cpu_gov_update(&qgov, CPU_PHASE_DECODE, n_proc, 1);
         double t1 = now_sec();
         int next = qwen4_sample(m, logits, &s, ids, n_proc);
         if (!is_stop(tok, next)) { emit_tok(tok, next); ids[n_proc] = next; pending = next; gen++; }
@@ -473,6 +502,7 @@ static int run_qwen4_chat(qwen4_model *m, const opts *o) {
                 emit_tok(tok, nx); gen++;
                 ids[n_proc] = nx; pending = nx;
             }
+            cpu_gov_pace_token(&qgov, n_proc);
         }
         double t_tg = now_sec() - t1;
         turns++;
@@ -480,6 +510,7 @@ static int run_qwen4_chat(qwen4_model *m, const opts *o) {
                 turns, nf, t_pp, t_pp > 0 ? nf / t_pp : 0.0, gen, t_tg, t_tg > 0 ? gen / t_tg : 0.0,
                 n_proc + (pending >= 0), n_ctx, gen >= n_predict ? ", reply cut at max tokens" : "");
     }
+    opts_gov_stop(&qgov);
     free(ids); free(r0); free(ft);
     qwen4_free(m);
     return 0;
@@ -759,7 +790,12 @@ static int run_qwen4(const opts *o) {
     { const int t = q4_env_int_main("FOLD8_STATE_TEST", 0); if (t > 0) { engine e; engine_qwen4(&e, m, !o->no_mtp_spec); const int rc = state_test(&e, o, t); qwen4_free(m); return rc; } }
     if (o->serve) {
         engine e; engine_qwen4(&e, m, !o->no_mtp_spec);
+        cpu_gov gov;
+        opts_gov_start(o, &gov, e.pool);
+        e.gov = gov.active ? &gov : NULL;
         int rc = serve(&e, o);
+        opts_gov_stop(&gov);
+        e.gov = NULL;
         qwen4_free(m);
         return rc;
     }
@@ -907,6 +943,9 @@ static int run_qwen4(const opts *o) {
             return rc ? 1 : 0;
         }
     }
+    cpu_gov qgov;
+    opts_gov_start(o, &qgov, qwen4_pool(m));
+    cpu_gov_update(&qgov, CPU_PHASE_PREFILL, len, 1);
     double t0 = now_sec();
     float *logits = qwen4_eval(m, ids, len, 0);
     double t_prefill = now_sec() - t0;
@@ -937,6 +976,7 @@ static int run_qwen4(const opts *o) {
                 if (wr == (size_t)n_vocab)
                     fprintf(stderr, "wrote %d logits to %s\n", n_vocab, o->dump_logits);
             }
+            opts_gov_stop(&qgov);
             free(ids); qwen4_free(m); return 0;
         }
     }
@@ -961,6 +1001,7 @@ static int run_qwen4(const opts *o) {
              * the plain loop's; the multi-guess paths compare argmax and stay
              * greedy-only */
             const int samp = s.temp > 0.0f || s.rep_pen != 1.0f;
+            cpu_gov_update(&qgov, CPU_PHASE_DECODE, pos, 1);
             double t_spec0 = now_sec();
             int acc = 0, rej = 0, batch = 0, b3 = 0, acc2 = 0, rej2 = 0;
             double t_dr = 0, t_ver = 0, t_rj = 0, tq;
@@ -1056,6 +1097,7 @@ static int run_qwen4(const opts *o) {
                     if (gauto) guess_time(&gc, ng, nd, 1e3 * c_dr, 1e3 * c_ver, gen - gen0);
                     /* the first cycle of a block pays for the other arm: skip it */
                     if (abn > 0 && (batch - 1) % abn) { ab_ms[arm] += 1e3 * (c_dr + c_ver); ab_tok[arm] += gen - gen0; ab_cyc[arm]++; }
+                    cpu_gov_pace_token(&qgov, pos);
                 }
                 if (kl) {
                     if (abn > 0 && ab_ms[0] > 0 && ab_ms[1] > 0)
@@ -1135,6 +1177,7 @@ static int run_qwen4(const opts *o) {
                                 int sbl = tok_decode(tok, v0, sb, sizeof(sb));
                                 if (sbl > 0) { fwrite(sb, 1, (size_t) sbl, stdout); fflush(stdout); }
                                 ids[pos] = v0; pos++; gen++; next = v0;
+                                cpu_gov_pace_token(&qgov, pos);
                                 continue;
                             }
                             acc++;
@@ -1157,6 +1200,7 @@ static int run_qwen4(const opts *o) {
                                 int sbl = tok_decode(tok, v1, sb, sizeof(sb));
                                 if (sbl > 0) { fwrite(sb, 1, (size_t) sbl, stdout); fflush(stdout); }
                                 ids[pos] = v1; pos++; gen++; next = v1;
+                                cpu_gov_pace_token(&qgov, pos);
                                 continue;
                             }
                             acc2++;
@@ -1173,6 +1217,7 @@ static int run_qwen4(const opts *o) {
                               int sbl = tok_decode(tok, f, sb, sizeof(sb));
                               if (sbl > 0) { fwrite(sb, 1, (size_t) sbl, stdout); fflush(stdout); } }
                             ids[pos++] = f; gen++; next = f;
+                            cpu_gov_pace_token(&qgov, pos);
                             continue;
                         }
                         /* second draft not confident: fall through to T=2 */
@@ -1234,6 +1279,7 @@ static int run_qwen4(const opts *o) {
                         gen++;
                         next = v0;
                     }
+                    cpu_gov_pace_token(&qgov, pos);
                 }
                 free(r0);
             }
@@ -1254,6 +1300,7 @@ static int run_qwen4(const opts *o) {
             fprintf(stderr, "decode : %d tok (%d batches) in %.3f s = %.2f tok/s\n",
                     gen, batch, t_spec, t_spec > 0 ? (double) gen / t_spec : 0.0);
             fprintf(stderr, "total  : %.3f s, rss %.0f MB\n", now_sec() - t_all, rss_mb());
+            opts_gov_stop(&qgov);
             if (getenv("FOLD8_VPROBE") && pos >= 8 && pos + 9 < n_ctx) {
                 /* verify-cost probe (2026-12-23): warm cache, real position;
                  * T rows of recent real tokens, state rolled back each time */
@@ -1288,6 +1335,7 @@ static int run_qwen4(const opts *o) {
         if (!mtp_on) fprintf(stderr, "[mtp] probe requested but no MTP layer loaded\n");
     }
     int mtp_pred = -1, mtp_pred_pos = -1, mtp_acc = 0, mtp_cmp = 0;
+    cpu_gov_update(&qgov, CPU_PHASE_DECODE, pos, 1);
     for (int i = 0; i < o->n_predict; i++) {
         int next = qwen4_sample(m, logits, &s, ids, pos);
         if (is_stop(tok, next)) break;
@@ -1322,6 +1370,7 @@ static int run_qwen4(const opts *o) {
         logits = qwen4_eval(m, &ids[pos - 1], 1, pos - 1);
         t_dec += now_sec() - td;
         n_eval++;
+        cpu_gov_pace_token(&qgov, pos);
     }
     if (mtp_on && mtp_cmp)
         fprintf(stderr, "[mtp] probe: %d/%d accepted (%.1f%%)\n",
@@ -1332,6 +1381,7 @@ static int run_qwen4(const opts *o) {
     fprintf(stderr, "decode : %d tok (%d fwd) in %.3f s = %.2f tok/s\n",
             gen, n_eval, t_dec, t_dec > 0 ? (double)n_eval / t_dec : 0.0);
     fprintf(stderr, "total  : %.3f s, rss %.0f MB\n", t_total, rss_mb());
+    opts_gov_stop(&qgov);
     free(ids);
     qwen4_free(m);
     return 0;
@@ -1364,7 +1414,10 @@ static int state_test(engine *e, const opts *o, int n) {
 }
 static int run_engine(engine *e, const opts *o, const char *ids_out) {
     { const int t = q4_env_int_main("FOLD8_STATE_TEST", 0); if (t > 0) return state_test(e, o, t); }
-    if (o->serve) return serve(e, o);
+    cpu_gov gov;
+    opts_gov_start(o, &gov, e->pool);
+    e->gov = gov.active ? &gov : NULL;
+    if (o->serve) { int rc = serve(e, o); opts_gov_stop(&gov); e->gov = NULL; return rc; }
     const int C = e->n_ctx, ink = e->fmt.kind == CHAT_INKLING; const char *io = getenv(ids_out); FILE *idout = io && *io ? fopen(io, "w") : NULL;
     int pos = 0, first = 1, left = -1, *hist = (int *) malloc(sizeof(int) * (size_t) (C + 32)), *ids = (int *) malloc(sizeof(int) * (size_t) (C + 32));      /* left: token of the last reply that is not evaluated */
     sampler s = { o->temp, o->top_k, o->top_p, o->rep_pen, o->seed };
@@ -1381,13 +1434,13 @@ static int run_engine(engine *e, const opts *o, const char *ids_out) {
         else text = chat_turn(&e->fmt, first, o->system, att_pic, u, o->think);
         if (left >= 0) ids[n++] = left;
         const int k = media_encode((tokenizer *) e->fmt.tok, text, ids + n, C - n, 1); n = k < 1 ? k : n + k; free(text); free(msg); free(u); free(att_pic); att_pic = NULL; first = 0; left = -1;
-        if (o->dump_tokens) { printf("%d\n", n); for (int i = 0; i < n; i++) printf("%d%c", ids[i], i + 1 == n ? '\n' : ' '); return 0; }
-        if (n < 1 || pos + n + 2 > C) { fprintf(stderr, "[prompt does not fit the context of %d tokens]\n", C); if (o->chat) { pos = 0; first = 1; continue; } return 1; }
-        double t0 = now_sec(); if (e->read(e, ids, n, pos)) return 1;
+        if (o->dump_tokens) { printf("%d\n", n); for (int i = 0; i < n; i++) printf("%d%c", ids[i], i + 1 == n ? '\n' : ' '); opts_gov_stop(&gov); e->gov = NULL; free(hist); free(ids); return 0; }
+        if (n < 1 || pos + n + 2 > C) { fprintf(stderr, "[prompt does not fit the context of %d tokens]\n", C); if (o->chat) { pos = 0; first = 1; continue; } opts_gov_stop(&gov); e->gov = NULL; free(hist); free(ids); return 1; }
+        double t0 = now_sec(); if (e->read(e, ids, n, pos)) { opts_gov_stop(&gov); e->gov = NULL; free(hist); free(ids); return 1; }
         memcpy(hist + pos, ids, sizeof(int) * (size_t) n); pos += n; double t1 = now_sec(); if (e->stats) e->stats(e, n);
         int g = 0, lim = o->n_predict_set ? o->n_predict : o->chat ? 1024 : o->n_predict, at = pos, fresh = 1, stop = 0; char piece[512];
         hist[pos] = e->sample(e, &s, hist, pos);
-        if (hist[pos] < 0) { free(hist); free(ids); return 1; }
+        if (hist[pos] < 0) { opts_gov_stop(&gov); e->gov = NULL; free(hist); free(ids); return 1; }
         for (;;) {
             for (int i = 0; i < fresh && !stop; i++) {
                 const int id = hist[at + i]; g++;
@@ -1413,6 +1466,8 @@ static int run_engine(engine *e, const opts *o, const char *ids_out) {
         if (e->stats) e->stats(e, g);
         if (!o->chat) break;
     }
+    opts_gov_stop(&gov);
+    e->gov = NULL;
     free(hist); free(ids); return 0;
 }
 
@@ -1513,9 +1568,22 @@ static int run_dory(const opts *o) {
 int main(int argc, char **argv) {
     opts o;
     memset(&o, 0, sizeof(o));
-    o.n_predict = 128; o.ctx = 2048; o.threads = default_threads(); o.batch = 256;
+    o.n_predict = 128; o.ctx = 2048; o.threads = default_threads(); o.threads_f = (double)o.threads; o.batch = 256;
     o.temp = 0.7f; o.top_k = 40; o.top_p = 0.95f; o.rep_pen = 1.0f;
     o.seed = 0; o.bench_pp = 128; o.bench_tg = 32;
+    o.cpu_period_ms = 25; o.thermal_target = 0.85;
+    {
+        const char *v;
+        if ((v = getenv("FOLD8_PREFILL_T")) && *v) o.prefill_t = atof(v);
+        if ((v = getenv("FOLD8_DECODE_T")) && *v) o.decode_t = atof(v);
+        if ((v = getenv("FOLD8_CPU_LIMIT")) && *v) cpu_gov_parse_limit(v, &o.cpu_limit_pct, &o.cpu_limit_cpus);
+        if ((v = getenv("FOLD8_CPU_PERIOD_MS")) && *v) o.cpu_period_ms = atoi(v);
+        if ((v = getenv("FOLD8_CPU_DYN")) && *v) o.cpu_dyn_mode = cpu_gov_parse_mode(v);
+        if ((v = getenv("FOLD8_CPU_DYN_STYLE")) && *v) o.cpu_dyn_style = cpu_gov_parse_style(v);
+        if ((v = getenv("FOLD8_CPU_DYN_MIN")) && *v) o.cpu_dyn_min = atof(v);
+        if ((v = getenv("FOLD8_CPU_DYN_MAX")) && *v) o.cpu_dyn_max = atof(v);
+        if ((v = getenv("FOLD8_THERMAL_TARGET")) && *v) { o.thermal_target = atof(v); if (!o.cpu_dyn_mode) o.cpu_dyn_mode = CPU_GOV_COOL; }
+    }
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1546,7 +1614,18 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--kv-type")) o.kv_type = NEXT();
         else if (!strcmp(a, "--model-name")) o.model_name = NEXT();
         else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o.ctx = atoi(NEXT());
-        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) o.threads = atoi(NEXT());
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { o.threads_f = atof(NEXT()); if (o.threads_f < 0.01) o.threads_f = 0.01; }
+        else if (!strcmp(a, "--prefill-t")) o.prefill_t = atof(NEXT());
+        else if (!strcmp(a, "--decode-t")) o.decode_t = atof(NEXT());
+        else if (!strcmp(a, "--cpu-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.cpu_limit_pct, &o.cpu_limit_cpus) != 0) { fprintf(stderr, "invalid --cpu-limit\n"); return 1; } }
+        else if (!strcmp(a, "--cpu-period")) o.cpu_period_ms = atoi(NEXT());
+        else if (!strcmp(a, "--cpu-dyn")) o.cpu_dyn_mode = CPU_GOV_BALANCED;
+        else if (!strncmp(a, "--cpu-dyn=", 10)) o.cpu_dyn_mode = cpu_gov_parse_mode(a + 10);
+        else if (!strcmp(a, "--cpu-dyn-mode")) o.cpu_dyn_mode = cpu_gov_parse_mode(NEXT());
+        else if (!strcmp(a, "--cpu-dyn-style")) o.cpu_dyn_style = cpu_gov_parse_style(NEXT());
+        else if (!strcmp(a, "--cpu-dyn-min")) o.cpu_dyn_min = atof(NEXT());
+        else if (!strcmp(a, "--cpu-dyn-max")) o.cpu_dyn_max = atof(NEXT());
+        else if (!strcmp(a, "--thermal-target")) { o.thermal_target = atof(NEXT()); if (!o.cpu_dyn_mode) o.cpu_dyn_mode = CPU_GOV_COOL; }
         else if (!strcmp(a, "-b") || !strcmp(a, "--batch")) o.batch = atoi(NEXT());
         else if (!strcmp(a, "--temp")) o.temp = (float)atof(NEXT());
         else if (!strcmp(a, "--top-k")) o.top_k = atoi(NEXT());
@@ -1576,6 +1655,14 @@ int main(int argc, char **argv) {
     if (o.n_predict < 1) o.n_predict = 1;
     if (o.ctx < 16) o.ctx = 16;
     if (o.batch < 1) o.batch = 1;
+    {
+        double mt = o.threads_f;
+        if (o.prefill_t > mt) mt = o.prefill_t;
+        if (o.decode_t > mt) mt = o.decode_t;
+        if (o.cpu_dyn_max > mt) mt = o.cpu_dyn_max;
+        o.threads = (int)ceil(mt - 1e-6);
+        if (o.threads < 1) o.threads = 1;
+    }
     /* Measured best configuration (README 2026-12-21): MTP speculative decode
      * is +16% over plain decode. On by default, for sampling too (tokens are
      * drawn from the verify rows, so output equals the plain loop's);
