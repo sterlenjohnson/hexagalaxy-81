@@ -135,3 +135,15 @@ The 100 questions give the same 95 right answers.
 
 What is left at 4K (14.7 s): GDN recurrence 2.6 s and hyper-connections 2.3 s on the NPU, experts 2.5 s, attention
 scores 1.6 s on the CPU.
+
+## T=2 verify thermal-shift probe (2026-12-29, Step 4.4a — no-go)
+
+Tested offloading `T=2` MTP verify to the Hexagon v81 NPU (`FOLD8_NPU_MM_MINT=2`) over 500 generated tokens with default expert cache and `FOLD8_DENSE_PIN=1` to check whether moving dense, HC, or MoE work off the CPU improves sustained speed by easing thermal throttling:
+
+| Arm (500 tok, greedy `--temp 0`) | Decode tok/s | Verify ms/cyc | Decode CPU% | Skin temp | Max MHz (p/P) | NPU calls / wall (DSP) |
+|---|---:|---:|---:|---:|---:|---|
+| CPU verify (`MINT=16`, default) | **10.81** | **149.0** | 511% | `37°C → 49°C` | `3628/4742 → 1785/1747` | prefill only (0.84 s) |
+| NPU dense + HC (`MINT=2`, `MOE=0`) | 9.59 (-11.3%) | 169.8 | 504% | `42°C → 49°C` | `1785/1747 → 1555/1497` | 34.8K / 11.7 s (8.0 s DSP) |
+| NPU dense + HC + MoE (`MINT=2`, `MOE=1`) | 9.55 (-11.7%) | 164.8 | 474% | `42°C → 51°C` | `3302/3648 → 1555/1497` | 78.2K / 29.4 s (19.3 s DSP) |
+
+Verdict: **no-go** (Step 4.4b whole-layer NPU decode stays gated off). `npu_gdn_wait()` busy-spins and `pool_run()` spins all 6 threads across 35K–78K tiny `T=2` staging/drain calls, so CPU usage barely drops (`474–504%` vs `511%`) while adding up to 19.3 s of active HMX/HVX DSP heat inside the same SoC thermal envelope (`51°C` vs `49°C`). Fixed a latent `hc_pend` flush bug in `src/qwen4.c` where `hc_mix_batch()` could take the CPU `T==2` fused path while `hc_npu_on()` had deferred residual updates.

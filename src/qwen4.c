@@ -7468,7 +7468,7 @@ static void hc_mix_batch(qwen4_model *m, gguf_tensor *w_norm, gguf_tensor *w_dow
     q4_cfg *c = &m->c;
     q4_batch *B = &m->B;
     const int up_ok = w_up->type == Q4_T_Q4_K || w_up->type == Q4_T_Q5_K || w_up->type == Q4_T_Q8_0;
-    if (T == 2 && hc_fused_on() && !pf_on() && !m->i8_block &&
+    if (T == 2 && !hc_npu_on(m, T) && hc_fused_on() && !pf_on() && !m->i8_block &&
         w_down->type == Q4_T_Q8_0 && up_ok &&
         q8_i8x2_on() && (w_up->type == Q4_T_Q8_0 || (kq8_i8x2_on() && kq8_sdot_on() && kq8_i16_mode() == 1 && m->kq8_en_mask == 7)) &&
         m->pool && pool_size(m->pool) > 1 &&
