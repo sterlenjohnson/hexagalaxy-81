@@ -23,7 +23,7 @@ typedef union { rbuf buf; uint64_t h64; } rarg;
 struct rpc_unsigned_module { int domain; int enable; };
 #define MAKE_SC(m, i, o) (((uint32_t)(m) << 24) | ((uint32_t)(i) << 16) | ((uint32_t)(o) << 8))
 #define HMX_FP16_MODE 0x484d5803u
-#define NPU_MM_VERSION 5u     /* same as MM_VERSION in tools/htp/npu_mm.h */
+#define NPU_MM_VERSION 6u     /* same as MM_VERSION in tools/htp/npu_mm.h */
 
 /* q4_cmd_hmx_dn_t (reference q4_npu_cmd.h), padded to the 128-byte packet */
 typedef struct {
@@ -147,7 +147,7 @@ int npu_gdn_init(int n_layers, size_t extra) {
     }
     G.arena = G.ralloc(25, 1, (int)G.arena_sz);
     G.mb = G.ralloc(25, 1, 4096);
-    G.lys = calloc((size_t)n_layers, sizeof *G.lys);
+    G.lys = calloc(n_layers > 0 ? (size_t)n_layers : 1, sizeof *G.lys);
     if (!G.arena || !G.mb || !G.lys) { fprintf(stderr, "npu_gdn: rpcmem alloc failed\n"); return -1; }
     G.st = G.arena + OFF_ST; G.y = G.arena + OFF_Y; G.ly_pool = G.arena + OFF_LY;
     memset(G.arena, 0, G.arena_sz);

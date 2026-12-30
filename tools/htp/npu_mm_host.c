@@ -197,6 +197,9 @@ int main(int argc, char **argv) {
     /* Synthetic tests for UD 3.5 formats: Q6_K (dense) and IQ2_S / IQ3_XXS / IQ3_S (experts) */
     {
         static const struct { uint32_t type; int K, M, T; const char *label; } syn[] = {
+            { Q4_T_Q4_K,    3072, 3072, 256, "synth_q4_k_k3072_dory" },
+            { Q4_T_Q4_0,    2560, 2560, 256, "synth_q4_0_k2560_gemma" },
+            { Q4_T_Q4_0,    3840, 3840, 128, "synth_q4_0_k3840_gemma12b" },
             { Q4_T_Q6_K,    2048, 4096, 256, "synth_q6_k_dense" },
             { Q4_T_Q6_K,    2048, 4096,  33, "synth_q6_k_t33" },
             { Q4_T_IQ2_S,   2048,  512, 128, "synth_iq2_s_exp" },
@@ -212,12 +215,21 @@ int main(int argc, char **argv) {
             for (size_t k = 0; k < rb * (size_t)M; k++) W[k] = (uint8_t)(rand_r(&seed) & 255);
             /* set valid non-overflowing FP16 block scales (~0.005..0.02) matching real model weights */
             const uint16_t d_pool[4] = { 0x1e00, 0x2000, 0x2200, 0x2400 };
-            const size_t d_off = ty == Q4_T_Q6_K ? 208 : 0;
-            for (int r = 0; r < M; r++)
-                for (int sb = 0; sb < K / 256; sb++) {
-                    uint16_t dv = d_pool[rand_r(&seed) & 3];
-                    memcpy(W + (size_t)r * rb + (size_t)sb * blk + d_off, &dv, 2);
-                }
+            if (ty == Q4_T_Q4_0) {
+                for (int r = 0; r < M; r++)
+                    for (int b32 = 0; b32 < K / 32; b32++) {
+                        uint16_t dv = d_pool[rand_r(&seed) & 3];
+                        memcpy(W + (size_t)r * rb + (size_t)b32 * 18, &dv, 2);
+                    }
+            } else {
+                const size_t d_off = ty == Q4_T_Q6_K ? 208 : 0;
+                for (int r = 0; r < M; r++)
+                    for (int sb = 0; sb < K / 256; sb++) {
+                        uint16_t dv = d_pool[rand_r(&seed) & 3];
+                        memcpy(W + (size_t)r * rb + (size_t)sb * blk + d_off, &dv, 2);
+                        if (ty == Q4_T_Q4_K) { uint16_t dm = d_pool[rand_r(&seed) & 3]; memcpy(W + (size_t)r * rb + (size_t)sb * blk + 2, &dm, 2); }
+                    }
+            }
             for (int j = 0; j < T * K; j++) { float v = 0; for (int q = 0; q < 6; q++) v += (float)rand_r(&seed) / (float)RAND_MAX - 0.5f; _Float16 hv = v; memcpy(&X[j], &hv, 2); xf[j] = hv; }
             uint32_t cmd[5] = { ty, (uint32_t)K, (uint32_t)M, (uint32_t)T, (uint32_t)reps }, resp[4] = { 0 };
             rarg b[5];

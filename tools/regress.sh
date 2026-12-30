@@ -15,8 +15,8 @@ I2=$(ls "$D"/inkling2/*.gguf 2>/dev/null | grep -viE 'mmproj|dspark' | head -1)
 CODE="Write a Python function that returns the n-th Fibonacci number, then explain it."
 LONG="$(cat tools/texts/long.txt)
 Summarize the text above."
-# exact routing and no hot-list writes: the text then depends only on the binary
-export FOLD8_ROUTE_SWAP=-1 FOLD8_HOT_EXPERTS=0
+# exact routing, no hot-list writes, and fixed draft pacing: the text then depends only on the binary
+export FOLD8_ROUTE_SWAP=-1 FOLD8_HOT_EXPERTS=0 FOLD8_THERMAL_PACE=0
 avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 pass=0; fail=0; skip=0
 
@@ -42,10 +42,12 @@ run qwen4-cpu   2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 10
 run qwen4-plain 2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 1024 -n 48 -p "$CODE" --no-mtp-spec
 run qwen4-long  2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
 run qwen4-npu   2300 "$Q4" "${SMALL[@]}" -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
-run dory        3300 "$DO" -- -c 1024 -n 48 -p "$CODE"
+run dory        3300 "$DO" FOLD8_DORY_NPU=0 -- -c 1024 -n 48 -p "$CODE"
+run dory-npu    3300 "$DO" -- -c 1024 -n 48 -p "$CODE"
 # free memory picks the draft length, and batches of another size can flip a near-tie word: fix both
 GD=(GEMMA_DRAFT=4 GEMMA_PMIN=0.8)
-run gemma-e4b   4300 "$G4" "${GD[@]}" -- -c 1024 -n 48 -p "$CODE"
+run gemma-e4b   4300 "$G4" "${GD[@]}" FOLD8_GEMMA_NPU=0 -- -c 1024 -n 48 -p "$CODE"
+run gemma-npu   4300 "$G4" "${GD[@]}" -- -c 1024 -n 48 -p "$CODE"
 run gemma-long  4300 "$G4" "${GD[@]}" -- -c 2048 -n 24 -p "$LONG"
 run inkling     4300 "$I2" -- -c 1024 -n 48 -p "$CODE"
 # speculation must not change the text

@@ -5,7 +5,7 @@
  * and 256 columns:  d f16[R] (dmin f16[R]) | scale[groups][R] (min[groups][R]) |
  * per column: R / 64 strips of 64 rows, each low nibbles[32] (high two bits[16]). */
 #include "rt.h"
-typedef struct { uint32_t type; uint8_t *w; int n_in, n_out; size_t bb; } colmat;   /* bb: bytes per chunk and 256 columns */
+typedef struct { uint32_t type; uint8_t *w; int n_in, n_out; size_t bb; long long file_off; } colmat;   /* bb: bytes per chunk and 256 columns */
 #ifndef COLS_CR
 #define COLS_CR 64                                             /* rows per chunk, multiple of 64 */
 #endif
@@ -36,7 +36,8 @@ static void cols_pack_worker(void *a, int tid, int nt, int n) {
     free(c);
 }
 static __attribute__((unused)) colmat cols_load(rt *m, const gguf_tensor *t) {
-    colmat c = { t->type, NULL, (int)t->dims[0], (int)t->dims[1], cols_bb(t->type) }; const size_t rb = q4_row_bytes(t->type, t->dims[0]), cb = c.bb * (size_t)(c.n_in / 256);
+    const long long foff = (long long)((const uint8_t *)t->data - (const uint8_t *)m->g.maps[0]);
+    colmat c = { t->type, NULL, (int)t->dims[0], (int)t->dims[1], cols_bb(t->type), foff }; const size_t rb = q4_row_bytes(t->type, t->dims[0]), cb = c.bb * (size_t)(c.n_in / 256);
     c.w = dalloc(cb * (size_t)(c.n_out / COLS_CR)); uint8_t *raw = malloc(rb * COLS_CR);
     for (int r = 0; r < c.n_out; r += COLS_CR) {
         gguf_tensor part = *t; part.data = (uint8_t *)(uintptr_t)t->data + (size_t)r * rb; rt_readw(m, &part, raw, rb * COLS_CR);

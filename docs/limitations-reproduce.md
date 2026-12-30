@@ -1,53 +1,18 @@
 # Limitations and reproduction
 
-## Limitations
+## Current limitations (updated 2026-12-29)
 
-- Qwen4 generation is slow on this unit (~0.2-0.5 tok/s decode depending on
-  backend and page-cache state). CPU is the default; `--gpu` offloads
-  attention/SSM/router/output head to the Adreno GPU and `--npu` offloads IQ1_S
-  expert dots to the Hexagon NPU. All three can run together (see
-  [Three-backend run](validation-benchmarks.md#three-backend-cpgpunpu-run)).
-- Qwen4 prefill is batched for `T > 1`, but decode is sequential and the GDN
-  state recurrence / PLE history stay sequential over the batch.
-- QSA sparse indexer is skipped for `n_ctx <= 2048`; `n_ctx` is capped at 2048
-  with a warning. Dense causal GQA attention is used instead. Contexts beyond
-  2048 are not supported.
-- The GGUF MTP block (`block_count=41`, `nextn_predict_layers=1`) is not used.
-- Quantized kernels are generic dequant/compute paths; no hand-tuned per-type
-  kernels yet.
-- Model weights (~21.3 GiB) exceed physical RAM (~11.35 GB); mmap/page-cache
-  and swap behavior dominate cold/warm timing variance.
-- Benchmark runs are short and not repeated/thermal-controlled; no root means
-  page cache cannot be dropped for clean cold runs.
-- The Hexagon NPU runs IQ1_S routed-expert dots in real inference via FastRPC
-  (`--npu`, `src/npu.c`), validated bit-correct, but it is **slower than the CPU**
-  for these small per-token dots: the per-row FastRPC path costs ~0.4 ms/call
-  while the CPU does the same dot in ~1 µs. Batched HVX skeleton methods
-  (7/8: ~2-9 µs/row, ~150x better than per-row) still land ~1.6-2x slower than
-  the CPU at expert shapes, so they are wired in but **opt-in**
-  (`FOLD8_NPU_BATCHED=1` / `FOLD8_NPU_FUSED=1`, both default off); see the
-  batched-NPU section for the measurements. There is still no full HTP
-  inference backend (attention/GDN/PLE/head on the DSP); no QNN is used.
-- GPU work covers the OpenCL compute proof plus an optional offload of the
-  output head, attention/SSM projections, PLE key/value and router
-  (`--gpu`, `src/gpu.c`), which is the offload that measurably helps decode.
-  A persistent GPU expert-slice cache for IQ1_S/IQ1_M (`gpu_expert_matvec`) is
-  implemented and validated but **gated off** (`FOLD8_GPU_EXPERTS=1`): one OpenCL
-  dispatch per expert matvec costs ~2-4 ms and halved decode speed, so it only
-  pays once expert work is batched per dispatch. MoE IQ2_XXS/IQ2_XS experts and
-  the remaining layers run on the CPU and are reported by type. The Adreno
-  device reports ~5.5 GiB global memory (shared LPDDR, not separate VRAM), far
-  less than the ~21.3 GiB model, so whole-model GPU residency is not possible.
-- The CPU/GPU/NPU int8 comparison is a small workload with different overheads
-  (single-thread CPU vs naive GPU kernel vs FastRPC transfer); it is not a
-  tuned accelerator benchmark.
-- Termux clang in this environment cannot compile for Hexagon v81/HMX; only v79
-  code was built and accepted by the v81 loader. FARF/DSP debug log output was
-  not reliably visible in logcat; verification used output buffers and host
-  driver logs.
-- Original X post claims are unverified.
+- **Thermal ceiling on sustained writing:** The Galaxy Z Fold 8 Ultra throttles CPU caps from `3.63/4.74 GHz` down to `1.23–1.55 GHz` under sustained load (~10 tok/s over 1,500 tokens on Qwen4 vs 20–25 tok/s cool). Offloading `T=2` decode to the Hexagon NPU was tested and rejected (see [npu-matmul.md](npu-matmul.md)): it ran ~11% slower and heated the SoC more (`51°C` vs `49°C`). Use `--prefill-t 6 --decode-t 4.25` or `--cpu-dyn=balanced|cool` to manage heat.
+- **Physical RAM vs model size:** Qwen4-35B-A3B (~21.3 GiB) and Gemma 4 12B (~6.3 GiB) exceed free Android RAM (~4–6 GB available), so experts (Qwen4/Inkling 2) and flash-streamed MLP layers (Gemma 4 12B) rely on async flash streaming and `srv_mem_guard`.
+- **NPU prefill coverage:** Hexagon v81 HMX/HVX accelerates prompt prefill by default for Qwen4 (`267–278 tok/s` at 1K, `224–235` at 4K), Gemma 4 E4B (`370 tok/s` at `PP512`), Gemma 4 12B (`103 tok/s` at `PP512`), and Dory 2.0 (`130 tok/s` at `PP512`). Inkling 2 Mini stays on CPU prefill (`19.5 tok/s`) because 72% of prefill is `embd=2304` MoE experts (`GQ3`/`IQ4_NL` unsupported on NPU).
+- **NPU vs CPU rounding:** NPU FP16 HMX and CPU FP32/int8 paths round differently, so wording on near-ties can differ even when KL is `4e-6..1.4e-2` (well below the `0.02` gate). Each path repeats deterministically.
+- **Decode remains CPU-primary:** Per-token decode uses hand-tuned ARMv9 NEON/SDOT/SMMLA/SME kernels with MTP / prompt-lookup speculation; Adreno OpenCL (`--gpu`) and legacy per-row FastRPC (`--npu`) remain opt-in and slower than CPU on sustained runs.
+- **Hexagon toolchain:** Termux clang compiles for `hexagonv79` + HMX via `llvm-mc` and is accepted by the v81 loader (`tools/htp/build_npu_mm.sh`). Without `libhmxgdn_skel.so`, all models fall back cleanly to the CPU.
+- **Determinism with cache-aware routing:** `FOLD8_ROUTE_DET=1` (default) uses a per-layer logical LRU cache so `FOLD8_ROUTE_SWAP=1.0` now repeats bit-identically across runs and matches speculative == plain. Use `FOLD8_ROUTE_SWAP=-1` for exact unswapped routing.
 
 ---
+
+## Historical notes & validation records (2026-12-22 – 2026-12-23)
 
 ### IQ2 SMMLA sign-mask lookup (2026-12-22)
 

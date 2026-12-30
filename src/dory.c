@@ -226,7 +226,15 @@ static void visit(dory *m, int p, slot_t *S, float *x, int K, int k, int pos, in
         uint64_t on = 0; for (size_t i = 0; i < (size_t)T * F; i++) { float v = f[i] > 0 ? f[i] : 0; on += v > 0; f[i] = v * v; }
         m->relu_on += on; m->relu_n += (uint64_t)T * (uint64_t)F;
         t1 = now(); m->t[P_ACT] += t1 - t2;
-        if (L->fc.w) { uint64_t used = 0; cols_mul(&m->rt_, &L->fc, f, y, T, &used); } else { act b = quantize(m, f, NULL, T, F); tk = mk(m, &L->fd, &b, y); run_tasks(m, &tk, 1); }
+        if (L->fc.w) {
+            if (rt_npu_ok(&m->rt_, L->fc.type, L->fc.n_in, L->fc.n_out, T, L->fc.file_off) &&
+                npu_mm_run_fd(m->pool, L->fc.type, m->fd_g, L->fc.file_off, L->fc.n_in, L->fc.n_out, f, L->fc.n_in, T, y, L->fc.n_out)) {
+                /* done on NPU */
+            } else {
+                if (!npu_mm_ready()) m->npu_on = 0;
+                uint64_t used = 0; cols_mul(&m->rt_, &L->fc, f, y, T, &used);
+            }
+        } else { act b = quantize(m, f, NULL, T, F); tk = mk(m, &L->fd, &b, y); run_tasks(m, &tk, 1); }
         m->t[P_DOWN] += now() - t1;
     }
     for (int t = 0; t < T; t++) { float *v = x + (size_t)t * E; const float *w = y + (size_t)t * E; if (gate) for (int i = 0; i < E; i++) v[i] += w[i] * gate[i]; else for (int i = 0; i < E; i++) v[i] += w[i]; }
@@ -307,6 +315,13 @@ dory *dory_load(const char *path, int n_ctx, int threads, int batch, int loops, 
     gguf_kv *mx = gguf_find_kv(g, "dory2.loop_input_mixing"); m->mixing = !mx || gguf_u64(g, "dory2.loop_input_mixing", 1) != 0;
     m->eos = (int)gguf_u64(g, "tokenizer.ggml.eos_token_id", 11); if (tok_load(&m->tok, g)) return NULL;
     m->nth = threads; m->n_ctx = n_ctx; m->batch = batch > n_ctx ? n_ctx : batch; m->pool = pool_create(threads); m->fd_g = open(path, O_RDONLY | O_CLOEXEC); exact_mode = getenv("DORY_EXACT") != NULL; m->pk = envi("FOLD8_PACK8", 1) && !exact_mode ? 2 : 0;
+    if (!exact_mode && envi("FOLD8_NPU_MM", 1) && envi("FOLD8_DORY_NPU", 1)) {
+        if (npu_mm_init_staged() == 0) {
+            m->npu_on = 1;
+            m->npu_mint = envi("FOLD8_NPU_MM_MINT", 16);
+            if (m->batch == 256 && n_ctx >= 512) m->batch = 512;
+        }
+    }
     for (int p = 0; p < m->n_phys; p++) {
         layer *L = &m->L[p]; L->kind = m->pat[p]; L->norm = vecf(m, p, "attn_norm.weight", 1);
         if (p >= m->nin) { static const char *cn[4] = { "loop_gamma", "loop_beta", "loop_gate", "loop_adapter_gate" }; for (int c = 0; c < 4; c++) pair(m, p, cn[c], L->cw[c]); L->down = matf(m, p, "loop_adapter_down.weight", 0); L->up = matf(m, p, "loop_adapter_up.weight", 0); }
