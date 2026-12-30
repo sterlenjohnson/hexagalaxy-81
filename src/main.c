@@ -1689,7 +1689,14 @@ int main(int argc, char **argv) {
         free(prompt_buf);
         return rc;
     }
-    if (gemma_is_model(o.model)) return run_gemma(&o);
+    if (gemma_is_model(o.model)) {
+        const char *mm = getenv("FOLD8_NPU_MM"), *gn = getenv("FOLD8_GEMMA_NPU");
+        if (!(mm && !strcmp(mm, "0")) && !(gn && !strcmp(gn, "0")))
+            npu_prepare_env(argc, argv);
+        int rc = run_gemma(&o);
+        free(prompt_buf);
+        return rc;
+    }
     if (ink2_is_model(o.model)) {
         int rc = run_ink2(&o);
         free(prompt_buf);

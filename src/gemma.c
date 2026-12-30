@@ -386,6 +386,11 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
     if (tok_load(&m->tok, g)) return NULL;
     { const char *ct = gguf_str(g, "tokenizer.chat_template", ""), *q = strstr(ct, "add_generation_prompt -%}"); m->thought = q && strstr(q, "thought\\n<channel|>") != NULL; }
     m->nth = threads; m->n_ctx = n_ctx; m->batch = batch > n_ctx ? n_ctx : batch; m->pool = pool_create(threads); m->fd_g = open(path, O_RDONLY | O_CLOEXEC); m->pk = 2;
+    if (envi("FOLD8_NPU_MM", 1) && envi("FOLD8_GEMMA_NPU", 1) && npu_mm_init_staged() == 0) {
+        m->npu_on = 1;
+        m->npu_mint = envi("FOLD8_NPU_MM_MINT", 16);
+        if (m->batch == 256 && n_ctx >= 512) m->batch = 512;
+    }
     int FF = 0, HD = 0; double kv = 0;
     /* what fits: free memory less a reserve for Android, buffers and the conversation; the rest is read from flash in every pass */
     {
@@ -419,7 +424,7 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
     }
     m->hs = malloc(sizeof(float) * GEMMA_BACK * (size_t)m->E); m->hk = calloc((size_t)m->E, 4);
     if (draft && *draft && !gguf_open(&m->a.g, draft)) {
-        gguf_file *d = &m->a.g; rt r = m->rt_; r.g = *d; r.fd_g = open(draft, O_RDONLY | O_CLOEXEC); m->a.nl = (int)gguf_u64(d, "gemma4-assistant.block_count", 0); m->a.E = (int)gguf_u64(d, "gemma4-assistant.embedding_length", 0);
+        gguf_file *d = &m->a.g; rt r = m->rt_; r.g = *d; r.fd_g = open(draft, O_RDONLY | O_CLOEXEC); r.npu_on = 0; m->a.nl = (int)gguf_u64(d, "gemma4-assistant.block_count", 0); m->a.E = (int)gguf_u64(d, "gemma4-assistant.embedding_length", 0);
         if (m->a.nl < 1 || m->a.nl > 8 || (int)gguf_u64(d, "gemma4-assistant.embedding_length_out", 0) != m->E) fprintf(stderr, "gemma: draft model does not fit, not used\n");
         else {
             for (int l = 0; l < m->a.nl; l++) { load_layer(&r, d, "gemma4-assistant", l, &m->a.L[l], 0, 0, 0); int s = m->nown - 1; while (s > 0 && m->L[s].swa != m->a.L[l].swa) s--; m->a.L[l].src = s; }

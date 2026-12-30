@@ -24,6 +24,9 @@ int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
  * and M >= 1 (M-striped), with custom input/output row strides lda/ldc. 1 = done, 0 = CPU fallback */
 int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K, int M,
                   const float *A, int lda, int T, float *C, int ldc);
+/* Same, when raw GGUF weight rows are already in host RAM (e.g. flash-streamed buffers) */
+int npu_mm_run_mem(pool_t *pool, uint32_t type, const uint8_t *raw_w, int K, int M,
+                   const float *A, int lda, int T, float *C, int ldc);
 
 /* Experts of one layer: down [pos + i][2048] = down(SiLU(gate(x)) * up(x)) for x = row tok[pos + i], i < g.
  * *staged = 0 on the layer's first call: x [T][2048] is converted once. 1 = done, 0 = use the CPU */

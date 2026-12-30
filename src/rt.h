@@ -217,9 +217,12 @@ static __attribute__((unused)) void rt_run_tasks(rt *m, const task *tk, int n) {
     for (int i = 0; i < n; i++) {
         const task *k = &tk[i];
         if (k->x_raw && k->y_base && rt_npu_ok(m, k->type, k->n_in, k->n_out, k->nt, k->file_off)) {
-            if (npu_mm_run_fd(m->pool, k->type, m->fd_g, k->file_off, k->n_in, k->n_out,
-                              k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc))
-                continue;
+            const int ok = (k->raw && k->w)
+                ? npu_mm_run_mem(m->pool, k->type, k->w, k->n_in, k->n_out,
+                                 k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc)
+                : npu_mm_run_fd(m->pool, k->type, m->fd_g, k->file_off, k->n_in, k->n_out,
+                                k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc);
+            if (ok) continue;
             if (!npu_mm_ready()) m->npu_on = 0;
             /* Rebuild CPU fallback task if quantization was deferred */
             if (k->mat_src && !k->p8i8 && !k->p8 && !k->fn) {
@@ -320,7 +323,7 @@ static __attribute__((unused)) act rt_quantize(rt *m, const float *x, const floa
 }
 /* y [T][n_out] = W x for a quantized activation set */
 static __attribute__((unused)) task rt_mk(rt *m, const mat *w, const act *c, float *y) {
-    int T = c->T; task k = { NULL, NULL, w->w, w->rb, w->n_in, w->n_out, T, NULL, NULL, NULL, NULL, rt_sget(m, sizeof(float *) * (size_t)T), 0, NULL, NULL, NULL, {0}, 0, c->ap, c->sa, y, (size_t)w->n_out, c->x, w->file_off, w };
+    int T = c->T; task k = { NULL, NULL, w->w, w->rb, w->n_in, w->n_out, T, NULL, NULL, NULL, NULL, rt_sget(m, sizeof(float *) * (size_t)T), 0, NULL, NULL, NULL, {0}, w->raw, c->ap, c->sa, y, (size_t)w->n_out, c->x, w->file_off, w };
     for (int t = 0; t < T; t++) k.ys[t] = y + (size_t)t * w->n_out;
     k.type = w->type;
     if (rt_npu_ok(m, w->type, w->n_in, w->n_out, T, w->file_off) && c->x) return k;

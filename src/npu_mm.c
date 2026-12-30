@@ -245,7 +245,7 @@ int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
 }
 
 typedef struct {
-    int fd; off_t base_off; uint8_t *dst;
+    int fd; off_t base_off; const uint8_t *src_mem; uint8_t *dst;
     size_t rb_full, rb_tile, k_byte_off;
     int dm, cont;
     atomic_int err;
@@ -269,11 +269,21 @@ static void sw_worker(void *arg, int tid, int nt, int n) {
     if (j->cont) {
         const size_t len = (size_t)(r1 - r0) * j->rb_full;
         uint8_t *dst = j->dst + (size_t)r0 * j->rb_full;
-        if (pread_all(j->fd, dst, len, j->base_off + (off_t)((size_t)r0 * j->rb_full))) {
+        if (j->src_mem) {
+            memcpy(dst, j->src_mem + (size_t)r0 * j->rb_full, len);
+        } else if (pread_all(j->fd, dst, len, j->base_off + (off_t)((size_t)r0 * j->rb_full))) {
             atomic_store_explicit(&j->err, 1, memory_order_relaxed);
             return;
         }
         npu_gdn_cache_flush(dst, len);
+        return;
+    }
+    if (j->src_mem) {
+        for (int r = r0; r < r1; r++) {
+            uint8_t *dst0 = j->dst + (size_t)r * j->rb_tile;
+            memcpy(dst0, j->src_mem + (size_t)r * j->rb_full + j->k_byte_off, j->rb_tile);
+        }
+        npu_gdn_cache_flush(j->dst + (size_t)r0 * j->rb_tile, (size_t)(r1 - r0) * j->rb_tile);
         return;
     }
     const int CH = 64;
@@ -308,9 +318,9 @@ static int mem_avail_low(void) {
     return low;
 }
 
-int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K, int M,
-                  const float *A, int lda, int T, float *C, int ldc) {
-    if (!up || !stage_va || !npu_gdn_ready() || fd < 0 || file_off < 0 ||
+static int npu_mm_run_staged(pool_t *pool, uint32_t type, int fd, long long file_off, const uint8_t *raw_w,
+                             int K, int M, const float *A, int lda, int T, float *C, int ldc) {
+    if (!up || !stage_va || !npu_gdn_ready() || (!raw_w && (fd < 0 || file_off < 0)) ||
         (type != Q4_T_Q4_0 && type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) ||
         K < 256 || (K & 255) || M < 1 || T < 1) return 0;
     const size_t rb_full = q4_row_bytes(type, (uint64_t)K);
@@ -318,7 +328,7 @@ int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K
     int k_tile = ((K / nk) + 255) & ~255;
     if (k_tile > 8192) k_tile = 8192;
     if (k_tile < 256) k_tile = 256;
-    const int drop_pc = mem_avail_low();
+    const int drop_pc = !raw_w && mem_avail_low();
     for (int k0 = 0; k0 < K; k0 += k_tile) {
         const int dk = K - k0 < k_tile ? K - k0 : k_tile;
         const size_t rb_tile = q4_row_bytes(type, (uint64_t)dk);
@@ -332,6 +342,7 @@ int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K
             double ts0 = now();
             sw_job sj = {
                 .fd = fd, .base_off = (off_t)file_off + (off_t)((size_t)m0 * rb_full),
+                .src_mem = raw_w ? raw_w + (size_t)m0 * rb_full : NULL,
                 .dst = stage_va, .rb_full = rb_full, .rb_tile = rb_tile,
                 .k_byte_off = k_boff, .dm = dm, .cont = (dk == K), .err = 0
             };
@@ -347,6 +358,16 @@ int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K
         }
     }
     return 1;
+}
+
+int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K, int M,
+                  const float *A, int lda, int T, float *C, int ldc) {
+    return npu_mm_run_staged(pool, type, fd, file_off, NULL, K, M, A, lda, T, C, ldc);
+}
+
+int npu_mm_run_mem(pool_t *pool, uint32_t type, const uint8_t *raw_w, int K, int M,
+                   const float *A, int lda, int T, float *C, int ldc) {
+    return npu_mm_run_staged(pool, type, -1, -1, raw_w, K, M, A, lda, T, C, ldc);
 }
 
 /* ---- experts ---- */
