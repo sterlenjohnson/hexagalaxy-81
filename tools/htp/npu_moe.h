@@ -132,6 +132,7 @@ static void me_store(unsigned c) {      /* down unit: 4 x 32 columns -> [64 colu
 
 #define ME_CLAIM(ctr, v) atomic_compare_exchange_strong(&E.ctr, &(v), (v) + 1)
 static void me_work(int tid) {
+    if (tid >= g_mm_nthreads) return;
     if (tid == 0) { me_hmx(); return; }
     mm_thr *T = &g_mm_thr[tid];
     int cur = -1, next = -1, cb = 0, nb = 0;

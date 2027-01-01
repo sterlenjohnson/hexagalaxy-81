@@ -15,6 +15,11 @@ void pool_destroy(pool_t *p);
 int pool_size(pool_t *p);           /* currently active participants (1..max_nt) */
 int pool_max_size(pool_t *p);       /* allocated capacity (nthreads passed to pool_create) */
 void pool_set_active(pool_t *p, int active_nt); /* park/unpark workers cleanly between dispatches */
+/* Set active thread count and per-participant CPU affinity map:
+ * cpus[0..active_nt-2] assign worker tids 0..active_nt-2, and
+ * cpus[active_nt-1] assigns the calling thread. Pass cpus == NULL to clear
+ * managed affinity and restore the mask saved at pool_create(). */
+void pool_set_affinity(pool_t *p, int active_nt, const int *cpus);
 void pool_set_pace(pool_t *p, void (*fn)(void *ctx, int force), void *ctx); /* optional post-dispatch pacer */
 void pool_run(pool_t *p, pool_fn fn, void *arg, int n);
 /* Regime diagnostics: per-participant last observed CPU + migration count

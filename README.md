@@ -1,6 +1,6 @@
 # fold8-engine
 
-A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra (Snapdragon 8 Elite Gen 5 / SM8850, ARMv9 SME, Hexagon v81 CDSP/HMX/HVX) running in Termux without root.
+A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra (Snapdragon 8 Elite Gen 5 / SM8850, ARMv9 SME, Hexagon v81 CDSP/HMX/HVX, Adreno 840 OpenCL 3.0) running in Termux without root.
 The repository is `hexagalaxy-81`; the engine and its binary are called `fold8`.
 
 ## Why this exists
@@ -9,26 +9,28 @@ I saw an X post about an engine that Gemini Neon made on the Fold 8. I wanted to
 something similar from scratch for the Galaxy Z Fold 8 Ultra and explore local inference without
 root.
 
-## Current state (2026-12-29)
+## Current state (2027-01-01)
 
-This section reflects `main` after Phases 0–5. Detailed design notes, benchmarks, and the historical optimization logs are linked under [Documentation](#documentation).
+This section reflects `main` after Phases 0–5 plus the Adreno 840 GPU backend, Hexagon v81 NPU pipeline overlap, per-core-type CPU budgeting, and CPU decode/GDP optimizations. Detailed design notes, benchmarks, and the historical optimization logs are linked under [Documentation](#documentation).
 
 ### Supported models & measured speed (Galaxy Z Fold 8 Ultra)
 
-| Model | On disk | Reading (NPU prefill, tok/s) | Writing, tok/s | Pictures | Sound |
+| Model | On disk | Reading (NPU / NPU+GPU prefill, tok/s) | Writing, tok/s | Pictures | Sound |
 |---|---|---|---|---|---|
-| Qwen4-35B-A3B (`UD-IQ1_S`, UD 3.5 ready) | 21.3 GB | **267–278** (1K) / **224–235** (4K) | 20–25 (cool, 64 tok), ~10 over 1,500 tok | yes | as text |
-| Gemma 4 E4B QAT (`Q4_0`) | 4.0 GB | **370.1** (`PP512`, 4.8× CPU) / **87.3** (`PP128`) | 16.4 plain / 29.1 code spec / 19.0 prose spec | yes | yes, plus labels |
+| Qwen4-35B-A3B (`UD-IQ1_S`, UD 3.5 ready) | 21.3 GB | **225–278** cool (1K–4K) / **169** warm (`1.2K`) | 20–25 cool (64 tok), 11–12 warm MTP (`78–88%` accept) | yes | as text |
+| Gemma 4 E4B QAT (`UD-Q4_K_XL`) | 4.2 GB | **511–569** (`1.3K`, `--gpu --gpu-mode attn`, 3-proc overlap) / **497** (NPU+CPU) | **22.5** plain / **26.4–27.2** MTP (cool), **20.4–21.6** warm | yes | yes, plus labels |
 | Gemma 4 12B QAT (`Q4_0`, flash) | 6.3 GB | **102.8** (`PP512`, 6.3× CPU, 0 ms flash wait) | ~4.0 (flash-streamed) | yes | yes, plus labels |
-| Dory 2.0 4B (`Q4_K_M`, 2 loops) | 2.6 GB | **129.6** (`PP512`, 4.1× CPU) / **108.1** (`1.2K`) | 14–19 cool, 12–13 warm | no | as text |
-| Inkling 2 Mini (`IQ2_S` / `GQ3`) | 8.4 GB | 19.5 (CPU; 72% MoE experts) | 6.0–7.0 with DSpark (warm) | yes | as text |
+| Dory 2.0 4B (`Q4_K_M`, 2 loops) | 2.6 GB | **231–244** cool (`1.2K`, Chunked WY-GDP) / **150–182** warm (`--npu-cache-mb`) | **15–18.5** cool / **11.4–11.7** warm | no | as text |
+| Inkling 2 Mini (`IQ2_S` / `GQ3`) | 8.4 GB | 19.5 (CPU; 72% MoE experts) | 6.0–7.0 with DSpark (warm; 3.9–5.9 short-prompt) | yes | as text |
 
 ### Highlights
 
-- **Hexagon v81 NPU prefill (`MM_VERSION` 6):** On by default for Qwen4, Gemma 4 E4B & flash-streamed 12B, and Dory 2.0. Unpacks GGUF weights directly on HVX and multiplies on HMX FP16 with zero weight duplication in RAM (unified 36 MB staged dma-buf for dense models; clean CPU fallback if the DSP library is absent).
+- **Hexagon v81 NPU prefill (`MM_VERSION` 6) + 3-processor overlap:** On by default for Qwen4, Gemma 4 E4B & flash-streamed 12B, and Dory 2.0. Unpacks GGUF weights directly on HVX and multiplies on HMX FP16 using double-buffered 36 MB dma-buf staging with overlapped CPU staging (`--npu-stage-overlap`), optional fill-once dma-buf weight caching (`--npu-cache-mb`, auto-enabled on multi-loop Dory when RAM is plentiful), and CLI controls (`--npu-mm`, `--npu-mint`, `--npu-threads`, `--npu-vote`). With `--gpu --gpu-mode attn`, Oryon CPU pre-stages the next NPU matrix (`npu_mm_prestage`) while Adreno 840 executes FlashAttention-2.
+- **Adreno 840 GPU backend (`--gpu`, OpenCL 3.0):** Auto-bootstraps the Adreno OpenCL ICD (`gpu_prepare_env()` — no manual `OCL_ICD_VENDORS` wrapper required), uses Qualcomm perf hints (`--gpu-perf high|normal|low`) and zero-copy I/O-coherent `/dev/dma_heap/system` buffers (`~62 GB/s`). Includes dual-tile 16-lane FlashAttention-2 prefill (`307–341 GFLOPS`), coalesced `BT=16` quantized dense GEMM (`--npu-mm 0`, `~233 GFLOPS`), opt-in register-resident FP32 Dory GDP (`FOLD8_GPU_GDP=1`), optional `lm_head` offload (`--gpu-mode head`), and modernized subgroup-butterfly Qwen4 GPU experts (`FOLD8_GPU_EXPERTS=1`).
+- **CPU decode & recurrence optimizations:** Fused `T=1` parallel `gate+up+GeLU+quantize` in L1 stack tiles for Gemma 4 (**+34% plain decode**, `16.8 → 22.5 tok/s`, **26.4–27.2 tok/s** with MTP), NEON `rmsnorm()` + fused residual-norm passes, CPU Chunked WY-form Gated DeltaProduct (`C=8, L=24` 4×4 NEON) + parallel `visit()` element-wise loops in Dory 2.0, and tuned `pack8` work-chunking.
 - **Unsloth Dynamic 3.5 & quant coverage:** CPU NEON/SMMLA/SME and Hexagon v81 HVX/HMX kernels for `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` (plus CPU `IQ4_XS` / `GQ3` / `BF16`). Covers UD 3.5 `UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-IQ2_XS`, and `UD-Q2_K_XL`.
 - **Multi-model HTTP server (`--serve`):** Serves all four model families behind OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), and Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`) endpoints. Includes multi-checkpoints (`FOLD8_CKPTS`), owner-only persistent disk resume (`--cache-dir`), guaranteed JSON schema decoding (`response_format` / `format` / `output_config.format`), and a low-memory guard (`FOLD8_MEM_GUARD_MB`).
-- **Continuous fractional CPU budgeting & dynamic heat mitigation:** Any `.01`-precision CPU budget (`-t 0.01..max`, e.g. `-t 4.25`), separate `--prefill-t` / `--decode-t` splits, Docker-style duty caps (`--cpu-limit 50%`), and `--cpu-dyn=balanced|cool` continuous Android ADPF `thermal_headroom()` + context-length scaling.
+- **Per-core-type fractional CPU budgeting & dynamic heat mitigation:** Any `.01`-precision CPU budget (`-t 0.01..max`, e.g. `-t 4.25`), separate Performance (`--pt 0.01..6`) and Prime (`--pr`/`--prt 0.01..2`) core budgets switchable between prefill and decode (`--prefill-pt/pr`, `--decode-pt/pr`), Docker-style duty caps (`--cpu-limit 50%`, `--pt-limit`, `--pr-limit`), `--tune auto` (SM8850 `4P+2Pr` preset), and `--cpu-dyn=balanced|cool` continuous Android ADPF `thermal_headroom()` + context-length scaling.
 - **Speculative decoding & deterministic routing:** MTP speculative decoding on Qwen4 and Gemma 4, zero-compute prompt-lookup drafting (`FOLD8_PROMPT_DRAFT=1`) across all four models, ADPF thermal draft pacing (`FOLD8_THERMAL_PACE=1`), and bit-repeatable cache-aware MoE routing (`FOLD8_ROUTE_DET=1`).
 
 ## Build and run
@@ -39,9 +41,9 @@ If you have another Galaxy Z Fold 8 Ultra or another ARM64 Android phone, please
 
 ```sh
 make
-./fold8 -m MODEL.gguf --chat                     # /image FILE, /audio FILE, /reset, /exit
-./fold8 -m MODEL.gguf -p "..." --image a.jpg --audio b.mp3
-./fold8 -m MODEL.gguf --prefill-t 6 --decode-t 4.25 -p "..."   # full prefill, cooler decode
+./fold8 -m MODEL.gguf --chat                                   # /image FILE, /audio FILE, /reset, /exit
+./fold8 -m MODEL.gguf --gpu --gpu-mode attn -p "..."           # NPU dense + Adreno FlashAttention-2 prefill
+./fold8 -m MODEL.gguf --prefill-pt 4 --prefill-pr 2 --decode-pt 3 --decode-pr 1.5 -p "..."
 ./fold8 -m MODEL.gguf -t 6 --cpu-dyn=balanced -p "..."         # continuous ADPF heat mitigation
 ./fold8 -m MODEL.gguf --serve --cache-dir ~/.cache/fold8       # OpenAI / Anthropic / Ollama server
 ```
@@ -55,8 +57,9 @@ Fractional thread budgets (`-t 4.25`) run `ceil(t)` active threads with barrier-
 | Mode | Example | Behavior |
 |---|---|---|
 | Fractional threads | `-t 4.25` | `0.01..max` continuous CPU target using `ceil(t)` active workers |
-| Phase split | `--prefill-t 6 --decode-t 4.25` | Full speed on prompt prefill, lower heat during decode |
-| Docker-style duty cap | `-t 6 --cpu-limit 50%` | Full-width bursts paced over `--cpu-period` (default 25 ms) |
+| Per-core-type tiers | `--pt 4 --pr 2` | Performance (`0.01..6`) and Prime (`0.01..2`) fractional budgets; `0` disables a tier |
+| Phase split | `--prefill-pt 6 --decode-pt 3.5 --decode-pr 1.5` | Switches thread count & core affinity live between prompt prefill and decode |
+| Docker-style duty cap | `-t 6 --cpu-limit 50%` / `--pt-limit 50%` | Full-width or per-tier bursts paced over `--cpu-period` (default 25 ms) |
 | Dynamic thermal + ctx | `-t 6 --cpu-dyn=balanced` | Continuously adjusts fractional CPUs (`.01` steps) from ADPF headroom & context length |
 | Cool target | `-t 6 --cpu-dyn=cool --thermal-target 0.82` | Actively scales down toward `--cpu-dyn-min` to cool the SoC and lift CPU frequency caps |
 
@@ -76,17 +79,24 @@ Fractional thread budgets (`-t 4.25`) run `ceil(t)` active threads with barrier-
 
 `make` builds only the Android executable. DSP libraries are built separately and require the Hexagon SDK (default `$HOME/hexsdk/6.7.0.0`, or set `HEXAGON_SDK_ROOT`).
 
-- **NPU prompt reading (default on):** accelerates **Qwen4** (267–278 tok/s at 1K, 224–235 at 4K), **Gemma 4 E4B** (370.1 tok/s at 512), **Gemma 4 12B** (102.8 tok/s at 512, flash-streamed), and **Dory 2.0** (129.6 tok/s at 512). Set `FOLD8_NPU_MM=0` (or per-model `FOLD8_NPU_GDN=0`, `FOLD8_DORY_NPU=0`, `FOLD8_GEMMA_NPU=0`) to stay on CPU.
+- **NPU prompt reading (default on):** accelerates **Qwen4** (225–278 tok/s cool, 169 warm), **Gemma 4 E4B** (497 tok/s NPU+CPU, up to 569 tok/s with `--gpu --gpu-mode attn`), **Gemma 4 12B** (102.8 tok/s at 512, flash-streamed), and **Dory 2.0** (231–244 tok/s cool, 150–182 warm with `--npu-cache-mb`). Use `--npu-mm 0` (or per-model `FOLD8_NPU_GDN=0`, `FOLD8_DORY_NPU=0`, `FOLD8_GEMMA_NPU=0`) to stay on CPU, and `--npu-threads`, `--npu-vote`, `--npu-cache-mb`, `--npu-stage-threads`, `--npu-stage-overlap` to tune DSP execution.
   Run `INSTALL=1 sh tools/htp/build_npu_mm.sh MODEL.gguf` to build, verify, and install `libhmxgdn_skel.so` (`MM_VERSION` 6; requires an HMX-capable `llvm-mc` and `~/refs/hexagon-qwen4`). Without the library, `fold8` falls back cleanly to CPU.
 - **`--npu`:** offloads routed-expert `IQ1_S` decode matvecs via `tools/htp/out/fastrpc_lib` (built by `tools/htp/run_fastrpc_test.sh`).
-- **`--gpu`:** uses the Adreno GPU through OpenCL. Run `tools/gpu/run_opencl_test.sh` once to populate `tools/gpu/out/icd`, then run with `OCL_ICD_VENDORS=$PWD/tools/gpu/out/icd LD_LIBRARY_PATH=$PWD/tools/gpu/out/icd`.
+- **`--gpu`:** uses the Adreno 840 GPU through OpenCL 3.0. Run `tools/gpu/run_opencl_test.sh` once to populate `tools/gpu/out/icd`; afterwards `fold8 --gpu` (and `FOLD8_GPU_EXPERTS=1`) auto-bootstraps `OCL_ICD_VENDORS` and `LD_LIBRARY_PATH` automatically. Use `--gpu-mode attn` alongside NPU prefill for 3-processor overlap, `--gpu-mode all --npu-mm 0` for GPU dense GEMM, or `--gpu-mode head` for GPU `lm_head`.
 
 ## Testing
 
 ```sh
-make test                      # 32 unit tests (no model file, GPU, or NPU required)
+make test                      # 40 unit + CLI validation tests (no model file, GPU, or NPU required)
 sh tools/regress.sh            # 10-case end-to-end regression suite across all 4 models (CPU & NPU)
 python3 tools/test_server.py   # OpenAI, Anthropic, and Ollama HTTP API + persistence + JSON schema tests
+```
+
+For Adreno OpenCL kernel accuracy & microbenchmarks (GEMV, batched GEMM, FlashAttention-2, Dory GDP):
+
+```sh
+cc -O3 -march=armv8.2-a+dotprod+fp16+i8mm -Isrc tools/gpu/test_gpu_kernels.c src/gpu.c src/quant.c -lm -ldl -lpthread -o tools/out/test_gpu_kernels
+./tools/out/test_gpu_kernels
 ```
 
 See [docs/testing.md](docs/testing.md) for quality gates (`tools/quality.sh`, `tools/ask.py`) and paired thermal A/B benchmarking (`tools/ab.sh`).
@@ -94,8 +104,8 @@ See [docs/testing.md](docs/testing.md) for quality gates (`tools/quality.sh`, `t
 ## Source layout
 
 - **Models:** `src/qwen4.c`, `src/gemma.c`, `src/ink2.c`, `src/dory.c`
-- **Math, quant & NPU prefill:** `src/quant.c`, `src/quant_more.h`, `src/quant_iq3.h`, `src/sme.c`, `src/rt.h`, `src/pack8.h`, `src/xpack.h`, `src/cols.h`, `src/npu_mm.c`, `src/npu_gdn.c`, `tools/htp/npu_mm.h`, `tools/htp/npu_moe.h`, `tools/htp/npu_hc.h`
-- **Runtime, CPU governor & speculation:** `src/pool.c`, `src/cpu_limit.h`, `src/cpu_gov.h`, `src/thermal.h`, `src/route_cache.h`, `src/prompt_draft.h`, `src/expert_cache.c`, `src/async_io.c`
+- **Math, quant, GPU & NPU prefill:** `src/quant.c`, `src/quant_more.h`, `src/quant_iq3.h`, `src/sme.c`, `src/rt.h`, `src/pack8.h`, `src/xpack.h`, `src/cols.h`, `src/gpu.c`, `src/gx.c`, `src/npu_mm.c`, `src/npu_gdn.c`, `tools/htp/npu_mm.h`, `tools/htp/npu_moe.h`, `tools/htp/npu_hc.h`
+- **Runtime, CPU tiers, governor & speculation:** `src/pool.c`, `src/cpu_topo.h`, `src/cpu_limit.h`, `src/cpu_gov.h`, `src/thermal.h`, `src/route_cache.h`, `src/prompt_draft.h`, `src/expert_cache.c`, `src/async_io.c`
 - **HTTP server, persistence & schema:** `src/engine.c`, `src/server.c`, `src/session.c`, `src/session_disk.h`, `src/chat.c`, `src/json.c`, `src/jrule.c`
 - **Vision & audio:** `src/enc.h`, `src/vision.c`, `src/audio.c`, `src/gemma_enc.c`, `src/media.c`
 

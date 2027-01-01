@@ -9,7 +9,14 @@ Single reference table of active environment switches and runtime controls acros
 | `-t <f>` | `FOLD8_THREADS` | `min(CPUs, 6)` | Integer or continuous fractional CPUs (`0.01..max`, e.g. `4.25` = 425% CPU) |
 | `--prefill-t <f>` | `FOLD8_PREFILL_T` | same as `-t` | Separate CPU budget during prompt prefill |
 | `--decode-t <f>` | `FOLD8_DECODE_T` | same as `-t` | Separate CPU budget during token generation |
+| `--pt <f>`, `--pr` / `--prt <f>` | `FOLD8_PT`, `FOLD8_PR` / `FOLD8_PRT` | auto | Per-core-type fractional threads: Performance (`pt`, `0` or `0.01..6` on SM8850 `cpu0-5`) and Prime (`pr`/`prt`, `0` or `0.01..2` on SM8850 `cpu6-7`); `0` disables a tier and pins active workers (caller gets fastest tier) |
+| `--prefill-pt/pr/prt <f>` | `FOLD8_PREFILL_PT/PR/PRT` | inherit `--pt/pr` | Separate Performance / Prime core budgets during prompt prefill (switches thread count & core affinity live on phase change) |
+| `--decode-pt/pr/prt <f>` | `FOLD8_DECODE_PT/PR/PRT` | inherit `--pt/pr` | Separate Performance / Prime core budgets during token decode |
 | `--cpu-limit <v>` | `FOLD8_CPU_LIMIT` | off | Docker-style duty cap (`50%` of the phase budget, after `--cpu-dyn-max` in dynamic modes, or `3.0` CPUs); binding caps use full-width bursts in fractional/HYBRID mode |
+| `--prefill-cpu-limit <v>`, `--decode-cpu-limit <v>` | `FOLD8_PREFILL_CPU_LIMIT`, `FOLD8_DECODE_CPU_LIMIT` | inherit `--cpu-limit` | Separate Docker-style CPU caps for prefill vs decode |
+| `--pt-limit <v>`, `--pr-limit` / `--prt-limit <v>` | `FOLD8_PT_LIMIT`, `FOLD8_PR_LIMIT` / `FOLD8_PRT_LIMIT` | off | Per-core-type Docker-style CPU caps (e.g. `--pt 6 --pt-limit 50% --pr 2`) |
+| `--cpu-topo <spec>` | `FOLD8_CPU_TOPO` | auto-detect | Override sysfs core-tier classification (e.g. `p:0-5;pr:6,7`) |
+| `--tune <auto\|off>` | `FOLD8_TUNE` | `off` | Hardware-tuned core-tier preset (SM8850: `4P+2Pr` when `-t`/`--pt`/`--pr` are unset) |
 | `--cpu-period <ms>` | `FOLD8_CPU_PERIOD` | `25` | Barrier-aligned pacing window in ms |
 | `--cpu-dyn[=<m>]` | `FOLD8_CPU_DYN` | off | Continuous `.01`-precision dynamic thermal + context governor (`balanced` or `cool`) |
 | `--cpu-dyn-style <s>` | `FOLD8_CPU_DYN_STYLE` | `fractional` | `fractional` (`ceil(t)` active threads), `threads` (int only), or `duty` (full-width burst) |
@@ -20,17 +27,39 @@ Single reference table of active environment switches and runtime controls acros
 
 ## Hexagon v81 NPU Prefill
 
-| Env Var | Default | Meaning |
-|---|---|---|
-| `FOLD8_NPU_MM` | `1` | Enable Hexagon v81 HMX dense matmul prefill across Qwen4, Dory 2.0, and Gemma 4 |
-| `FOLD8_NPU_MM_MINT` | `16` | Minimum batch tokens `T` before offloading dense matrices to the NPU |
-| `FOLD8_NPU_GDN` | `1` | Qwen4 GDN recurrence + NPU prefill (`0` forces full CPU path) |
-| `FOLD8_NPU_MOE` | `1` | Qwen4 fused MoE experts on NPU during prefill |
-| `FOLD8_NPU_HC` | `1` | Qwen4 hyper-connections on NPU during prefill |
-| `FOLD8_DORY_NPU` | `1` | Dory 2.0 staged NPU prefill (`0` forces CPU SME/NEON prefill) |
-| `FOLD8_GEMMA_NPU` | `1` | Gemma 4 E4B & 12B staged NPU prefill (`0` forces CPU SME/NEON prefill) |
-| `FOLD8_NPU_CHECK` | `0` | Qwen4: repeat NPU expert/HC steps on CPU and report relative L2 error |
-| `FOLD8_NPU_FAIL_AT` | `0` | Fault injection: fail GDN job `n` to verify clean CPU fallback |
+| Flag | Env Var | Default | Meaning |
+|---|---|---|---|
+| `--npu-mm <0\|1>` | `FOLD8_NPU_MM` | `1` | Enable Hexagon v81 HMX dense matmul prefill across Qwen4, Dory 2.0, and Gemma 4 |
+| `--npu-mint <n>` | `FOLD8_NPU_MM_MINT` | `16` | Minimum batch tokens `T` before offloading dense matrices to the NPU |
+| `--npu-threads <2..6>` | `FOLD8_NPU_THREADS` | `6` | Active Hexagon DSP worker threads (`1` HMX driver + `1..5` HVX unpack/store workers) |
+| `--npu-vote <max\|nom\|svs>` | `FOLD8_NPU_VOTE` | `max` | Hexagon DSP clock/voltage corner vote; mailbox worker auto-drops to `svs` (sleep allowed) after 50 ms idle (e.g. during CPU decode) |
+| `--npu-cache-mb <n>` | `FOLD8_NPU_CACHE_MB` | `0` (Dory multi-loop: auto `512`/`256`) | DSP-mapped `dma_heap` fill-once cache (MB, `0..2048`) for staged GGUF weights (keeps cached tiles resident across loops/batches/chat turns; overflow uses the 2×36 MB double-buffered scratch; `--npu-cache-mb 0` disables auto-cache on Dory) |
+| `--npu-stage-threads <1..4>` | `FOLD8_NPU_STAGE_THREADS` | `2` | CPU helper threads for overlapped weight staging into the double-buffered dma-buf |
+| `--npu-stage-overlap <0\|1>` | `FOLD8_NPU_STAGE_OVERLAP` | `1` | Overlap CPU weight staging of the next tile/matrix with DSP execution |
+| — | `FOLD8_NPU_GDN` | `1` | Qwen4 GDN recurrence + NPU prefill (`0` forces full CPU path) |
+| — | `FOLD8_NPU_MOE` | `1` | Qwen4 fused MoE experts on NPU during prefill |
+| — | `FOLD8_NPU_HC` | `1` | Qwen4 hyper-connections on NPU during prefill |
+| — | `FOLD8_DORY_NPU` | `1` | Dory 2.0 staged NPU prefill (`0` forces CPU SME/NEON prefill) |
+| — | `FOLD8_GEMMA_NPU` | `1` | Gemma 4 E4B & 12B staged NPU prefill (`0` forces CPU SME/NEON prefill) |
+| — | `FOLD8_NPU_CHECK` | `0` | Qwen4: repeat NPU expert/HC steps on CPU and report relative L2 error |
+| — | `FOLD8_NPU_FAIL_AT` | `0` | Fault injection: fail GDN job `n` to verify clean CPU fallback |
+
+## Adreno GPU (OpenCL 3.0)
+
+| Flag | Env Var | Default | Meaning |
+|---|---|---|---|
+| `--gpu` | `FOLD8_GPU` | `0` (off) | Enable Adreno GPU offload (auto-bootstraps OpenCL ICD via `gpu_prepare_env()` — no manual `OCL_ICD_VENDORS` needed): FlashAttention-2 prefill on Gemma 4 & Dory 2.0, batched `BT=16` dense GEMM when `--npu-mm 0`, and Qwen4 head/attention/SSM/PLE/router/experts |
+| `--gpu-strict` | `FOLD8_GPU_STRICT` | `0` | Fail instead of silently falling back to CPU (implies `--gpu`) |
+| `--gpu-mode <m>` | `FOLD8_GPU_MODE` | `all` | Offload scope: `all` (attention + dense/Qwen4), `attn` (FlashAttention-2 prefill + NPU weight pre-staging overlap — ideal alongside NPU dense prefill), `prefill` (attention + prefill dense GEMM), `decode`, or `head` (output `lm_head` on GPU across Qwen4/Gemma4/Dory2) |
+| `--gpu-perf <p>` | `FOLD8_GPU_PERF` | `high` | Qualcomm Adreno context perf hint (`CL_CONTEXT_PERF_HINT_QCOM`): `high`, `normal`, or `low` |
+| `--gpu-attn-mint <n>` | `FOLD8_GPU_ATTN_MINT` | `32` | Minimum prompt batch tokens `T` before offloading attention to GPU FlashAttention-2 |
+| `--gpu-min-macs <n>` | `FOLD8_GPU_MIN_MACS` | `262144` | Minimum `K*M` MACs per matrix for GPU dense matmul offload |
+| `--gpu-expert-mb <n>` | `FOLD8_GPU_EXPERT_MB` | `2048` | Resident GPU routed-expert cache budget in MB (`0..4096`) for Qwen4 |
+| — | `FOLD8_GPU_GDP` | `0` | Offload Dory 2.0 GDP recurrence (`dory_gdp_m3`, register-resident FP32) to Adreno GPU instead of CPU Chunked WY-GDP |
+| — | `FOLD8_GPU_HEAD` | `0` | Force GPU `lm_head` offload on Gemma 4 & Dory 2.0 (also enabled by `--gpu-mode head`) |
+| — | `FOLD8_GPU_EXPERTS` | `0` | Offload Qwen4 routed MoE experts to Adreno GPU via `gx.c` (auto-bootstraps OpenCL ICD) |
+| — | `FOLD8_GPU_MM_MINT` | `16` | Minimum batch tokens `T` for GPU dense GEMM when `--npu-mm 0` |
+| — | `FOLD8_OCL_DIR` | auto | Override Adreno OpenCL ICD directory (default auto-detects `tools/gpu/out/icd`) |
 
 ## Speculation, Routing, Memory & Server
 

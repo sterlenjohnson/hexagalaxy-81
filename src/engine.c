@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* The models behind the interface of engine.h */
 #include "engine.h"
 #include "dory.h"

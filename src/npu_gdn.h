@@ -64,3 +64,6 @@ int npu_gdn_map(const void *va, int fd, size_t size, uint32_t *dsp_va);
 /* one job at a time: post mailbox words [4..], then wait; 0 = ok */
 void npu_gdn_post(const uint32_t *words, int n);
 int npu_gdn_wait(double *dsp_us);
+/* configure DSP active HVX+HMX threads (2..6; 0 = unchanged) and clock vote
+ * (0 = max, 1 = nom, 2 = svs; <0 = unchanged). Returns 0 on success. */
+int npu_gdn_config(int dsp_threads, int vote_mode);

@@ -218,6 +218,44 @@ static void dc_range(void *p, size_t n, int inval) {
 
 extern int qurt_timer_sleep(unsigned long long us) __attribute__((weak));
 
+/* Runtime DSP power/clock vote: 0 = max (turbo pinned, sleep off),
+ * 1 = nom (DCVS on, sleep allowed), 2 = svs (low power, sleep allowed).
+ * When the mailbox worker is idle > 50 ms (e.g. during CPU decode), it drops
+ * the pinned turbo vote to idle power-saver so the DSP stops burning static
+ * power inside the shared SoC thermal budget, then restores on next job. */
+static int g_npu_vote_mode = 0;
+static int g_npu_vote_cur = 0;
+
+static int npu_apply_vote(int mode) {
+    if (!HAP_power_set) return -999;
+    if (mode == 0) {
+        g_npu_vote_cur = 0;
+        return set_turbo_power();
+    }
+    const int tc = mode == 1 ? HAP_DCVS_VCORNER_NOM : HAP_DCVS_VCORNER_SVS;
+    HAP_power_request_t r;
+    __builtin_memset(&r, 0, sizeof r);
+    r.type = HAP_power_set_DCVS_v3;
+    r.dcvs_v3.set_dcvs_enable = 1;
+    r.dcvs_v3.dcvs_enable = 1;
+    r.dcvs_v3.dcvs_option = HAP_DCVS_V2_POWER_SAVER_MODE;
+    r.dcvs_v3.set_latency = 1;
+    r.dcvs_v3.latency = 100;
+    r.dcvs_v3.set_core_params = 1;
+    r.dcvs_v3.core_params.target_corner = tc;
+    r.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_SVS2;
+    r.dcvs_v3.core_params.max_corner = tc;
+    r.dcvs_v3.set_bus_params = 1;
+    r.dcvs_v3.bus_params.target_corner = tc;
+    r.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_SVS2;
+    r.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    r.dcvs_v3.set_sleep_disable = 1;
+    r.dcvs_v3.sleep_disable = 0;
+    int rc = HAP_power_set(&g_pwr_ctx, &r);
+    g_npu_vote_cur = mode;
+    return rc;
+}
+
 /* Persistent mailbox worker (method 9). pra[0] = arena (rpcmem), pra[1] =
  * mailbox u32[64] (rpcmem). All offsets are arena offsets.
  *   [0] req seq (CPU)  [3] stop
@@ -239,24 +277,33 @@ static int serve_gdn(remote_arg *pra) {
     int hl = qurt_hvx_lock ? qurt_hvx_lock(2) : -1;
     const uint32_t LY_S = 0, LY_CS = 32u * 128u * 128u * 2u, LY_CW = LY_CS + 3u * 8192u * 4u, LY_SZ = LY_CW + 4u * 8192u * 4u;
     const uint32_t scr = (uint32_t)(uintptr_t)g_dn_scr, base = (uint32_t)(uintptr_t)ar;
-    const uint64_t EPOCH = 2ull * 19200000ull, IDLE = 96000ull;   /* 2 s, 5 ms */
+    const uint64_t EPOCH = 2ull * 19200000ull, IDLE = 96000ull, DEEP_IDLE = 960000ull;   /* 2 s, 5 ms, 50 ms */
     mb_inv(&mb[0]); mb_inv(&mb[16]);
     uint32_t last = mb[16], jobs = 0, spin = 0;
-    int idle = 0;
+    int idle = 0, deep_idle = 0;
     uint64_t e0 = qurt_sysclock_get_hw_ticks(), tl = e0;
     for (;;) {
         mb_inv(&mb[0]);
         uint32_t r = mb[0];
         if (mb[3]) break;
         if (r == last) {
-            if (idle && qurt_timer_sleep) qurt_timer_sleep(50);
+            if (deep_idle && qurt_timer_sleep) qurt_timer_sleep(500);
+            else if (idle && qurt_timer_sleep) qurt_timer_sleep(50);
             else __asm__ volatile("pause(#1)" ::: "memory");
             if (idle || (++spin & 1023) == 0) {
                 uint64_t now = qurt_sysclock_get_hw_ticks();
                 if (now - e0 > EPOCH) break;
                 if (now - tl > IDLE) idle = 1;
+                if (!deep_idle && now - tl > DEEP_IDLE) {
+                    deep_idle = 1;
+                    if (g_npu_vote_cur != 2) npu_apply_vote(2);
+                }
             }
             continue;
+        }
+        if (deep_idle) {
+            deep_idle = 0;
+            if (g_npu_vote_cur != g_npu_vote_mode) npu_apply_vote(g_npu_vote_mode);
         }
         idle = 0;
         last = r;
@@ -313,6 +360,21 @@ int hmxgdn_skel_handle_invoke(remote_handle64 _h, uint32_t _sc, remote_arg *_pra
     if (REMOTE_SCALARS_METHOD(_sc) == 12) {   /* can this library run matmul jobs? */
         if (REMOTE_SCALARS_OUTBUFS(_sc) != 1 || _pra[0].buf.nLen < 4) return -1;
         *(uint32_t *)_pra[0].buf.pv = MM_VERSION;
+        return 0;
+    }
+    if (REMOTE_SCALARS_METHOD(_sc) == 13) {   /* configure DSP threads (2..6) and power vote (0=max,1=nom,2=svs) */
+        if (REMOTE_SCALARS_INBUFS(_sc) < 1 || _pra[0].buf.nLen < 8) return -1;
+        const uint32_t *in = (const uint32_t *)_pra[0].buf.pv;
+        if (in[0] >= 2 && in[0] <= N_HVX_THREADS) g_mm_nthreads = (int)in[0];
+        if (in[1] <= 2) {
+            g_npu_vote_mode = (int)in[1];
+            npu_apply_vote(g_npu_vote_mode);
+        }
+        if (REMOTE_SCALARS_OUTBUFS(_sc) >= 1 && _pra[1].buf.nLen >= 8) {
+            uint32_t *out = (uint32_t *)_pra[1].buf.pv;
+            out[0] = (uint32_t)g_mm_nthreads;
+            out[1] = (uint32_t)g_npu_vote_mode;
+        }
         return 0;
     }
     if (REMOTE_SCALARS_METHOD(_sc) == 11) {   /* one dense multiply, tools/htp/npu_mm_host.c */

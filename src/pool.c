@@ -25,6 +25,8 @@ typedef struct __attribute__((aligned(64))) {
     struct pool *p;
     int tid;
     int last_cpu;                 /* regime diagnostics: -1 until first task */
+    int pinned_cpu;               /* last applied affinity (-1 = unmanaged, -2 = orig_mask) */
+    atomic_int target_cpu;        /* desired CPU affinity for next dispatch */
     atomic_int wgen;              /* per-worker wake generation: parked workers never wake */
     atomic_int waiting;           /* 1 while asleep in FUTEX_WAIT(&wgen) */
 } worker_arg;
@@ -45,6 +47,10 @@ struct pool {
     void *arg;
     void (*pace_fn)(void *ctx, int force);
     void *pace_ctx;
+    cpu_set_t orig_mask;          /* caller affinity captured at pool_create */
+    int has_orig_mask;
+    int managed_affinity;         /* 1 when pool_set_affinity() owns placement */
+    int caller_pinned_cpu;        /* last CPU pinned on caller (-1 = unmanaged) */
     /* Separate cache line for contended completion/shutdown atomics to prevent
      * false sharing with read-only dispatch metadata (fn, arg, n, run_nt). */
     __attribute__((aligned(64))) atomic_int ndone;
@@ -159,7 +165,13 @@ static void *worker(void *a) {
     const int wfe = p->wfe_mode;
     const int spin_lim = p->spin_lim;
     const uint64_t spin_tks = p->spin_tks;
-    pin_self(pin_cpu_for(tid));
+    {
+        int init_cpu = atomic_load_explicit(&w->target_cpu, memory_order_acquire);
+        if (init_cpu >= 0) {
+            pin_self(init_cpu);
+            w->pinned_cpu = init_cpu;
+        }
+    }
     int mygen = 0;
     for (;;) {
         int g;
@@ -190,6 +202,17 @@ static void *worker(void *a) {
         }
         mygen = g;
         if (atomic_load_explicit(&p->shutdown, memory_order_acquire)) return NULL;
+        {
+            int want_cpu = atomic_load_explicit(&w->target_cpu, memory_order_acquire);
+            if (want_cpu != w->pinned_cpu) {
+                if (want_cpu >= 0) {
+                    pin_self(want_cpu);
+                } else if (want_cpu == -2 && p->has_orig_mask) {
+                    (void)sched_setaffinity(0, sizeof(p->orig_mask), &p->orig_mask);
+                }
+                w->pinned_cpu = want_cpu;
+            }
+        }
         pool_fn fn = p->fn;
         void *arg = p->arg;
         int n = p->n;
@@ -238,6 +261,9 @@ pool_t *pool_create(int nthreads) {
     }
     p->spin_tks = spin_ticks_env();
     p->diag = pool_diag_on();
+    p->has_orig_mask = (sched_getaffinity(0, sizeof(p->orig_mask), &p->orig_mask) == 0);
+    p->managed_affinity = 0;
+    p->caller_pinned_cpu = -1;
     atomic_init(&p->ndone, 0);
     atomic_init(&p->shutdown, 0);
     if (nthreads > 1) {
@@ -252,6 +278,8 @@ pool_t *pool_create(int nthreads) {
             p->wa[i].p = p;
             p->wa[i].tid = i;
             p->wa[i].last_cpu = -1;
+            p->wa[i].pinned_cpu = -1;
+            atomic_init(&p->wa[i].target_cpu, pin_cpu_for(i));
             atomic_init(&p->wa[i].wgen, 0);
             atomic_init(&p->wa[i].waiting, 0);
             if (pthread_create(&p->th[i], NULL, worker, &p->wa[i]) != 0) {
@@ -287,6 +315,29 @@ void pool_set_active(pool_t *p, int active_nt) {
     if (active_nt > p->nt) active_nt = p->nt;
     p->active_nt = active_nt;
 }
+void pool_set_affinity(pool_t *p, int active_nt, const int *cpus) {
+    if (!p) return;
+    if (active_nt < 1) active_nt = 1;
+    if (active_nt > p->nt) active_nt = p->nt;
+    p->active_nt = active_nt;
+    if (cpus) {
+        p->managed_affinity = 1;
+        for (int i = 0; i < active_nt - 1; i++)
+            atomic_store_explicit(&p->wa[i].target_cpu, cpus[i], memory_order_release);
+        int cc = cpus[active_nt - 1];
+        if (cc >= 0 && cc != p->caller_pinned_cpu) {
+            pin_self(cc);
+            p->caller_pinned_cpu = cc;
+        }
+    } else if (p->managed_affinity) {
+        for (int i = 0; i < p->nt - 1; i++)
+            atomic_store_explicit(&p->wa[i].target_cpu, -2, memory_order_release);
+        if (p->caller_pinned_cpu >= 0 && p->has_orig_mask)
+            (void)sched_setaffinity(0, sizeof(p->orig_mask), &p->orig_mask);
+        p->caller_pinned_cpu = -1;
+        p->managed_affinity = 0;
+    }
+}
 void pool_set_pace(pool_t *p, void (*fn)(void *ctx, int force), void *ctx) {
     if (!p) return;
     p->pace_fn = fn;
@@ -295,6 +346,8 @@ void pool_set_pace(pool_t *p, void (*fn)(void *ctx, int force), void *ctx) {
 
 void pool_destroy(pool_t *p) {
     if (!p) return;
+    if (p->caller_pinned_cpu >= 0 && p->has_orig_mask)
+        (void)sched_setaffinity(0, sizeof(p->orig_mask), &p->orig_mask);
     if (p->nt > 1) {
         pool_stop_workers(p, p->nt - 1);
         free(p->th);
@@ -355,7 +408,7 @@ void pool_run(pool_t *p, pool_fn fn, void *arg, int n) {
         if (p->pace_fn) p->pace_fn(p->pace_ctx, 0);
         return;
     }
-    main_cpus_once();
+    if (!p->managed_affinity) main_cpus_once();
     if (ps_on < 0) { const char *e = getenv("FOLD8_POOL_STAT"); ps_on = e && *e && strcmp(e, "0"); if (ps_on) atexit(ps_report); }
     uint64_t ps0 = ps_on ? ps_now() : 0, ps1 = 0;
     p->fn = fn;

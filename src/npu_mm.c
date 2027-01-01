@@ -10,6 +10,7 @@
 
 #include <arm_neon.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,7 +30,19 @@ static struct { const uint8_t *va; size_t size; int fd; uint32_t dsp; } R[NREG];
 static int n_reg, up;
 static uint8_t *ar; static uint32_t ar_off;
 static uint8_t *stage_va; static size_t stage_sz; static uint32_t stage_dsp;
+static uint8_t *wc_va; static size_t wc_sz, wc_head; static uint32_t wc_dsp;
+static long wc_hits, wc_misses, n_xreuse, n_prestage_hits;
+static struct {
+    int valid;
+    uint64_t dev, ino;
+    off_t foff;
+    const uint8_t *raw_w;
+    int k0, dk, m0, dm;
+    uint32_t type;
+    uint32_t dsp;
+} g_pre;
 static double t_wait, t_dsp, t_all, t_stage; static long n_jobs, n_calls, n_redo;
+static double t_ovl_wait; static long n_ovl;
 static double h_wait, h_dsp, h_all; static long h_jobs, h_calls, h_redo;
 static double e_wait, e_dsp, e_all, e_x; static long e_jobs, e_calls, e_redo, e_items;
 
@@ -37,6 +51,10 @@ static void report(void) {
     if (n_calls) {
         fprintf(stderr, "npu mm: %ld calls, %ld jobs, %.2f s (dsp %.2f, waited %.2f", n_calls, n_jobs, t_all, t_dsp, t_wait);
         if (t_stage > 0.0) fprintf(stderr, ", stage %.2f", t_stage);
+        if (n_ovl) fprintf(stderr, ", ovl_wait %.2f/%ld", t_ovl_wait, n_ovl);
+        if (wc_hits || wc_misses) fprintf(stderr, ", cache %ld/%ld hits", wc_hits, wc_hits + wc_misses);
+        if (n_prestage_hits) fprintf(stderr, ", prestage %ld", n_prestage_hits);
+        if (n_xreuse) fprintf(stderr, ", x_reuse %ld", n_xreuse);
         fprintf(stderr, "), %ld redone on the CPU\n", n_redo);
     }
     if (h_calls) fprintf(stderr, "npu hc: %ld calls, %ld jobs, %.2f s (dsp %.2f, waited %.2f), %ld redone on the CPU\n",
@@ -77,12 +95,17 @@ int npu_mm_init(void) {
     return 0;
 }
 
-int npu_mm_init_staged(void) {
-    if (up && stage_va) return 0;
-    static int tried;
-    if (tried) return (up && stage_va) ? 0 : -1;
-    tried = 1;
-    const size_t sz = 36u << 20;
+static long mem_avail_mb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[128]; long kb = -1;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
+    fclose(f);
+    return kb > 0 ? kb / 1024 : -1;
+}
+
+static int alloc_dma_region(size_t sz, uint8_t **out_va, uint32_t *out_dsp) {
     int hfd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     if (hfd < 0) return -1;
     struct npu_dma_req req = { .len = sz, .fd_flags = O_RDWR | O_CLOEXEC };
@@ -90,9 +113,6 @@ int npu_mm_init_staged(void) {
     close(hfd);
     void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, (int)req.fd, 0);
     if (p == MAP_FAILED) { close((int)req.fd); return -1; }
-    if (!npu_gdn_ready() && npu_gdn_init(0, npu_mm_arena_dense()) != 0) {
-        munmap(p, sz); close((int)req.fd); return -1;
-    }
     const int idx = n_reg;
     npu_mm_region(p, (int)req.fd, sz);
     if (!up) {
@@ -104,12 +124,44 @@ int npu_mm_init_staged(void) {
         }
     }
     if (idx < n_reg && R[idx].dsp) {
-        stage_va = (uint8_t *)p;
-        stage_sz = sz;
-        stage_dsp = R[idx].dsp;
+        *out_va = (uint8_t *)p;
+        *out_dsp = R[idx].dsp;
         return 0;
     }
     return -1;
+}
+
+int npu_mm_init_staged(void) {
+    if (up && stage_va) return 0;
+    static int tried;
+    if (tried) return (up && stage_va) ? 0 : -1;
+    tried = 1;
+    if (!npu_gdn_ready() && npu_gdn_init(0, npu_mm_arena_dense()) != 0) return -1;
+    /* two 36 MB staging buffers: the CPU fills one while the DSP multiplies from the other */
+    const size_t sz = 2 * (36u << 20);
+    if (alloc_dma_region(sz, &stage_va, &stage_dsp) != 0) return -1;
+    stage_sz = sz / 2;
+
+    /* Optional DSP-mapped dma-buf weight cache (fill-once, thrash-free: caches the
+     * first N MB of staged GGUF tiles for 100% reuse across loops, batches, and
+     * chat turns; overflow tiles use the 2x36 MB double-buffered scratch).
+     * Default 0 (opt-in via --npu-cache-mb / FOLD8_NPU_CACHE_MB) so page cache is preserved. */
+    long cache_mb = 0;
+    const char *ce = getenv("FOLD8_NPU_CACHE_MB");
+    if (ce && *ce) cache_mb = atol(ce);
+    if (cache_mb < 0) cache_mb = 0;
+    if (cache_mb > 2048) cache_mb = 2048;
+    while (cache_mb >= 64) {
+        size_t csz = (size_t)cache_mb << 20;
+        if (alloc_dma_region(csz, &wc_va, &wc_dsp) == 0) {
+            wc_sz = csz;
+            wc_head = 0;
+            fprintf(stderr, "npu mm: weight cache %ld MB mapped\n", cache_mb);
+            break;
+        }
+        cache_mb /= 2;
+    }
+    return 0;
 }
 
 int npu_mm_ready(void) { return up && npu_gdn_ready(); }
@@ -196,11 +248,19 @@ static uint32_t region_dsp(const void *w, size_t bytes) {
     return 0;
 }
 
+static float last_x_sc[2][TMAX];
+
 static int npu_mm_run_dsp(pool_t *pool, uint32_t type, uint32_t wd, int K, int M,
-                          const float *A, int lda, const int *idx, int T, float *C, int ldc, int accum) {
+                          const float *A, int lda, const int *idx, int T, float *C, int ldc,
+                          int accum, int reuse_x) {
     int tc = (XELEMS / K) & ~31; if (tc > TMAX) tc = TMAX;
     const int n = (T + tc - 1) / tc;
+    const int can_reuse = reuse_x && n <= 2;
     float sc[2][TMAX];
+    if (can_reuse) {
+        for (int c = 0; c < n; c++) memcpy(sc[c], last_x_sc[c], sizeof sc[c]);
+        n_xreuse++;
+    }
     double t0 = now();
     cvt_job j = { .A = A, .idx = idx, .C = C, .K = K, .M = M, .lda = lda, .ldc = ldc, .accum = accum };
     int prev = 0;
@@ -215,7 +275,7 @@ static int npu_mm_run_dsp(pool_t *pool, uint32_t type, uint32_t wd, int K, int M
         j.y = ar + 2 * (size_t)XB + (size_t)((i - 1) & 1) * YB; j.ys = sc[(i - 1) & 1];
         j.stn = 0;
         float next_sc[TMAX];
-        if (i + 1 < n) {
+        if (!can_reuse && i + 1 < n) {
             j.st0 = (i + 1) * tc; j.stn = T - j.st0 < tc ? T - j.st0 : tc;
             j.x = (uint16_t *)(ar + (size_t)((i + 1) & 1) * XB); j.xs = next_sc;
         }
@@ -229,6 +289,9 @@ static int npu_mm_run_dsp(pool_t *pool, uint32_t type, uint32_t wd, int K, int M
         }
         prev = rn;
     }
+    if (!can_reuse && n <= 2) {
+        for (int c = 0; c < n; c++) memcpy(last_x_sc[c], sc[c], sizeof sc[c]);
+    }
     n_calls++; t_all += now() - t0;
     if (atomic_load(&j.bad)) { n_redo++; return 0; }
     return 1;
@@ -241,7 +304,7 @@ int npu_mm_run(pool_t *pool, uint32_t type, const void *w, int K, int M,
         K < 256 || K > 8192 || (K & 255) || M < 1 || M > MMAX || T < 1) return 0;
     const uint32_t wd = region_dsp(w, q4_row_bytes(type, (uint64_t)K) * (size_t)M);
     if (!wd) return 0;
-    return npu_mm_run_dsp(pool, type, wd, K, M, A, K, idx, T, C, M, 0);
+    return npu_mm_run_dsp(pool, type, wd, K, M, A, K, idx, T, C, M, 0, 0);
 }
 
 typedef struct {
@@ -303,71 +366,424 @@ static void sw_worker(void *arg, int tid, int nt, int n) {
     free(tmp);
 }
 
+/* ---- staging helpers: copy the next tile of weights while the DSP works on the current one ----
+ * FOLD8_NPU_STAGE_OVERLAP=0 turns it off; FOLD8_NPU_STAGE_THREADS=n (default 2, 1..4) sets the helper count. */
+typedef struct {
+    pthread_t th[4]; int n, started, quit, gen, pending;
+    pthread_mutex_t mu; pthread_cond_t go, done;
+    sw_job *job;
+} stage_team;
+static stage_team ST;
+
+static void *stage_main(void *arg) {
+    const int id = (int)(intptr_t)arg;
+    int seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&ST.mu);
+        while (ST.gen == seen && !ST.quit) pthread_cond_wait(&ST.go, &ST.mu);
+        if (ST.quit) { pthread_mutex_unlock(&ST.mu); return NULL; }
+        seen = ST.gen;
+        sw_job *j = ST.job;
+        pthread_mutex_unlock(&ST.mu);
+        sw_worker(j, id, ST.n, j->dm);
+        pthread_mutex_lock(&ST.mu);
+        if (--ST.pending == 0) pthread_cond_signal(&ST.done);
+        pthread_mutex_unlock(&ST.mu);
+    }
+}
+
+static int stage_team_up(void) {
+    if (ST.started) return ST.n > 0;
+    ST.started = 1;
+    const char *e = getenv("FOLD8_NPU_STAGE_OVERLAP");
+    if (e && !strcmp(e, "0")) return 0;
+    int n = 2;
+    if ((e = getenv("FOLD8_NPU_STAGE_THREADS")) && *e) n = atoi(e);
+    if (n < 1) n = 1;
+    if (n > 4) n = 4;
+    pthread_mutex_init(&ST.mu, NULL); pthread_cond_init(&ST.go, NULL); pthread_cond_init(&ST.done, NULL);
+    for (int i = 0; i < n; i++)
+        if (pthread_create(&ST.th[i], NULL, stage_main, (void *)(intptr_t)i)) { ST.quit = 1; pthread_cond_broadcast(&ST.go); ST.n = 0; return 0; }
+    ST.n = n;
+    return 1;
+}
+static void stage_kick(sw_job *j) {
+    pthread_mutex_lock(&ST.mu);
+    ST.job = j; ST.pending = ST.n; ST.gen++;
+    pthread_cond_broadcast(&ST.go);
+    pthread_mutex_unlock(&ST.mu);
+}
+static void stage_join(void) {
+    double w0 = now();
+    pthread_mutex_lock(&ST.mu);
+    while (ST.pending) pthread_cond_wait(&ST.done, &ST.mu);
+    pthread_mutex_unlock(&ST.mu);
+    t_ovl_wait += now() - w0; n_ovl++;
+}
+
 static int mem_avail_low(void) {
     static int tick = 0, low = 0;
     if ((tick++ & 15) == 0) {
-        FILE *f = fopen("/proc/meminfo", "r");
-        if (f) {
-            char line[128]; long kb = 0;
-            while (fgets(line, sizeof line, f))
-                if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
-            fclose(f);
-            low = (kb > 0 && kb < 1500 * 1024);
-        }
+        long av = mem_avail_mb();
+        low = (av > 0 && av < 1500);
     }
     return low;
 }
 
-static int npu_mm_run_staged(pool_t *pool, uint32_t type, int fd, long long file_off, const uint8_t *raw_w,
-                             int K, int M, const float *A, int lda, int T, float *C, int ldc) {
-    if (!up || !stage_va || !npu_gdn_ready() || (!raw_w && (fd < 0 || file_off < 0)) ||
-        (type != Q4_T_Q4_0 && type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) ||
-        K < 256 || (K & 255) || M < 1 || T < 1) return 0;
-    const size_t rb_full = q4_row_bytes(type, (uint64_t)K);
-    const int nk = (K + 8191) / 8192;
-    int k_tile = ((K / nk) + 255) & ~255;
-    if (k_tile > 8192) k_tile = 8192;
-    if (k_tile < 256) k_tile = 256;
-    const int drop_pc = !raw_w && mem_avail_low();
-    for (int k0 = 0; k0 < K; k0 += k_tile) {
-        const int dk = K - k0 < k_tile ? K - k0 : k_tile;
-        const size_t rb_tile = q4_row_bytes(type, (uint64_t)dk);
-        const size_t k_boff = q4_row_bytes(type, (uint64_t)k0);
-        int m_max = (int)(stage_sz / rb_tile);
-        if (m_max > MMAX) m_max = MMAX;
-        m_max &= ~31;
-        if (m_max < 32) m_max = 32;
-        for (int m0 = 0; m0 < M; m0 += m_max) {
-            const int dm = M - m0 < m_max ? M - m0 : m_max;
-            double ts0 = now();
-            sw_job sj = {
-                .fd = fd, .base_off = (off_t)file_off + (off_t)((size_t)m0 * rb_full),
-                .src_mem = raw_w ? raw_w + (size_t)m0 * rb_full : NULL,
-                .dst = stage_va, .rb_full = rb_full, .rb_tile = rb_tile,
-                .k_byte_off = k_boff, .dm = dm, .cont = (dk == K), .err = 0
-            };
-            if (pool && pool_size(pool) > 1 && dm >= 64)
-                pool_run(pool, sw_worker, &sj, dm);
-            else
-                sw_worker(&sj, 0, 1, dm);
-            if (drop_pc) posix_fadvise(fd, sj.base_off, (off_t)((size_t)dm * rb_full), POSIX_FADV_DONTNEED);
-            t_stage += now() - ts0;
-            if (atomic_load(&sj.err)) return 0;
-            if (!npu_mm_run_dsp(pool, type, stage_dsp, dk, dm, A + k0, lda, NULL, T, C + m0, ldc, k0 > 0))
-                return 0;
+/* Read-only mmap cache per GGUF fd: avoids pread syscalls, temp malloc buffers,
+ * and 2x full-row double-reads on K > 8192 matrices (e.g. Dory mlp down). */
+typedef struct {
+    int fd;
+    uint64_t dev, ino;
+    const uint8_t *base;
+    size_t sz;
+} fd_map_ent;
+static fd_map_ent g_fmaps[4];
+
+static const fd_map_ent *fd_map_lookup(int fd) {
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) return NULL;
+    uint64_t dev = (uint64_t)st.st_dev, ino = (uint64_t)st.st_ino;
+    size_t sz = (size_t)st.st_size;
+    for (int i = 0; i < 4; i++) {
+        if (g_fmaps[i].base && g_fmaps[i].dev == dev && g_fmaps[i].ino == ino && g_fmaps[i].sz == sz)
+            return &g_fmaps[i];
+    }
+    int slot = -1;
+    for (int i = 0; i < 4; i++) if (!g_fmaps[i].base) { slot = i; break; }
+    if (slot < 0) {
+        munmap((void *)g_fmaps[0].base, g_fmaps[0].sz);
+        memmove(&g_fmaps[0], &g_fmaps[1], 3 * sizeof(g_fmaps[0]));
+        slot = 3;
+    }
+    void *p = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) return NULL;
+    g_fmaps[slot] = (fd_map_ent){ fd, dev, ino, (const uint8_t *)p, sz };
+    return &g_fmaps[slot];
+}
+
+/* DSP-mapped dma-buf ring cache for staged GGUF tiles (keyed by file identity + tile coords). */
+enum { WC_MAX = 2048 };
+typedef struct {
+    uint64_t dev, ino;
+    off_t file_off;
+    int k0, dk, m0, dm;
+    uint32_t type;
+    size_t off, len;
+    int valid;
+} wc_ent;
+static wc_ent g_wc[WC_MAX];
+static int g_wc_n;
+
+static int wc_find(uint64_t dev, uint64_t ino, off_t foff, int k0, int dk, int m0, int dm, uint32_t type) {
+    if (!wc_sz) return -1;
+    for (int i = 0; i < g_wc_n; i++) {
+        const wc_ent *e = &g_wc[i];
+        if (e->valid && e->file_off == foff && e->k0 == k0 && e->m0 == m0 &&
+            e->dk == dk && e->dm == dm && e->type == type && e->dev == dev && e->ino == ino)
+            return i;
+    }
+    return -1;
+}
+
+static size_t wc_alloc_avoid(size_t need, size_t avoid_off, size_t avoid_len) {
+    (void)avoid_off; (void)avoid_len;
+    if (!wc_sz || g_wc_n >= WC_MAX) return (size_t)-1;
+    need = (need + 4095u) & ~(size_t)4095u;
+    /* Fill-once (no FIFO wrap-around thrashing when working set > cache_sz):
+     * tiles that fit stay resident across loops/batches; overflow tiles stream
+     * through the 2x36 MB double-buffered scratch. */
+    if (need == 0 || wc_head + need > wc_sz) return (size_t)-1;
+    size_t pos = wc_head;
+    wc_head += need;
+    return pos;
+}
+
+static void wc_commit(uint64_t dev, uint64_t ino, off_t foff, int k0, int dk, int m0, int dm,
+                      uint32_t type, size_t off, size_t len) {
+    len = (len + 4095u) & ~(size_t)4095u;
+    int slot = -1;
+    for (int i = 0; i < g_wc_n; i++) if (!g_wc[i].valid) { slot = i; break; }
+    if (slot < 0) {
+        if (g_wc_n < WC_MAX) slot = g_wc_n++;
+        else slot = 0;
+    }
+    g_wc[slot] = (wc_ent){ dev, ino, foff, k0, dk, m0, dm, type, off, len, 1 };
+}
+
+typedef struct {
+    int item_idx;
+    int k0, dk, m0, dm;
+    size_t rb_full, rb_tile, k_boff, bytes;
+    uint64_t dev, ino;
+    const uint8_t *mmap_src; /* non-NULL if backed by read-only mmap */
+    int cacheable;
+} mm_tile;
+
+static void drop_tile_pages(const npu_mm_batch_item *it, const mm_tile *t) {
+    if (it->raw_w || it->fd < 0) return;
+    const off_t off = (off_t)it->file_off + (off_t)((size_t)t->m0 * t->rb_full);
+    const size_t len = (size_t)t->dm * t->rb_full;
+    if (t->mmap_src) {
+        uintptr_t p0 = ((uintptr_t)t->mmap_src) & ~(uintptr_t)4095u;
+        uintptr_t p1 = ((uintptr_t)t->mmap_src + len + 4095u) & ~(uintptr_t)4095u;
+        if (p1 > p0) (void)madvise((void *)p0, p1 - p0, MADV_DONTNEED);
+    }
+    posix_fadvise(it->fd, off, (off_t)len, POSIX_FADV_DONTNEED);
+}
+
+static void mk_sw_job(sw_job *sj, const npu_mm_batch_item *it, const mm_tile *t, uint8_t *dst) {
+    const uint8_t *src = it->raw_w ? (it->raw_w + (size_t)t->m0 * t->rb_full) : t->mmap_src;
+    *sj = (sw_job){
+        .fd = it->fd,
+        .base_off = (off_t)it->file_off + (off_t)((size_t)t->m0 * t->rb_full),
+        .src_mem = src,
+        .dst = dst,
+        .rb_full = t->rb_full,
+        .rb_tile = t->rb_tile,
+        .k_byte_off = t->k_boff,
+        .dm = t->dm,
+        .cont = (t->dk == it->K),
+        .err = 0
+    };
+}
+
+int npu_mm_run_batch(pool_t *pool, const npu_mm_batch_item *items, int n_items) {
+    if (!up || !stage_va || !npu_gdn_ready() || !items || n_items < 1) return 0;
+    enum { MAXTILE = 512 };
+    mm_tile tl[MAXTILE];
+    int nt = 0;
+
+    for (int ii = 0; ii < n_items; ii++) {
+        const npu_mm_batch_item *it = &items[ii];
+        if ((!it->raw_w && (it->fd < 0 || it->file_off < 0)) ||
+            (it->type != Q4_T_Q4_0 && it->type != Q4_T_Q4_K && it->type != Q4_T_Q5_K &&
+             it->type != Q4_T_Q6_K && it->type != Q4_T_Q8_0) ||
+            it->K < 256 || (it->K & 255) || it->M < 1 || it->T < 1) return 0;
+        const size_t rb_full = q4_row_bytes(it->type, (uint64_t)it->K);
+        const int nk = (it->K + 8191) / 8192;
+        int k_tile = ((it->K / nk) + 255) & ~255;
+        if (k_tile > 8192) k_tile = 8192;
+        if (k_tile < 256) k_tile = 256;
+
+        uint64_t dev = 0, ino = 0;
+        const fd_map_ent *fm = it->raw_w ? NULL : fd_map_lookup(it->fd);
+        const int cacheable = (!it->raw_w && wc_sz > 0 && fm != NULL);
+        if (fm) { dev = fm->dev; ino = fm->ino; }
+
+        for (int k0 = 0; k0 < it->K; k0 += k_tile) {
+            const int dk = it->K - k0 < k_tile ? it->K - k0 : k_tile;
+            const size_t rb_tile = q4_row_bytes(it->type, (uint64_t)dk);
+            int m_max = (int)(stage_sz / rb_tile);
+            if (m_max > MMAX) m_max = MMAX;
+            m_max &= ~31;
+            if (m_max < 32) m_max = 32;
+            for (int m0 = 0; m0 < it->M; m0 += m_max) {
+                if (nt == MAXTILE) return 0;
+                const int dm = it->M - m0 < m_max ? it->M - m0 : m_max;
+                const size_t fstart = (size_t)it->file_off + (size_t)m0 * rb_full;
+                const uint8_t *msrc = (fm && fstart + (size_t)dm * rb_full <= fm->sz) ? (fm->base + fstart) : NULL;
+                tl[nt++] = (mm_tile){
+                    .item_idx = ii, .k0 = k0, .dk = dk, .m0 = m0, .dm = dm,
+                    .rb_full = rb_full, .rb_tile = rb_tile,
+                    .k_boff = q4_row_bytes(it->type, (uint64_t)k0),
+                    .bytes = (size_t)dm * rb_tile,
+                    .dev = dev, .ino = ino, .mmap_src = msrc, .cacheable = cacheable
+                };
+            }
         }
+    }
+    if (nt <= 0) return 1;
+
+    const int drop_pc = mem_avail_low();
+    const int overlap = nt > 1 && stage_team_up();
+
+    /* Current tile execution state + optional pre-staged next tile state. */
+    sw_job sj[2];
+    int next_staged = 0, next_in_wc = 0, next_scratch_slot = 0;
+    uint32_t next_dsp = 0;
+    size_t next_wc_off = 0;
+
+    for (int i = 0; i < nt; i++) {
+        const mm_tile *t = &tl[i];
+        const npu_mm_batch_item *it = &items[t->item_idx];
+        uint32_t cur_dsp = 0;
+        int cur_in_wc = 0, cur_scratch_slot = i & 1;
+        size_t cur_wc_off = 0, cur_wc_len = 0;
+
+        if (next_staged) {
+            cur_dsp = next_dsp;
+            cur_in_wc = next_in_wc;
+            cur_wc_off = next_wc_off;
+            cur_wc_len = cur_in_wc ? ((t->bytes + 4095u) & ~(size_t)4095u) : 0;
+            cur_scratch_slot = next_scratch_slot;
+            next_staged = 0;
+        } else if (i == 0 && g_pre.valid &&
+                   g_pre.type == it->type && g_pre.k0 == t->k0 && g_pre.dk == t->dk &&
+                   g_pre.m0 == t->m0 && g_pre.dm == t->dm &&
+                   ((it->raw_w && g_pre.raw_w == it->raw_w) ||
+                    (!it->raw_w && !g_pre.raw_w && g_pre.dev == t->dev && g_pre.ino == t->ino && g_pre.foff == (off_t)it->file_off))) {
+            cur_dsp = g_pre.dsp;
+            cur_in_wc = 0;
+            cur_scratch_slot = 0;
+            g_pre.valid = 0;
+            n_prestage_hits++;
+        } else {
+            g_pre.valid = 0;
+            int ci = t->cacheable ? wc_find(t->dev, t->ino, (off_t)it->file_off, t->k0, t->dk, t->m0, t->dm, it->type) : -1;
+            if (ci >= 0) {
+                wc_hits++;
+                cur_dsp = wc_dsp + (uint32_t)g_wc[ci].off;
+                cur_in_wc = 1;
+                cur_wc_off = g_wc[ci].off;
+                cur_wc_len = g_wc[ci].len;
+            } else {
+                if (t->cacheable) wc_misses++;
+                uint8_t *dst = NULL;
+                size_t woff = t->cacheable ? wc_alloc_avoid(t->bytes, 0, 0) : (size_t)-1;
+                if (woff != (size_t)-1) {
+                    dst = wc_va + woff;
+                    cur_dsp = wc_dsp + (uint32_t)woff;
+                    cur_in_wc = 1;
+                    cur_wc_off = woff;
+                    cur_wc_len = (t->bytes + 4095u) & ~(size_t)4095u;
+                } else {
+                    dst = stage_va + (size_t)cur_scratch_slot * stage_sz;
+                    cur_dsp = stage_dsp + (uint32_t)((size_t)cur_scratch_slot * stage_sz);
+                }
+                double ts0 = now();
+                mk_sw_job(&sj[0], it, t, dst);
+                if (pool && pool_size(pool) > 1 && sj[0].dm >= 64) pool_run(pool, sw_worker, &sj[0], sj[0].dm);
+                else sw_worker(&sj[0], 0, 1, sj[0].dm);
+                t_stage += now() - ts0;
+                if (drop_pc) drop_tile_pages(it, t);
+                if (atomic_load(&sj[0].err)) return 0;
+                if (cur_in_wc)
+                    wc_commit(t->dev, t->ino, (off_t)it->file_off, t->k0, t->dk, t->m0, t->dm, it->type, cur_wc_off, t->bytes);
+            }
+        }
+
+        /* Look ahead to tile i+1: if it's a cache miss and overlap is enabled,
+         * stage tile i+1 asynchronously while the DSP multiplies tile i. */
+        int async = 0;
+        if (i + 1 < nt && overlap) {
+            const mm_tile *tn = &tl[i + 1];
+            const npu_mm_batch_item *itn = &items[tn->item_idx];
+            int ci = tn->cacheable ? wc_find(tn->dev, tn->ino, (off_t)itn->file_off, tn->k0, tn->dk, tn->m0, tn->dm, itn->type) : -1;
+            if (ci < 0) {
+                if (tn->cacheable) wc_misses++;
+                uint8_t *dst = NULL;
+                size_t woff = tn->cacheable ? wc_alloc_avoid(tn->bytes, cur_wc_off, cur_wc_len) : (size_t)-1;
+                if (woff != (size_t)-1) {
+                    dst = wc_va + woff;
+                    next_dsp = wc_dsp + (uint32_t)woff;
+                    next_in_wc = 1;
+                    next_wc_off = woff;
+                    next_scratch_slot = cur_scratch_slot;
+                } else {
+                    next_scratch_slot = cur_scratch_slot ^ 1;
+                    dst = stage_va + (size_t)next_scratch_slot * stage_sz;
+                    next_dsp = stage_dsp + (uint32_t)((size_t)next_scratch_slot * stage_sz);
+                    next_in_wc = 0;
+                    next_wc_off = 0;
+                }
+                mk_sw_job(&sj[1], itn, tn, dst);
+                stage_kick(&sj[1]);
+                async = 1;
+            }
+        }
+
+        int reuse_x = 0;
+        if (i > 0) {
+            const mm_tile *tp = &tl[i - 1];
+            const npu_mm_batch_item *itp = &items[tp->item_idx];
+            if (it->A == itp->A && it->lda == itp->lda && it->T == itp->T &&
+                t->k0 == tp->k0 && t->dk == tp->dk)
+                reuse_x = 1;
+        }
+        const int ok = npu_mm_run_dsp(pool, it->type, cur_dsp, t->dk, t->dm,
+                                      it->A + t->k0, it->lda, NULL, it->T,
+                                      it->C + t->m0, it->ldc, t->k0 > 0, reuse_x);
+        if (async) {
+            stage_join();
+            const mm_tile *tn = &tl[i + 1];
+            const npu_mm_batch_item *itn = &items[tn->item_idx];
+            if (drop_pc) drop_tile_pages(itn, tn);
+            if (atomic_load(&sj[1].err)) return 0;
+            if (next_in_wc)
+                wc_commit(tn->dev, tn->ino, (off_t)itn->file_off, tn->k0, tn->dk, tn->m0, tn->dm, itn->type, next_wc_off, tn->bytes);
+            next_staged = 1;
+        }
+        if (!ok) return 0;
     }
     return 1;
 }
 
 int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K, int M,
                   const float *A, int lda, int T, float *C, int ldc) {
-    return npu_mm_run_staged(pool, type, fd, file_off, NULL, K, M, A, lda, T, C, ldc);
+    npu_mm_batch_item it = { type, fd, file_off, NULL, K, M, T, lda, ldc, A, C };
+    return npu_mm_run_batch(pool, &it, 1);
 }
 
 int npu_mm_run_mem(pool_t *pool, uint32_t type, const uint8_t *raw_w, int K, int M,
                    const float *A, int lda, int T, float *C, int ldc) {
-    return npu_mm_run_staged(pool, type, -1, -1, raw_w, K, M, A, lda, T, C, ldc);
+    npu_mm_batch_item it = { type, -1, -1, raw_w, K, M, T, lda, ldc, A, C };
+    return npu_mm_run_batch(pool, &it, 1);
+}
+
+void npu_mm_prestage(pool_t *pool, uint32_t type, int fd, long long file_off,
+                     const uint8_t *raw_w, int K, int M) {
+    g_pre.valid = 0;
+    if (!up || !stage_va || !npu_gdn_ready()) return;
+    if ((fd < 0 || file_off < 0) && !raw_w) return;
+    if (K < 256 || (K & 255) || M < 1) return;
+    if (type != Q4_T_Q4_0 && type != Q4_T_Q4_K && type != Q4_T_Q5_K &&
+        type != Q4_T_Q6_K && type != Q4_T_Q8_0) return;
+
+    const size_t full_rb = q4_row_bytes(type, (uint64_t)K);
+    /* same first-tile geometry as npu_mm_run_batch */
+    const int nk = (K + 8191) / 8192;
+    int k_tile = ((K / nk) + 255) & ~255;
+    if (k_tile > 8192) k_tile = 8192;
+    if (k_tile < 256) k_tile = 256;
+    const int dk = K < k_tile ? K : k_tile;
+    const size_t rb = q4_row_bytes(type, (uint64_t)dk);
+    int max_m = (int)(stage_sz / rb);
+    if (max_m > MMAX) max_m = MMAX;
+    max_m &= ~31;
+    if (max_m < 32) max_m = 32;
+    const int dm = M < max_m ? M : max_m;
+    const size_t bytes = (size_t)dm * rb;
+    if (bytes > stage_sz) return;
+
+    uint64_t dev_id = 0, ino_id = 0;
+    const fd_map_ent *fm = raw_w ? NULL : fd_map_lookup(fd);
+    if (fm) { dev_id = fm->dev; ino_id = fm->ino; }
+    if (!raw_w) {
+        if (!fm) return;
+        /* Cacheable tiles go to the persistent cache in run_batch; leave them alone. */
+        if (wc_sz > 0) return;
+    }
+    const uint8_t *msrc = NULL;
+    if (fm) {
+        const size_t fstart = (size_t)file_off;
+        if (fstart + (size_t)dm * full_rb <= fm->sz) msrc = fm->base + fstart;
+    }
+
+    npu_mm_batch_item it = { type, fd, file_off, raw_w, K, M, 1, K, M, NULL, NULL };
+    mm_tile t = { .item_idx = 0, .k0 = 0, .dk = dk, .m0 = 0, .dm = dm,
+                  .rb_full = full_rb, .rb_tile = rb, .k_boff = 0, .bytes = bytes,
+                  .dev = dev_id, .ino = ino_id, .mmap_src = msrc, .cacheable = 0 };
+    sw_job sj;
+    mk_sw_job(&sj, &it, &t, stage_va);
+    if (pool && pool_size(pool) > 1 && sj.dm >= 64) pool_run(pool, sw_worker, &sj, sj.dm);
+    else sw_worker(&sj, 0, 1, sj.dm);
+    if (atomic_load(&sj.err)) return;
+
+    g_pre.dev = dev_id; g_pre.ino = ino_id; g_pre.foff = (off_t)file_off;
+    g_pre.raw_w = raw_w; g_pre.k0 = 0; g_pre.dk = dk; g_pre.m0 = 0; g_pre.dm = dm;
+    g_pre.type = type; g_pre.dsp = stage_dsp; g_pre.valid = 1;
 }
 
 /* ---- experts ---- */

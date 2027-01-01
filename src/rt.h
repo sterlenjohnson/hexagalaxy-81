@@ -7,6 +7,7 @@
 #include "pack8.h"
 #include "sme.h"
 #include "npu_mm.h"
+#include "gpu.h"
 #include <arm_neon.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +38,7 @@ typedef struct {
     const float *x_raw; long long file_off; const mat *mat_src;
 } task;
 static int exact_mode;
+static int rt_defer_off;
 static __attribute__((unused)) double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static __attribute__((unused)) int envi(const char *k, int d) {
     const char *s = getenv(k);
@@ -95,9 +97,30 @@ static __attribute__((unused)) float dotf(const float *a, const float *b, int n)
     return s;
 }
 static __attribute__((unused)) void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
-    float k = 1.0f / sqrtf(dotf(x, x, n) / (float)n + eps);
-    if (w) for (int i = 0; i < n; i++) y[i] = x[i] * k * w[i];
-    else   for (int i = 0; i < n; i++) y[i] = x[i] * k;
+    const float k = 1.0f / sqrtf(dotf(x, x, n) / (float)n + eps);
+    const float32x4_t vk = vdupq_n_f32(k);
+    int i = 0;
+    if (w) {
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i,      vmulq_f32(vmulq_f32(vld1q_f32(x + i),      vk), vld1q_f32(w + i)));
+            vst1q_f32(y + i + 4,  vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4),  vk), vld1q_f32(w + i + 4)));
+            vst1q_f32(y + i + 8,  vmulq_f32(vmulq_f32(vld1q_f32(x + i + 8),  vk), vld1q_f32(w + i + 8)));
+            vst1q_f32(y + i + 12, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 12), vk), vld1q_f32(w + i + 12)));
+        }
+        for (; i + 4 <= n; i += 4)
+            vst1q_f32(y + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vk), vld1q_f32(w + i)));
+        for (; i < n; i++) y[i] = x[i] * k * w[i];
+    } else {
+        for (; i + 16 <= n; i += 16) {
+            vst1q_f32(y + i,      vmulq_f32(vld1q_f32(x + i),      vk));
+            vst1q_f32(y + i + 4,  vmulq_f32(vld1q_f32(x + i + 4),  vk));
+            vst1q_f32(y + i + 8,  vmulq_f32(vld1q_f32(x + i + 8),  vk));
+            vst1q_f32(y + i + 12, vmulq_f32(vld1q_f32(x + i + 12), vk));
+        }
+        for (; i + 4 <= n; i += 4)
+            vst1q_f32(y + i, vmulq_f32(vld1q_f32(x + i), vk));
+        for (; i < n; i++) y[i] = x[i] * k;
+    }
 }
 static __attribute__((unused)) void clip(float *x, const float *s, int n, float thr) {
     if (s) for (int i = 0; i < n; i++) x[i] *= s[i];
@@ -237,23 +260,57 @@ static __attribute__((unused)) int rt_npu_ok(const rt *m, uint32_t type, int K, 
     if (type != Q4_T_Q4_0 && type != Q4_T_Q4_K && type != Q4_T_Q5_K && type != Q4_T_Q6_K && type != Q4_T_Q8_0) return 0;
     return K >= 256 && (K & 255) == 0 && (uint64_t)K * (uint64_t)M >= (512u << 10);
 }
+static __attribute__((unused)) int rt_gpu_mm_ok(const rt *m, uint32_t type, int K, int M, int T, long long foff) {
+    if (m->npu_on || !gpu_requested(0) || exact_mode) return 0;
+    if (m->fd_g < 0 && foff < 0) return 0;
+    int gm = gpu_mode();
+    if (gm != GPU_MODE_ALL && gm != GPU_MODE_PREFILL && gm != GPU_MODE_DECODE) return 0;
+    static int mint_p = -1;
+    static uint64_t min_macs = 0;
+    static int init = 0;
+    if (!init) {
+        mint_p = envi("FOLD8_GPU_MM_MINT", 16);
+        int mm = envi("FOLD8_GPU_MIN_MACS", 262144);
+        min_macs = mm > 0 ? (uint64_t)mm : 0;
+        init = 1;
+    }
+    if (gm == GPU_MODE_DECODE) { if (T < 1) return 0; }
+    else { if (T < mint_p) return 0; }
+    if (type == Q4_T_Q4_0 || type == Q4_T_Q8_0) { if (K < 256 || (K & 31) != 0) return 0; }
+    else if (type == Q4_T_Q4_K || type == Q4_T_Q5_K || type == Q4_T_Q6_K) { if (K < 256 || (K & 255) != 0) return 0; }
+    else return 0;
+    return (uint64_t)K * (uint64_t)M >= min_macs;
+}
 static __attribute__((unused)) void rt_run_tasks(rt *m, const task *tk, int n) {
     if (n <= 0) return;
     size_t mark = m->sused;
     if (m->npu_on) {
         task *rem = rt_sget(m, sizeof(task) * (size_t)n);
         int nr = 0;
+        npu_mm_batch_item bi[16];
+        int bidx[16], nb = 0;
         for (int i = 0; i < n; i++) {
             const task *k = &tk[i];
-            if (k->x_raw && k->y_base && rt_npu_ok(m, k->type, k->n_in, k->n_out, k->nt, k->file_off)) {
-                const int ok = (k->raw && k->w)
-                    ? npu_mm_run_mem(m->pool, k->type, k->w, k->n_in, k->n_out,
-                                     k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc)
-                    : npu_mm_run_fd(m->pool, k->type, m->fd_g, k->file_off, k->n_in, k->n_out,
-                                    k->x_raw, k->n_in, k->nt, k->y_base, (int)k->y_ldc);
-                if (ok) continue;
-                if (!npu_mm_ready()) m->npu_on = 0;
-                /* Rebuild CPU fallback task if quantization was deferred */
+            if (nb < 16 && k->x_raw && k->y_base && rt_npu_ok(m, k->type, k->n_in, k->n_out, k->nt, k->file_off)) {
+                bi[nb] = (npu_mm_batch_item){
+                    .type = k->type,
+                    .fd = (k->raw && k->w) ? -1 : m->fd_g,
+                    .file_off = (k->raw && k->w) ? -1 : k->file_off,
+                    .raw_w = (k->raw && k->w) ? k->w : NULL,
+                    .K = k->n_in, .M = k->n_out, .T = k->nt,
+                    .lda = k->n_in, .ldc = (int)k->y_ldc,
+                    .A = k->x_raw, .C = k->y_base
+                };
+                bidx[nb++] = i;
+            } else {
+                rem[nr++] = *k;
+            }
+        }
+        if (nb > 0 && !npu_mm_run_batch(m->pool, bi, nb)) {
+            if (!npu_mm_ready()) m->npu_on = 0;
+            /* Rebuild CPU fallback tasks for any NPU items whose quantization was deferred */
+            for (int b = 0; b < nb; b++) {
+                const task *k = &tk[bidx[b]];
                 if (k->mat_src && !k->p8i8 && !k->p8 && !k->fn) {
                     const int saved = m->npu_on; m->npu_on = 0;
                     act fa = rt_quantize(m, k->x_raw, NULL, k->nt, k->n_in);
@@ -262,10 +319,51 @@ static __attribute__((unused)) void rt_run_tasks(rt *m, const task *tk, int n) {
                     for (int t = 0; t < k->nt; t++) fk.ys[t] = k->ys[t];
                     m->npu_on = saved;
                     rem[nr++] = fk;
-                    continue;
+                } else {
+                    rem[nr++] = *k;
                 }
             }
-            rem[nr++] = *k;
+        }
+        if (nr == 0) { m->sused = mark; return; }
+        tk = rem; n = nr;
+    } else if (gpu_requested(0) && !exact_mode) {
+        task *rem = rt_sget(m, sizeof(task) * (size_t)n);
+        int nr = 0;
+        gpu_mm_item gi[16];
+        int gidx[16], ng = 0;
+        for (int i = 0; i < n; i++) {
+            const task *k = &tk[i];
+            if (ng < 16 && k->x_raw && k->y_base && rt_gpu_mm_ok(m, k->type, k->n_in, k->n_out, k->nt, k->file_off)) {
+                gi[ng] = (gpu_mm_item){
+                    .type = k->type,
+                    .fd = (k->raw && k->w) ? -1 : m->fd_g,
+                    .file_off = (k->raw && k->w) ? -1 : k->file_off,
+                    .raw_w = (k->raw && k->w) ? k->w : NULL,
+                    .K = k->n_in, .M = k->n_out, .T = k->nt,
+                    .lda = k->n_in, .ldc = (int)k->y_ldc,
+                    .A = k->x_raw, .C = k->y_base
+                };
+                gidx[ng++] = i;
+            } else {
+                rem[nr++] = *k;
+            }
+        }
+        if (ng > 0 && !gpu_mm_run_batch(gi, ng)) {
+            if (gpu_strict()) { fprintf(stderr, "gpu-strict: GPU dense matmul failed\n"); abort(); }
+            for (int b = 0; b < ng; b++) {
+                const task *k = &tk[gidx[b]];
+                if (k->mat_src && !k->p8i8 && !k->p8 && !k->fn) {
+                    const int saved = rt_defer_off; rt_defer_off = 1;
+                    act fa = rt_quantize(m, k->x_raw, NULL, k->nt, k->n_in);
+                    task fk = rt_mk(m, k->mat_src, &fa, k->y_base);
+                    fk.y_ldc = k->y_ldc;
+                    for (int t = 0; t < k->nt; t++) fk.ys[t] = k->ys[t];
+                    rt_defer_off = saved;
+                    rem[nr++] = fk;
+                } else {
+                    rem[nr++] = *k;
+                }
+            }
         }
         if (nr == 0) { m->sused = mark; return; }
         tk = rem; n = nr;
@@ -273,7 +371,7 @@ static __attribute__((unused)) void rt_run_tasks(rt *m, const task *tk, int n) {
     int *cum = rt_sget(m, sizeof(int) * (size_t)(n + 1)); long rows = 0;
     int any_sme = 0;
     for (int i = 0; i < n; i++) { rows += tk[i].n_out; if (rt_sme_eligible(&tk[i])) any_sme = 1; }
-    int chunk = (int)(rows / (m->nth * 10)); chunk = chunk < 16 ? 16 : chunk > 256 ? 256 : chunk;
+    int chunk = (int)(rows / (m->nth * 10)); chunk = chunk < 16 ? 16 : chunk > 512 ? 512 : chunk;
     if (any_sme) { chunk = (chunk + 31) & ~31; if (chunk < 32) chunk = 32; }
     else chunk &= ~7;
     cum[0] = 0;
@@ -312,8 +410,12 @@ static __attribute__((unused)) void sa_worker(void *a, int tid, int nt, int n) {
 }
 static __attribute__((unused)) act rt_quantize(rt *m, const float *x, const float *const *rows, int T, int n) {
     act c = { .T = T, .x = x, .n = n };
-    if (m->npu_on && !rows && !exact_mode && T >= m->npu_mint && n >= 256 && (n & 255) == 0)
-        return c;   /* defer CPU quantization until an un-offloaded matrix actually needs it */
+    if (!rt_defer_off && !rows && !exact_mode && n >= 256) {
+        if (m->npu_on && T >= m->npu_mint && (n & 255) == 0)
+            return c;   /* defer CPU quantization until an un-offloaded matrix actually needs it */
+        if (!m->npu_on && (n & 31) == 0 && rt_gpu_mm_ok(m, Q4_T_Q4_0, n, 1024, T, 0))
+            return c;
+    }
     const int pk = n % 32 ? 0 : m->pk;
     const int thr32 = rt_sme_min_for(1), thr_k = rt_sme_min_for(0);
     const int has32 = m->pk_h32 || (!m->pk_h256 && !m->pk_h16);
@@ -355,13 +457,14 @@ static __attribute__((unused)) task rt_mk(rt *m, const mat *w, const act *c, flo
     int T = c->T; task k = { NULL, NULL, w->w, w->rb, w->n_in, w->n_out, T, NULL, NULL, NULL, NULL, rt_sget(m, sizeof(float *) * (size_t)T), 0, NULL, NULL, NULL, {0}, w->raw, c->ap, c->sa, y, (size_t)w->n_out, c->x, w->file_off, w };
     for (int t = 0; t < T; t++) k.ys[t] = y + (size_t)t * w->n_out;
     k.type = w->type;
-    if (rt_npu_ok(m, w->type, w->n_in, w->n_out, T, w->file_off) && c->x) return k;
-    /* If rt_quantize deferred CPU quantization (npu_on), quantize lazily for CPU fallback matrices */
+    if (!rt_defer_off && (rt_npu_ok(m, w->type, w->n_in, w->n_out, T, w->file_off) ||
+                          rt_gpu_mm_ok(m, w->type, w->n_in, w->n_out, T, w->file_off)) && c->x) return k;
+    /* If rt_quantize deferred CPU quantization (npu/gpu), quantize lazily for CPU fallback matrices */
     act tmp_a;
     if (w->type != Q4_T_F32 && !exact_mode && !c->q32 && !c->q256 && !c->px && !c->hl && !c->ap && c->x) {
-        const int saved = m->npu_on; m->npu_on = 0;
+        const int saved = rt_defer_off; rt_defer_off = 1;
         tmp_a = rt_quantize(m, c->x, NULL, T, c->n);
-        m->npu_on = saved;
+        rt_defer_off = saved;
         c = &tmp_a;
         k.ap = c->ap; k.sa = c->sa;
     }

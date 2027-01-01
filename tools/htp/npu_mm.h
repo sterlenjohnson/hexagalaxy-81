@@ -44,6 +44,7 @@ static mm_thr *g_mm_thr;              /* VTCM */
 static uint8_t *g_mm_x, *g_mm_y, *g_mm_w;
 static uint32_t g_mm_wsz;
 static uint16_t *g_mm_bias;           /* HMX output scale 1/16, takes the weight boost out */
+static int g_mm_nthreads = N_HVX_THREADS; /* active DSP threads (2..N_HVX_THREADS; tid 0 = HMX) */
 static hvx_dma_desc0_t g_mm_desc[N_HVX_THREADS][2] __attribute__((aligned(64)));
 
 static struct {
@@ -608,6 +609,7 @@ static void mm_dma2d(hvx_dma_desc0_t *d, const void *src, uint32_t sstride, void
 
 /* X rows -> activation tiles [token block of 32][K / 32][16 vectors], vector = token pair x 32 columns */
 static void mm_packx(int tid) {
+    if (tid >= g_mm_nthreads) return;
     mm_thr *T = &g_mm_thr[tid];
     const uint32_t rb = (uint32_t)J.K * 2;
     int n = 32; while (n > 2 && (uint32_t)n * rb > 2 * MM_RAW) n >>= 1;
@@ -660,6 +662,7 @@ static void hc_out(int c);        /* npu_hc.h */
 static inline int mm_src(int c) { return J.mode == 2 ? (c & 3) * 64 + c / 4 : c; }
 
 static void mm_pipe(int tid) {
+    if (tid >= g_mm_nthreads) return;
     if (tid == 0) {
         for (int c = 0; c < J.ncol; c++) {
             /* freed first: until then ready still belongs to the slot's previous column */

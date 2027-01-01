@@ -3438,10 +3438,13 @@ qwen4_model *qwen4_load(const char *main_path, const char *sidecar_path,
     m->batch_cap = q4_env_int("FOLD8_Q4_PREFILL_B", 2048);
     if (m->batch_cap < 1) m->batch_cap = 1;
     if (m->batch_cap > m->c.n_ctx) m->batch_cap = m->c.n_ctx;
-    /* The batched path does not use the GPU or NPU offloads, so keep the
-       existing sequential path when either is requested. */
+    /* The batched path does not use per-layer GPU matvecs or NPU-IQ1 offloads;
+       head-only and attention-only GPU modes work cleanly with batched prefill. */
+    const int gm_load = gpu_mode();
+    const int gpu_head_only = q4_env_flag("FOLD8_GPU_HEAD_ONLY", 0) || gm_load == GPU_MODE_HEAD;
+    const int gpu_attn_only = (gm_load == GPU_MODE_ATTN || gm_load == GPU_MODE_PREFILL);
     m->batch_ok = q4_env_flag("FOLD8_Q4_PREFILL", 1) &&
-                  !gpu_requested(use_gpu) && !npu_available();
+                  !(gpu_requested(use_gpu) && !gpu_head_only && !gpu_attn_only) && !npu_available();
     if (alloc_state(m) != 0) { qwen4_free(m); return NULL; }
     qs_init(m);
     build_rope_tables(m);
@@ -3451,6 +3454,12 @@ qwen4_model *qwen4_load(const char *main_path, const char *sidecar_path,
        uploaded once and stay resident; only activations move per token.
        Default mode falls back to CPU per tensor, --gpu-strict does not. */
     if (gpu_requested(use_gpu)) {
+        if (gpu_attn_only) {
+            if (!gpu_init() && gpu_strict()) {
+                fprintf(stderr, "gpu-strict: Adreno GPU unavailable\n");
+                qwen4_free(m); return NULL;
+            }
+        } else {
         if (m->out_w->type == Q4_T_Q4_K)
             m->gpu = gpu_head_create(m->out_w->data, m->out_w->dims[0], m->out_w->dims[1]);
         if (!m->gpu && !gpu_strict())
@@ -3458,7 +3467,7 @@ qwen4_model *qwen4_load(const char *main_path, const char *sidecar_path,
         /* FOLD8_GPU_HEAD_ONLY=1: only the output head goes to the GPU; the
          * per-layer offloads replace the CPU's batched matvecs with single
          * synchronous dispatches (~0.19 ms floor each, 2026-12-20) */
-        int head_only = q4_env_flag("FOLD8_GPU_HEAD_ONLY", 0);
+        int head_only = gpu_head_only;
         for (int il = 0; il < m->c.n_layer && !head_only; il++) {
             q4_layer *L = &m->L[il];
             if (L->is_recr) {
@@ -3518,6 +3527,7 @@ qwen4_model *qwen4_load(const char *main_path, const char *sidecar_path,
                 fprintf(stderr, "qwen4: GPU unsupported types kept on CPU: %s\n", list);
             }
         }
+        } /* !gpu_attn_only */
     }
 
     /* F16 PLE depthwise convolution weights -> float, layout [channel][tap]. */
@@ -8219,6 +8229,92 @@ static void kv_store_rows(qwen4_model *m, q4_layer *L, const int *pos, int T) {
 }
 #include "qwen4_qsa.h"
 
+static int qwen4_gpu_attn_prefill(qwen4_model *m, q4_layer *L, int pos0, int T,
+                                  const float *q, const float *qgate, float *out) {
+    if (!gpu_requested(0)) return 0;
+    const int gm = gpu_mode();
+    if (gm != GPU_MODE_ATTN && gm != GPU_MODE_PREFILL && gm != GPU_MODE_ALL) return 0;
+    static int attn_mint = -1;
+    if (attn_mint < 0) attn_mint = q4_env_int("FOLD8_GPU_ATTN_MINT", 32);
+    q4_cfg *c = &m->c;
+    const int H = c->n_head, KV = c->n_head_kv, D = c->head_dim;
+    if (T < attn_mint || (D != 64 && D != 128 && D != 256 && D != 512)) return 0;
+    const int klen = pos0 + T;
+    if (klen < 1) return 0;
+    const size_t kv_elems = (size_t)KV * (size_t)klen * (size_t)D;
+    static uint16_t *kh_buf, *vh_buf;
+    static size_t kv_cap;
+    static int *lo_buf, *cnt_buf;
+    static int t_cap;
+    if (kv_cap < kv_elems) {
+        uint16_t *nk = (uint16_t *)realloc(kh_buf, kv_elems * sizeof(uint16_t));
+        uint16_t *nv = (uint16_t *)realloc(vh_buf, kv_elems * sizeof(uint16_t));
+        if (!nk || !nv) return 0;
+        kh_buf = nk; vh_buf = nv; kv_cap = kv_elems;
+    }
+    if (t_cap < T) {
+        int *nl = (int *)realloc(lo_buf, (size_t)T * sizeof(int));
+        int *nc = (int *)realloc(cnt_buf, (size_t)T * sizeof(int));
+        if (!nl || !nc) return 0;
+        lo_buf = nl; cnt_buf = nc; t_cap = T;
+    }
+    for (int t = 0; t < T; t++) { lo_buf[t] = 0; cnt_buf[t] = pos0 + t + 1; }
+    const int slot = L->full_slot;
+    if (m->kv_type == Q4_KV_F32) {
+        const float *kvk_f = (const float *)m->kv_k;
+        const float *kvv_f = (const float *)m->kv_v;
+        for (int p = 0; p < klen; p++) {
+            for (int kh = 0; kh < KV; kh++) {
+                const float *ks = kvk_f + (((size_t)slot * c->n_ctx + (size_t)p) * KV + kh) * D;
+                const float *vs = kvv_f + (((size_t)slot * c->n_ctx + (size_t)p) * KV + kh) * D;
+                __fp16 *kd = (__fp16 *)(kh_buf + ((size_t)kh * klen + (size_t)p) * D);
+                __fp16 *vd = (__fp16 *)(vh_buf + ((size_t)kh * klen + (size_t)p) * D);
+                for (int i = 0; i < D; i += 4) {
+                    vst1_f16(kd + i, vcvt_f16_f32(vld1q_f32(ks + i)));
+                    vst1_f16(vd + i, vcvt_f16_f32(vld1q_f32(vs + i)));
+                }
+            }
+        }
+    } else if (m->kv_type == Q4_KV_F16) {
+        const size_t rb = m->kv_row_bytes;
+        const size_t pstr = (size_t)KV * rb;
+        const uint8_t *kb = m->kv_k + (size_t)slot * c->n_ctx * pstr;
+        const uint8_t *vb = m->kv_v + (size_t)slot * c->n_ctx * pstr;
+        for (int p = 0; p < klen; p++) {
+            for (int kh = 0; kh < KV; kh++) {
+                memcpy(kh_buf + ((size_t)kh * klen + (size_t)p) * D, kb + (size_t)p * pstr + (size_t)kh * rb, (size_t)D * 2);
+                memcpy(vh_buf + ((size_t)kh * klen + (size_t)p) * D, vb + (size_t)p * pstr + (size_t)kh * rb, (size_t)D * 2);
+            }
+        }
+    } else {
+        const size_t rb = m->kv_row_bytes;
+        const size_t pstr = (size_t)KV * rb;
+        const uint8_t *kb = m->kv_k + (size_t)slot * c->n_ctx * pstr;
+        const uint8_t *vb = m->kv_v + (size_t)slot * c->n_ctx * pstr;
+        float tmp[512];
+        for (int p = 0; p < klen; p++) {
+            for (int kh = 0; kh < KV; kh++) {
+                q4_kv_dequant_vec(m->kv_type, kb + (size_t)p * pstr + (size_t)kh * rb, tmp, D);
+                __fp16 *kd = (__fp16 *)(kh_buf + ((size_t)kh * klen + (size_t)p) * D);
+                for (int i = 0; i < D; i += 4) vst1_f16(kd + i, vcvt_f16_f32(vld1q_f32(tmp + i)));
+                q4_kv_dequant_vec(m->kv_type, vb + (size_t)p * pstr + (size_t)kh * rb, tmp, D);
+                __fp16 *vd = (__fp16 *)(vh_buf + ((size_t)kh * klen + (size_t)p) * D);
+                for (int i = 0; i < D; i += 4) vst1_f16(vd + i, vcvt_f16_f32(vld1q_f32(tmp + i)));
+            }
+        }
+    }
+    if (!gpu_attn_prefill(q, kh_buf, vh_buf, out, T, H, KV, D, klen, lo_buf, cnt_buf, 1.0f / sqrtf((float)D)))
+        return 0;
+    const size_t total = (size_t)T * (size_t)H * (size_t)D;
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (size_t i = 0; i + 4 <= total; i += 4) {
+        float32x4_t g = vld1q_f32(qgate + i);
+        float32x4_t s = vdivq_f32(one, vaddq_f32(one, vexpf4(vnegq_f32(g))));
+        vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), s));
+    }
+    return 1;
+}
+
 static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
                             const float *x, float *out) {
     q4_cfg *c = &m->c;
@@ -8270,6 +8366,7 @@ static void qsa_layer_batch(qwen4_model *m, q4_layer *L, int pos0, int T,
     attn_batch_job j = { m, L, T, pos0, B->qbuf, B->qgate, B->att_out, B->scores };
     int tasks = T * c->n_head;
     if (T == 0) {
+    } else if (qwen4_gpu_attn_prefill(m, L, pos0, T, B->qbuf, B->qgate, B->att_out)) {
     } else if (sa_on(m, T)) {
         sa_attention(m, L, pos0, T, NULL, B->qbuf, B->qgate, B->att_out);
     } else if (attn_split_ok(c, T) ||

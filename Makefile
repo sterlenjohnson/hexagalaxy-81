@@ -54,7 +54,7 @@ $(TDIR)/%: tools/%.c $(TDIR)/lib/quant.o $(TLIB)
 	$(CC) $(TCFLAGS) -o $@ $< $(TDIR)/lib/quant.o $(TLIB) -lm -ldl
 
 # test_engine includes the engine and uses section garbage collection for its unused model backends.
-$(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c src/json.c src/prompt_draft.h src/thermal.h src/cpu_gov.h src/cpu_limit.h $(TDIR)/lib/pool.o
+$(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c src/json.c src/prompt_draft.h src/thermal.h src/cpu_gov.h src/cpu_limit.h src/cpu_topo.h $(TDIR)/lib/pool.o
 	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< $(TDIR)/lib/pool.o -Wl,--gc-sections -lm -ldl
 $(TDIR)/test_media: tools/test_media.c src/media.c $(HDR)
 	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections -lm -ldl
@@ -75,7 +75,7 @@ $(TDIR)/test_chat: src/chat.c src/chat.h src/json.c src/json.h src/tok.c src/tok
 $(TDIR)/test_route_cache: src/route_cache.h
 $(TDIR)/test_prompt_draft: src/prompt_draft.h
 $(TDIR)/test_thermal: src/thermal.h
-$(TDIR)/test_cpu_limit: src/cpu_limit.h src/cpu_gov.h src/thermal.h src/pool.h
+$(TDIR)/test_cpu_limit: src/cpu_limit.h src/cpu_gov.h src/cpu_topo.h src/thermal.h src/pool.h
 
 $(TDIR)/random.bin:
 	@mkdir -p $(@D)

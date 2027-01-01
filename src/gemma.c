@@ -27,6 +27,7 @@ struct gemma {
     tokenizer tok;
     int E, nl, nown, win, P, n_ctx, batch, V; float eps, cap;
     layer L[MAXL]; const float *onorm, *plnorm; mat plproj, head;
+    gpu_tensor *ghead;
     const uint8_t *embd, *ple; uint32_t embd_t, ple_t;
     float *frq[2]; int rD[2];                                /* rotation per position: full, sliding */
     float *hs, *hk; int hrows;                               /* output states of the last evaluation; the draft's start */
@@ -144,10 +145,41 @@ static void attn_chunk(void *a, int tid, int nt, int n) {
         else { float *o = J->part + (size_t)u * 4 * D; memset(o, 0, sizeof(float) * (size_t)nq * D); for (int h = 0; h < nq; h++) J->sum[(size_t)u * 4 + h] = expsum(s[h], c1 - c0, J->mx[(size_t)g * J->nch * 4 + h]); mix(nq, J->S, kh, lo + c0, c1 - c0, s, o); }
     }
 }
-/* self: 1 = the token at pos sees its own KV entry, 0 = draft model (earlier positions only) */
-static void attend(gemma *m, const layer *L, const layer *S, const float *q, float *o, const int *pos, const int *hi, int T, int self) {
+/* self: 1 = the token at pos sees its own KV entry, 0 = draft model (earlier positions only)
+ * pre_o: optional next NPU matrix (L->o) to pre-stage while GPU FlashAttention-2 executes! */
+static void attend(gemma *m, const layer *L, const layer *S, const float *q, float *o, const int *pos, const int *hi, int T, int self, const mat *pre_o) {
     const size_t mark = m->sused; const int D = L->D, H = L->H; ajob J = { .S = S, .q = q, .o = o, .pos = pos, .D = D, .H = H, .T = T, .win = L->swa ? m->win : 0, .G = self ? 0 : -1 };
     J.ng = S->KV * ((H / S->KV + 3) / 4); J.smax = (L->swa ? m->win + (hi ? m->batch : 0) : pos[T - 1] + 1) + 8; if (L->swa) J.hi = hi;
+    if (gpu_requested(0) && !exact_mode && (D == 64 || D == 128 || D == 256 || D == 512)) {
+        const int gm = gpu_mode();
+        static int attn_mint = -1;
+        if (attn_mint < 0) attn_mint = envi("FOLD8_GPU_ATTN_MINT", 32);
+        if ((gm == GPU_MODE_ALL || gm == GPU_MODE_ATTN || gm == GPU_MODE_PREFILL) && T >= attn_mint) {
+            int *lo = (int *)sget(m, sizeof(int) * (size_t)T);
+            int *cnt = (int *)sget(m, sizeof(int) * (size_t)T);
+            for (int t = 0; t < T; t++) {
+                lo[t] = first_pos(&J, t);
+                cnt[t] = (J.hi ? J.hi[t] : J.pos[t]) - lo[t] + 1 + J.G;
+            }
+            if (gpu_attn_prefill_start(q, (const uint16_t *)S->K, (const uint16_t *)S->V,
+                                       T, H, S->KV, D, S->cap, lo, cnt, 1.0f)) {
+                /* True 3-processor overlap: while Adreno 840 executes FlashAttention-2,
+                 * Oryon CPU pre-stages L->o into the Hexagon NPU dma-buf! */
+                if (pre_o && m->npu_on && rt_npu_ok(&m->rt_, pre_o->type, pre_o->n_in, pre_o->n_out, T, pre_o->file_off)) {
+                    npu_mm_prestage(m->pool, pre_o->type,
+                                    (pre_o->raw && pre_o->w) ? -1 : m->fd_g,
+                                    (pre_o->raw && pre_o->w) ? -1 : pre_o->file_off,
+                                    (pre_o->raw && pre_o->w) ? pre_o->w : NULL,
+                                    pre_o->n_in, pre_o->n_out);
+                }
+                if (gpu_attn_prefill_wait(o, T, H, D)) {
+                    m->sused = mark;
+                    return;
+                }
+            }
+            if (gpu_strict()) { fprintf(stderr, "gpu-strict: Gemma FlashAttention prefill failed\n"); abort(); }
+        }
+    }
     J.qh = sget(m, (size_t)T * H * D * 2); for (size_t i = 0; i < (size_t)T * H * D; i += 8) vst1q_f16(J.qh + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(q + i)), vcvt_f16_f32(vld1q_f32(q + i + 4))));
     if (hi || J.ng * T >= 3 * m->nth || pos[T - 1] < 24) { atomic_store(&J.next, 0); pool_run(m->pool, attn_whole, &J, m->nth); m->sused = mark; return; }
     J.nch = (2 * m->nth + J.ng * T - 1) / (J.ng * T); const int nu = J.ng * T * J.nch;
@@ -204,11 +236,68 @@ static void vec_worker(void *a, int tid, int nt, int n_) {
                 rmsnorm(k, L->kn, tmp, D, m->eps); rotate(tmp, cs, D); for (int i = 0; i < D; i += 4) vst1_f16(L->K + c + i, vcvt_f16_f32(vld1q_f32(tmp + i)));
             }
             break; }
-        case V_ATT: rmsnorm(y, L->pan, y, E, m->eps); for (int i = 0; i < E; i++) x[i] += y[i]; rmsnorm(x, L->fn, n, E, m->eps); break;
+        case V_ATT: {
+            /* Fused NEON: rmsnorm(y, pan) -> x += y (tracking sum(x^2)) -> n = x * k_fn * fn */
+            const float ky = 1.0f / sqrtf(dotf(y, y, E) / (float)E + m->eps);
+            const float32x4_t vky = vdupq_n_f32(ky);
+            float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
+            const float *pan = L->pan, *fn = L->fn;
+            int i = 0;
+            for (; i + 8 <= E; i += 8) {
+                float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(y + i), vky), vld1q_f32(pan + i));
+                float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(pan + i + 4));
+                float32x4_t x0 = vaddq_f32(vld1q_f32(x + i), y0);
+                float32x4_t x1 = vaddq_f32(vld1q_f32(x + i + 4), y1);
+                vst1q_f32(x + i, x0); vst1q_f32(x + i + 4, x1);
+                s0 = vfmaq_f32(s0, x0, x0); s1 = vfmaq_f32(s1, x1, x1);
+            }
+            float ss = vaddvq_f32(vaddq_f32(s0, s1));
+            for (; i < E; i++) { x[i] += y[i] * ky * pan[i]; ss += x[i] * x[i]; }
+            const float kx = 1.0f / sqrtf(ss / (float)E + m->eps);
+            const float32x4_t vkx = vdupq_n_f32(kx);
+            i = 0;
+            for (; i + 8 <= E; i += 8) {
+                vst1q_f32(n + i,     vmulq_f32(vmulq_f32(vld1q_f32(x + i),     vkx), vld1q_f32(fn + i)));
+                vst1q_f32(n + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vkx), vld1q_f32(fn + i + 4)));
+            }
+            for (; i < E; i++) n[i] = x[i] * kx * fn[i];
+            break; }
         case V_GELU: gelu_mul(J->g + (size_t)t * F, J->u + (size_t)t * F, F); break;
-        case V_FFN: rmsnorm(y, L->pfn, y, E, m->eps); for (int i = 0; i < E; i++) x[i] += y[i]; if (!J->ple) for (int i = 0; i < E; i++) x[i] *= L->scale; break;
+        case V_FFN: {
+            const float ky = 1.0f / sqrtf(dotf(y, y, E) / (float)E + m->eps);
+            const float32x4_t vky = vdupq_n_f32(ky);
+            const float *pfn = L->pfn;
+            if (!J->ple) {
+                const float32x4_t vsc = vdupq_n_f32(L->scale);
+                int i = 0;
+                for (; i + 8 <= E; i += 8) {
+                    float32x4_t x0 = vfmaq_f32(vld1q_f32(x + i),     vmulq_f32(vld1q_f32(y + i),     vky), vld1q_f32(pfn + i));
+                    float32x4_t x1 = vfmaq_f32(vld1q_f32(x + i + 4), vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(pfn + i + 4));
+                    vst1q_f32(x + i, vmulq_f32(x0, vsc)); vst1q_f32(x + i + 4, vmulq_f32(x1, vsc));
+                }
+                for (; i < E; i++) x[i] = (x[i] + y[i] * ky * pfn[i]) * L->scale;
+            } else {
+                int i = 0;
+                for (; i + 8 <= E; i += 8) {
+                    vst1q_f32(x + i,     vfmaq_f32(vld1q_f32(x + i),     vmulq_f32(vld1q_f32(y + i),     vky), vld1q_f32(pfn + i)));
+                    vst1q_f32(x + i + 4, vfmaq_f32(vld1q_f32(x + i + 4), vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(pfn + i + 4)));
+                }
+                for (; i < E; i++) x[i] += y[i] * ky * pfn[i];
+            }
+            break; }
         case V_PGATE: gelu_mul(J->g + (size_t)t * P, J->ple + (size_t)t * P * m->nl, P); break;
-        case V_PADD: rmsnorm(y, L->ppn, y, E, m->eps); for (int i = 0; i < E; i++) x[i] = (x[i] + y[i]) * L->scale; break;
+        case V_PADD: {
+            const float ky = 1.0f / sqrtf(dotf(y, y, E) / (float)E + m->eps);
+            const float32x4_t vky = vdupq_n_f32(ky), vsc = vdupq_n_f32(L->scale);
+            const float *ppn = L->ppn;
+            int i = 0;
+            for (; i + 8 <= E; i += 8) {
+                float32x4_t x0 = vfmaq_f32(vld1q_f32(x + i),     vmulq_f32(vld1q_f32(y + i),     vky), vld1q_f32(ppn + i));
+                float32x4_t x1 = vfmaq_f32(vld1q_f32(x + i + 4), vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(ppn + i + 4));
+                vst1q_f32(x + i, vmulq_f32(x0, vsc)); vst1q_f32(x + i + 4, vmulq_f32(x1, vsc));
+            }
+            for (; i < E; i++) x[i] = (x[i] + y[i] * ky * ppn[i]) * L->scale;
+            break; }
         }
     }
 }
@@ -229,6 +318,35 @@ static void cap_worker(void *a, int tid, int nt, int n_) {
     if (tid + 1 == nt) for (size_t i = i1 & ~(size_t)3; i < j->n; i++) j->out[i] = j->cap * tanhf(j->out[i] * j->icap);
 }
 
+typedef struct {
+    task tg, tu;
+    size_t b8g, b8u;
+    int E, d256;
+    act *ad;
+    atomic_int next;
+} mlp_fused_job;
+
+static void mlp_fused_worker(void *a, int tid, int nt, int n) {
+    (void)tid; (void)nt;
+    mlp_fused_job *M = a;
+    const int E = M->E;
+    float gb[256], ub[256];
+    int b;
+    while ((b = atomic_fetch_add_explicit(&M->next, 1, memory_order_relaxed)) < n) {
+        const int r0 = b * 256;
+        for (int r = 0; r < 256; r += 8) {
+            const size_t idx = (size_t)((r0 + r) >> 3);
+            M->tg.p8i8(M->tg.w + idx * M->b8g, &M->tg.ia, 0, 1, E, gb + r);
+            M->tu.p8i8(M->tu.w + idx * M->b8u, &M->tu.ia, 0, 1, E, ub + r);
+        }
+        gelu_mul(gb, ub, 256);
+        if (M->d256)
+            p8_quant_i8_256(gb, M->ad->q256 + r0, M->ad->d256 + b, M->ad->b16 + b * 16, M->ad->b32 + b * 8, 256);
+        else
+            p8_quant_i8_32(gb, M->ad->q32 + r0, M->ad->d32 + b * 8, M->ad->s32 + b * 8, 256);
+    }
+}
+
 /* one layer; S = layer whose KV is used, own = write this layer's KV, ple [T][nl][P] already at this layer or NULL */
 static void run_layer(gemma *m, const layer *L, const layer *S, int E, float *x, const int *pos, const int *hi, int T, int own, float *ple, int self, const float *cs) {
     const size_t mark = m->sused; const int D = L->D, H = L->H, F = L->g.n_out; double t0;
@@ -240,15 +358,39 @@ static void run_layer(gemma *m, const layer *L, const layer *S, int E, float *x,
         if (own) { J.k = J.v = sgetf(m, (size_t)T * L->KV * D); tk[nk++] = mk(m, &L->k, &a, J.k); if (L->has_v) { J.v = sgetf(m, (size_t)T * L->KV * D); tk[nk++] = mk(m, &L->v, &a, J.v); } }
         run_tasks(m, tk, nk); });
     vec(m, &J, V_QKV, T);
-    STEP(P_ATTN, attend(m, L, S, q, o, pos, hi, T, self));
+    STEP(P_ATTN, attend(m, L, S, q, o, pos, hi, T, self, &L->o));
     STEP(P_OUT, { act a = quantize(m, o, NULL, T, H * D); task tk = mk(m, &L->o, &a, y); run_tasks(m, &tk, 1); });
     vec(m, &J, V_ATT, T);
-    J.g = sgetf(m, (size_t)T * F); J.u = sgetf(m, (size_t)T * F);
-    STEP(P_MLP, { act a = quantize(m, n, NULL, T, E); task tk[2] = { mk(m, &L->g, &a, J.g), mk(m, &L->u, &a, J.u) }; run_tasks(m, tk, 2); });
-    vec(m, &J, V_GELU, T);
-    STEP(P_DOWN, { act a = quantize(m, J.g, NULL, T, F); task tk = mk(m, &L->d, &a, y); run_tasks(m, &tk, 1); });
+    if (T == 1 && !exact_mode && (F % 256) == 0 && L->g.p8i8 && L->u.p8i8 && L->d.p8i8 &&
+        !L->g.raw && !L->u.raw && !L->d.raw &&
+        !rt_npu_ok(&m->rt_, L->g.type, E, F, 1, L->g.file_off) &&
+        !rt_gpu_mm_ok(&m->rt_, L->g.type, E, F, 1, L->g.file_off)) {
+        /* Fused T=1 decode: compute gate+up, apply gelu_mul, and quantize for down
+         * in 256-row L1 stack tiles across all threads (0 J.g/J.u RAM traffic!). */
+        act ad = { .T = 1, .x = NULL, .n = F };
+        if (L->d.d256) {
+            ad.q256 = sget(m, (size_t)F); ad.d256 = sgetf(m, (size_t)(F / 256));
+            ad.b16 = sget(m, (size_t)(F / 16) * 4); ad.b32 = sget(m, (size_t)(F / 32) * 4);
+        } else {
+            ad.q32 = sget(m, (size_t)F); ad.d32 = sgetf(m, (size_t)(F / 32));
+            ad.s32 = sget(m, (size_t)(F / 32) * 4);
+        }
+        STEP(P_MLP, {
+            act a = quantize(m, n, NULL, 1, E);
+            task tg = mk(m, &L->g, &a, NULL), tu = mk(m, &L->u, &a, NULL);
+            mlp_fused_job MJ = { tg, tu, L->g.rb * 8, L->u.rb * 8, E, L->d.d256, &ad, 0 };
+            pool_run(m->pool, mlp_fused_worker, &MJ, F / 256);
+        });
+        STEP(P_DOWN, { task tk = mk(m, &L->d, &ad, y); run_tasks(m, &tk, 1); });
+    } else {
+        J.g = sgetf(m, (size_t)T * F); J.u = sgetf(m, (size_t)T * F);
+        STEP(P_MLP, { act a = quantize(m, n, NULL, T, E); task tk[2] = { mk(m, &L->g, &a, J.g), mk(m, &L->u, &a, J.u) }; run_tasks(m, tk, 2); });
+        vec(m, &J, V_GELU, T);
+        STEP(P_DOWN, { act a = quantize(m, J.g, NULL, T, F); task tk = mk(m, &L->d, &a, y); run_tasks(m, &tk, 1); });
+    }
     vec(m, &J, V_FFN, T);
     if (ple) {
+        if (!J.g) J.g = sgetf(m, (size_t)T * m->P);
         STEP(P_PLE, { act a = quantize(m, x, NULL, T, E); task tk = mk(m, &L->ig, &a, J.g); run_tasks(m, &tk, 1); });
         vec(m, &J, V_PGATE, T);
         STEP(P_PLE, { act a = quantize(m, J.g, NULL, T, m->P); task tk = mk(m, &L->pj, &a, y); run_tasks(m, &tk, 1); });
@@ -298,7 +440,11 @@ int gemma_eval(gemma *m, const int *ids, int T, int pos, int rows, float *out) {
         t1 = now(); float *h = x + (size_t)(T - rows) * E; m->hrows = rows; if (rows > GEMMA_BACK) m->hrows = 0;
         for (int t = 0; t < rows; t++) { float *v = h + (size_t)t * E; rmsnorm(v, m->onorm, v, E, m->eps); }
         const int k = rows < GEMMA_BACK ? rows : GEMMA_BACK; memcpy(m->hs, h + (size_t)(rows - k) * E, sizeof(float) * (size_t)k * E); memcpy(m->hk, h + (size_t)(rows - 1) * E, sizeof(float) * (size_t)E);
-        act a = quantize(m, h, NULL, rows, E); task tk = mk(m, &m->head, &a, out); run_tasks(m, &tk, 1);
+        if (rows == 1 && m->ghead && gpu_tensor_matvec(m->ghead, h, out) == 0) {
+            /* done on Adreno GPU */
+        } else {
+            act a = quantize(m, h, NULL, rows, E); task tk = mk(m, &m->head, &a, out); run_tasks(m, &tk, 1);
+        }
         if (m->cap > 0) {
             const size_t tot = (size_t)rows * m->V;
             capjob cj = { out, tot, m->cap, 1.0f / m->cap };
@@ -399,6 +545,9 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
         m->npu_mint = envi("FOLD8_NPU_MM_MINT", 16);
         if (m->batch == 256 && n_ctx >= 512) m->batch = 512;
     }
+    if (gpu_requested(0)) {
+        if (!gpu_init() && gpu_strict()) { fprintf(stderr, "gpu-strict: Adreno GPU unavailable\n"); return NULL; }
+    }
     int FF = 0, HD = 0; double kv = 0;
     /* what fits: free memory less a reserve for Android, buffers and the conversation; the rest is read from flash in every pass */
     {
@@ -427,7 +576,17 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
         if (l < m->nown) { L->cap = L->swa && m->win + m->batch + GEMMA_BACK < n_ctx ? m->win + m->batch + GEMMA_BACK : n_ctx; const size_t b = (size_t)L->KV * L->cap * L->D * 2; L->K = malloc(b); L->V = malloc(b); kv += 2.0 * b; }
         FF = L->g.n_out > FF ? L->g.n_out : FF; HD = L->H * L->D > HD ? L->H * L->D : HD;
     }
-    m->onorm = vecf(m, -1, "output_norm.weight", 1); gguf_tensor *te = ten(m, -1, "token_embd.weight", 1); m->embd = te->data; m->embd_t = te->type; m->head = matf(m, -1, gguf_find(g, "output.weight") ? "output.weight" : "token_embd.weight", 0); m->V = m->head.n_out;
+    m->onorm = vecf(m, -1, "output_norm.weight", 1); gguf_tensor *te = ten(m, -1, "token_embd.weight", 1); m->embd = te->data; m->embd_t = te->type;
+    const char *hname = gguf_find(g, "output.weight") ? "output.weight" : "token_embd.weight";
+    m->head = matf(m, -1, hname, 0); m->V = m->head.n_out;
+    if (!exact_mode && gpu_requested(0) && gpu_ready()) {
+        const int gm = gpu_mode();
+        if (gm == GPU_MODE_HEAD || envi("FOLD8_GPU_HEAD", 0)) {
+            gguf_tensor *th = ten(m, -1, hname, 1);
+            if (gpu_tensor_supported(th->type))
+                m->ghead = gpu_tensor_create(th->data, th->type, th->dims[0], th->dims[1]);
+        }
+    }
     if (m->P) { gguf_tensor *tp = ten(m, -1, "per_layer_token_embd.weight", 1); m->ple = tp->data; m->ple_t = tp->type; madvise((void *)((uintptr_t)tp->data & ~(uintptr_t)4095), q4_row_bytes(tp->type, tp->dims[0]) * tp->dims[1], MADV_RANDOM); m->plproj = matf(m, -1, "per_layer_model_proj.weight", 0); m->plnorm = vecf(m, -1, "per_layer_proj_norm.weight", 1); }
     for (int s = 0; s < 2; s++) {
         const int D = s ? U("attention.key_length_swa") : U("attention.key_length"); const float b = gguf_f32(g, s ? "gemma4.rope.freq_base_swa" : "gemma4.rope.freq_base", 10000); m->rD[s] = D; m->frq[s] = malloc(sizeof(float) * (size_t)D / 2);
@@ -453,7 +612,7 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
     fprintf(stderr, "loaded %s: gemma4 %d layers (%d with own KV), embd %d, window %d%s | %d threads, ctx %d, batch %d\n  weights %.2f GB pinned, KV %.0f MB, %.1f s\n", path, m->nl, m->nown, m->E, m->win, m->a.on ? ", draft model" : "", threads, n_ctx, m->batch, pinned * 1e-9, kv * 1e-6, now() - t0);
     return m;
 }
-void gemma_free(gemma *m) { if (!m) return; if (m->S.n) { pthread_mutex_lock(&m->S.mu); m->S.stop = 1; pthread_cond_broadcast(&m->S.cv); pthread_mutex_unlock(&m->S.mu); for (int i = 0; i < m->S.nth; i++) pthread_join(m->S.th[i], NULL); } pool_destroy(m->pool); free(m); }
+void gemma_free(gemma *m) { if (!m) return; if (m->ghead) gpu_tensor_free(m->ghead); if (m->S.n) { pthread_mutex_lock(&m->S.mu); m->S.stop = 1; pthread_cond_broadcast(&m->S.cv); pthread_mutex_unlock(&m->S.mu); for (int i = 0; i < m->S.nth; i++) pthread_join(m->S.th[i], NULL); } pool_destroy(m->pool); free(m); }
 int gemma_n_vocab(const gemma *m) { return m->V; }
 int gemma_n_embd(const gemma *m) { return m->E; }
 int gemma_batch(const gemma *m) { return m->batch; }

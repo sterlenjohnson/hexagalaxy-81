@@ -27,6 +27,25 @@ int npu_mm_run_fd(pool_t *pool, uint32_t type, int fd, long long file_off, int K
 /* Same, when raw GGUF weight rows are already in host RAM (e.g. flash-streamed buffers) */
 int npu_mm_run_mem(pool_t *pool, uint32_t type, const uint8_t *raw_w, int K, int M,
                    const float *A, int lda, int T, float *C, int ldc);
+/* Batched staged dense matmuls: shares the dma-buf weight cache, overlaps
+ * staging of the next matrix/tile with DSP compute, and reuses converted FP16
+ * activations across consecutive tasks sharing (A, lda, K, T) (e.g. Q/K/V, Gate/Up).
+ * Returns 1 if all items completed on NPU, 0 on failure. */
+typedef struct {
+    uint32_t type;
+    int fd;
+    long long file_off;
+    const uint8_t *raw_w;
+    int K, M, T, lda, ldc;
+    const float *A;
+    float *C;
+} npu_mm_batch_item;
+int npu_mm_run_batch(pool_t *pool, const npu_mm_batch_item *items, int n_items);
+
+/* Pre-stage the first tile of the next dense matrix into scratch slot 0 while
+ * another accelerator (e.g. Adreno GPU FlashAttention-2) is executing. */
+void npu_mm_prestage(pool_t *pool, uint32_t type, int fd, long long file_off,
+                     const uint8_t *raw_w, int K, int M);
 
 /* Experts of one layer: down [pos + i][2048] = down(SiLU(gate(x)) * up(x)) for x = row tok[pos + i], i < g.
  * *staged = 0 on the layer's first call: x [T][2048] is converted once. 1 = done, 0 = use the CPU */

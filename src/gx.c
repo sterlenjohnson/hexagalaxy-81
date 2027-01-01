@@ -286,7 +286,7 @@ struct dma_heap_allocation_data { uint64_t len; uint32_t fd; uint32_t fd_flags; 
 "        for (int t_ = lane; t_ < gs * RG; t_ += 64) {\n" \
 "            const int k = t_ / RG, r = t_ % RG;\n" \
 "            const float gg = rs[k][r], uu = rs[k][RG + r];\n" \
-"            hid[(size_t)(pos + c0 + k) * n_ff + r0 + r] = gg / (1.0f + exp(-gg)) * uu;\n" \
+"            hid[(size_t)(pos + c0 + k) * n_ff + r0 + r] = gg / (1.0f + native_exp(-gg)) * uu;\n" \
 "        }\n" \
 "        barrier(CLK_LOCAL_MEM_FENCE);\n" \
 "    }\n" \
@@ -308,23 +308,24 @@ struct dma_heap_allocation_data { uint64_t len; uint32_t fd; uint32_t fd_flags; 
 "    const int pos = em[4 * e], g = em[4 * e + 1];\n" \
 "    const int rb = (n_ff >> 8) * BB, ib = sb & 7;\n" \
 "    const __global uchar *db = segp(a0, a1, a2, a3, eo[3 * e + 2]) + (size_t)r0 * rb + (sb >> 3) * BB;\n" \
-"    __local float part[64][17];\n" \
 "    for (int c0 = 0; c0 < g; c0 += GS) {\n" \
 "        const int gs = min(GS, g - c0);\n" \
 "#define HB(k) (hid + (size_t)(pos + c0 + min(k, gs - 1)) * n_ff)\n" \
 "        LOADX(HB, n_ff, sb * 32)\n" \
+"        float my_out = 0.0f;\n" \
 "        for (int j = 0; j < 16; j++) {\n" \
 "            const int rl = rq * 16 + j;\n" \
 "            const __global uchar *p = db + rl * rb;\n" \
 "            float acc[GS];\n" \
 "            DECODE(p, ib)\n" \
-"            part[rl][sb] = acc[0];\n" \
+"            float v = acc[0];\n" \
+"            v += sub_group_shuffle_xor(v, 8u);\n" \
+"            v += sub_group_shuffle_xor(v, 4u);\n" \
+"            v += sub_group_shuffle_xor(v, 2u);\n" \
+"            v += sub_group_shuffle_xor(v, 1u);\n" \
+"            if (sb == j) my_out = v;\n" \
 "        }\n" \
-"        barrier(CLK_LOCAL_MEM_FENCE);\n" \
-"        { float a = 0.0f;\n" \
-"          _Pragma(\"unroll\") for (int i = 0; i < 16; i++) a += part[lane][i];\n" \
-"          out[(size_t)(pos + c0) * n_embd + r0 + lane] = a; }\n" \
-"        barrier(CLK_LOCAL_MEM_FENCE);\n" \
+"        out[(size_t)(pos + c0) * n_embd + r0 + lane] = my_out;\n" \
 "    }\n" \
 "}\n" \
 "__kernel void gx_sgsize(__global int *o) { if (get_global_id(0) == 0) { o[0] = (int)get_sub_group_size(); o[1] = (int)get_max_sub_group_size(); } }\n"
@@ -437,14 +438,19 @@ int gx_init(void) {
     for (int ti = 0; ti < 4; ti++) for (int gi = 0; gi < 1; gi++) {
         cl_program pr = cl.CreateProgramWithSource(G.ctx, 1, &gx_src, NULL, &err);
         char opt[160];
-        snprintf(opt, sizeof opt, "-cl-std=CL3.0 -cl-mad-enable -DTY=%d -DGS=%d -DRGW=%d -DGSRC=%d%s%s %s", tys[ti], 1 << gi, gx_rgw,
+        snprintf(opt, sizeof opt, "-cl-std=CL3.0 -cl-mad-enable -cl-fast-relaxed-math -DTY=%d -DGS=%d -DRGW=%d -DGSRC=%d%s%s %s", tys[ti], 1 << gi, gx_rgw,
                  gx_gsrc, gx_idot ? " -DIDOT" : gx_g1p ? " -DG1P" : "", gx_ksc ? " -DKSC" : "",
                  getenv("FOLD8_GX_OPT") ? getenv("FOLD8_GX_OPT") : "");
         if (cl.BuildProgram(pr, 1, &G.dev, opt, NULL, NULL)) {
-            static char log[16384];
-            cl.GetProgramBuildInfo(pr, G.dev, CL_PROGRAM_BUILD_LOG, sizeof log, log, NULL);
-            fprintf(stderr, "gx: kernel build (%s) failed:\n%s\n", opt, log);
-            return -1;
+            snprintf(opt, sizeof opt, "-cl-std=CL3.0 -cl-mad-enable -DTY=%d -DGS=%d -DRGW=%d -DGSRC=%d%s%s %s", tys[ti], 1 << gi, gx_rgw,
+                     gx_gsrc, gx_idot ? " -DIDOT" : gx_g1p ? " -DG1P" : "", gx_ksc ? " -DKSC" : "",
+                     getenv("FOLD8_GX_OPT") ? getenv("FOLD8_GX_OPT") : "");
+            if (cl.BuildProgram(pr, 1, &G.dev, opt, NULL, NULL)) {
+                static char log[16384];
+                cl.GetProgramBuildInfo(pr, G.dev, CL_PROGRAM_BUILD_LOG, sizeof log, log, NULL);
+                fprintf(stderr, "gx: kernel build (%s) failed:\n%s\n", opt, log);
+                return -1;
+            }
         }
         if (tys[ti] != 17) { G.kgu[tys[ti]][gi] = cl.CreateKernel(pr, "gx_gu", &err); if (err) return -1; }
         if (tys[ti] == 16 || tys[ti] == 17) { G.kdn[tys[ti]][gi] = cl.CreateKernel(pr, "gx_dn", &err); if (err) return -1; }

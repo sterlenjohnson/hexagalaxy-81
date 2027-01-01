@@ -12,6 +12,7 @@
 #include "server.h"
 #include "state.h"
 #include "gpu.h"
+#include "gx.h"
 #include "npu.h"
 #include "cpu_gov.h"
 #include <stdio.h>
@@ -109,6 +110,41 @@ static int env_double(const char *name, double *out) {
     return 1;
 }
 
+static int option_nonneg_double(const char *name, const char *value, double *out) {
+    double v;
+    if (parse_double_value(value, &v) != 0 || v < 0.0) {
+        fprintf(stderr, "invalid %s: %s\n", name, value ? value : "");
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+static int env_nonneg_double(const char *name, double *out) {
+    const char *v = getenv(name);
+    if (!v || !*v) return 0;
+    double x;
+    if (parse_double_value(v, &x) != 0 || x < 0.0) {
+        fprintf(stderr, "invalid %s: %s; using default\n", name, v);
+        return -1;
+    }
+    *out = x;
+    return 1;
+}
+
+static int option_int_range(const char *name, const char *value, int lo, int hi, int *out) {
+    if (!value || !*value) { fprintf(stderr, "invalid %s: \n", name); return -1; }
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(value, &end, 10);
+    while (end && isspace((unsigned char)*end)) end++;
+    if (end == value || errno == ERANGE || (end && *end) || v < lo || v > hi) {
+        fprintf(stderr, "invalid %s: %s (expected %d..%d)\n", name, value, lo, hi);
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
 typedef struct {
     const char *model, *prompt, *prompt_file, *system, *engram, *dump_logits;
     int loops, last_loop_kv;                                  /* Dory 2.0 */
@@ -119,6 +155,7 @@ typedef struct {
     int top_k;
     uint64_t seed;
     int raw, think, bench, bench_pp, bench_tg, info, dump_tokens, warmup, top_logits, gpu, gpu_strict;
+    int tune_auto;
     int npu;
     int mtp_probe;
     int mtp_spec;
@@ -129,21 +166,26 @@ typedef struct {
     const char *host, *kv_type, *model_name, *cache_dir;
     int cache_mb;
     double threads_f, prefill_t, decode_t;
+    int threads_set;
     double cpu_limit_pct, cpu_limit_cpus;
     int cpu_period_ms, cpu_dyn_mode, cpu_dyn_style;
     double cpu_dyn_min, cpu_dyn_max, thermal_target;
+    const char *cpu_topo_spec;
+    cpu_topo topo;
+    cpu_tier_cfg tiers;
 } opts;
 
 static void opts_gov_start(const opts *o, cpu_gov *g, pool_t *p) {
     cpu_gov_init(g, p ? pool_max_size(p) : o->threads, o->threads_f, o->prefill_t, o->decode_t,
                  o->cpu_limit_pct, o->cpu_limit_cpus, o->cpu_dyn_mode, o->cpu_dyn_style,
                  o->cpu_dyn_min, o->cpu_dyn_max, o->thermal_target, o->cpu_period_ms);
+    cpu_gov_set_tiers(g, &o->topo, &o->tiers);
     cpu_gov_attach(g, p);
 }
 static void opts_gov_stop(cpu_gov *g) {
     if (!g) return;
     if (g->active) cpu_lim_pace(&g->lim, 1);
-    if (g->pool) pool_set_pace(g->pool, NULL, NULL);
+    cpu_gov_detach(g);
     cpu_gov_report(g);
 }
 
@@ -196,7 +238,17 @@ static void usage(void) {
         "  -t, --threads <f>       threads or fractional CPUs (0.01..max, e.g. 4.37 = 437%%; default min(CPUs, 6))\n"
         "      --prefill-t <f>     CPU budget during prefill (e.g. 6)\n"
         "      --decode-t <f>      CPU budget during decode (e.g. 4.25)\n"
+        "      --pt <f>            Performance-core fractional threads (0 or 0.01..6 on SM8850)\n"
+        "      --pr, --prt <f>     Prime-core fractional threads (0 or 0.01..2 on SM8850)\n"
+        "      --prefill-pt/pr/prt <f>, --decode-pt/pr/prt <f>\n"
+        "                          separate Performance/Prime core budgets for prefill vs decode (0 disables a tier)\n"
         "      --cpu-limit <v>     Docker-style CPU cap: percentage (50%%) or CPUs (3.0)\n"
+        "      --prefill-cpu-limit <v>, --decode-cpu-limit <v>\n"
+        "                          separate Docker-style CPU caps for prefill vs decode\n"
+        "      --pt-limit <v>, --pr-limit / --prt-limit <v>\n"
+        "                          per-core-type Docker-style CPU caps (e.g. --pt 6 --pt-limit 50%%)\n"
+        "      --cpu-topo <spec>   override detected core tiers (e.g. p:0-5;pr:6,7)\n"
+        "      --tune <auto|off>   apply hardware-tuned core-tier preset (SM8850: 4P+2Pr)\n"
         "      --cpu-period <ms>   CPU limiter pacing window in ms (default 25)\n"
         "      --cpu-dyn[=<m>]     continuous dynamic temp+ctx governor: balanced (default) or cool\n"
         "      --cpu-dyn-style <s> fractional (default, ceil(t) threads), threads (int), or duty (burst)\n"
@@ -223,13 +275,26 @@ static void usage(void) {
         "      --tf-logits <f>     teacher-forced: per-position next-token logits\n"
         "                          (f32 binary, len x n_vocab) over the prompt, exit\n"
         "      --top-logits        print top-20 prefill logits after generation setup\n"
-        "      --gpu               offload Qwen4 attention/SSM, PLE, router, output head and\n"
-        "                          IQ1_S/IQ1_M MoE experts (resident cache) to the Adreno GPU\n"
+        "      --gpu               enable Adreno GPU offload (auto-bootstraps OpenCL ICD;\n"
+        "                          FlashAttention prefill on Gemma4/Dory2, dense GEMM when --npu-mm 0,\n"
+        "                          and Qwen4 head/attention/SSM/PLE/router/experts)\n"
         "      --gpu-strict        no silent CPU fallback; fail if a tensor type is unsupported\n"
         "                          (also FOLD8_GPU_STRICT=1; implies --gpu)\n"
+        "      --gpu-mode <m>      GPU offload scope: all (default), attn, prefill, decode, or head\n"
+        "      --gpu-perf <p>      Adreno perf hint: high (default), normal, or low\n"
+        "      --gpu-attn-mint <n> minimum tokens before GPU FlashAttention prefill (default 32)\n"
+        "      --gpu-min-macs <n>  minimum K*M MACs per matrix for GPU dense offload (default 262144)\n"
+        "      --gpu-expert-mb <n> resident GPU expert cache budget in MB for Qwen4 (0..4096)\n"
         "      --npu               offload routed-expert IQ1_S matvecs to the Hexagon NPU\n"
         "                          (FastRPC, unsigned PD; also FOLD8_NPU=1; CPU default;\n"
         "                          with --gpu the NPU keeps IQ1_S until its call budget ends)\n"
+        "      --npu-mm <0|1>      enable/disable Hexagon v81 HMX dense matmul prefill (default 1)\n"
+        "      --npu-mint <n>      minimum tokens before NPU dense offload (default 16)\n"
+        "      --npu-threads <2-6> active Hexagon DSP HVX+HMX threads (default 6: 1 HMX + 5 HVX)\n"
+        "      --npu-vote <m>      Hexagon DSP clock/voltage corner: max (default), nom, or svs\n"
+        "      --npu-cache-mb <n>  opt-in dma-buf NPU staged-weight cache in MB (0..2048, default 0)\n"
+        "      --npu-stage-threads <1-4>  CPU helper threads for overlapped weight staging (default 2)\n"
+        "      --npu-stage-overlap <0|1>  overlap CPU weight staging with DSP compute (default 1)\n"
         "      --mtp-probe         observe-only MTP speculative-draft acceptance probe\n"
         "      --mtp-spec          MTP speculative decoding (default on, greedy and\n"
         "                          sampling; same text as the plain loop when FOLD8_ROUTE_SWAP=-1)\n"
@@ -256,7 +321,7 @@ static int is_stop(const tokenizer *tok, int id) {
     return id == tok->id_im_end || id == tok->id_eot;
 }
 
-static int run_bench(qwen_model *m, sampler *s, int pp, int tg, int warmup) {
+static int run_bench(qwen_model *m, sampler *s, int pp, int tg, int warmup, const opts *o) {
     tokenizer *tok = &m->tok;
     int *ids = (int *)malloc(sizeof(int) * (size_t)(pp + tg + 16));
     const char *txt =
@@ -276,6 +341,9 @@ static int run_bench(qwen_model *m, sampler *s, int pp, int tg, int warmup) {
         for (int off = 0; off < 8; off += 8) qwen_eval(m, ids + off, 8, off);
     }
 
+    cpu_gov bgov;
+    opts_gov_start(o, &bgov, m->pool);
+    cpu_gov_update(&bgov, CPU_PHASE_PREFILL, pp, 1);
     double t0 = now_sec();
     float *logits = NULL;
     for (int off = 0; off < pp; off += m->max_batch) {
@@ -286,6 +354,7 @@ static int run_bench(qwen_model *m, sampler *s, int pp, int tg, int warmup) {
     double t_pp = now_sec() - t0;
 
     int pos = pp, gen = 0;
+    cpu_gov_update(&bgov, CPU_PHASE_DECODE, pos, 1);
     t0 = now_sec();
     for (int i = 0; i < tg; i++) {
         int t = qwen_sample(m, logits, s, ids, pos);
@@ -294,11 +363,13 @@ static int run_bench(qwen_model *m, sampler *s, int pp, int tg, int warmup) {
         if (pos >= m->c.n_ctx) break;
         logits = qwen_eval(m, &ids[pos - 1], 1, pos - 1);
         gen++;
+        cpu_gov_pace_token(&bgov, pos);
     }
     double t_tg = now_sec() - t0;
     printf("prefill  %4d tok  %8.3f s  %8.1f tok/s\n", pp, t_pp, (double)pp / t_pp);
     printf("decode   %4d tok  %8.3f s  %8.2f tok/s\n", gen, t_tg, gen > 0 ? (double)gen / t_tg : 0.0);
     printf("rss      %8.1f MB\n", rss_mb());
+    opts_gov_stop(&bgov);
     free(ids);
     return 0;
 }
@@ -326,7 +397,7 @@ static int q4_env_int_main(const char *k, int d) {
     return e && *e ? atoi(e) : d;
 }
 
-static int run_bench_qwen4(qwen4_model *m, sampler *s, int pp, int tg, int warmup) {
+static int run_bench_qwen4(qwen4_model *m, sampler *s, int pp, int tg, int warmup, const opts *o) {
     tokenizer *tok = (tokenizer *)qwen4_tokenizer(m);
     int n_ctx = qwen4_n_ctx(m);
     int *ids = (int *)malloc(sizeof(int) * (size_t)(pp + tg + 16));
@@ -346,10 +417,14 @@ static int run_bench_qwen4(qwen4_model *m, sampler *s, int pp, int tg, int warmu
         qwen4_eval(m, ids, 8, 0);
         qwen4_reset(m);
     }
+    cpu_gov bgov;
+    opts_gov_start(o, &bgov, qwen4_pool(m));
+    cpu_gov_update(&bgov, CPU_PHASE_PREFILL, pp, 1);
     double t0 = now_sec();
     float *logits = qwen4_eval(m, ids, pp, 0);
     double t_pp = now_sec() - t0;
     int pos = pp, gen = 0;
+    cpu_gov_update(&bgov, CPU_PHASE_DECODE, pos, 1);
     t0 = now_sec();
     for (int i = 0; i < tg; i++) {
         int t = qwen4_sample(m, logits, s, ids, pos);
@@ -358,11 +433,13 @@ static int run_bench_qwen4(qwen4_model *m, sampler *s, int pp, int tg, int warmu
         if (pos >= n_ctx) break;
         logits = qwen4_eval(m, &ids[pos - 1], 1, pos - 1);
         gen++;
+        cpu_gov_pace_token(&bgov, pos);
     }
     double t_tg = now_sec() - t0;
     printf("prefill  %4d tok  %8.3f s  %8.2f tok/s\n", pp, t_pp, (double)pp / t_pp);
     printf("decode   %4d tok  %8.3f s  %8.2f tok/s\n", gen, t_tg, gen > 0 ? (double)gen / t_tg : 0.0);
     printf("rss      %8.1f MB\n", rss_mb());
+    opts_gov_stop(&bgov);
     free(ids);
     return 0;
 }
@@ -821,14 +898,20 @@ static int run_qwen4(const opts *o) {
         "%d threads | %.2fs, rss %.0f MB\n",
         o->model, qwen4_n_layer(m), n_vocab, n_ctx, qwen4_threads(m), load_s, rss_mb());
 
-    if (o->info) { qwen4_free(m); return 0; }
+    if (o->info) {
+        char tbuf[192];
+        cpu_topo_format(&o->topo, tbuf, sizeof(tbuf));
+        fprintf(stderr, "cpu topo: %s\n", tbuf);
+        qwen4_free(m);
+        return 0;
+    }
 
     if (getenv("FOLD8_DIAG_REF")) qwen4_diag_refault(m, "before");
 
     if (o->bench) {
         sampler s;
         s.temp = 0.0f; s.top_k = 1; s.top_p = 1.0f; s.rep_pen = 1.0f; s.rng = o->seed;
-        int rc = run_bench_qwen4(m, &s, o->bench_pp, o->bench_tg, o->warmup);
+        int rc = run_bench_qwen4(m, &s, o->bench_pp, o->bench_tg, o->warmup, o);
         qwen4_free(m);
         return rc;
     }
@@ -1615,17 +1698,52 @@ static int run_dory(const opts *o) {
 int main(int argc, char **argv) {
     opts o;
     memset(&o, 0, sizeof(o));
+    cpu_tier_cfg_init(&o.tiers);
     o.n_predict = 128; o.ctx = 2048; o.threads = default_threads(); o.threads_f = (double)o.threads; o.batch = 256;
     o.temp = 0.7f; o.top_k = 40; o.top_p = 0.95f; o.rep_pen = 1.0f;
     o.seed = 0; o.bench_pp = 128; o.bench_tg = 32;
     o.cpu_period_ms = 25; o.thermal_target = 0.85;
     {
         const char *v;
+        if (env_double("FOLD8_THREADS", &o.threads_f) > 0) {
+            if (o.threads_f < 0.01) o.threads_f = 0.01;
+            o.threads_set = 1;
+        }
         (void)env_double("FOLD8_PREFILL_T", &o.prefill_t);
         (void)env_double("FOLD8_DECODE_T", &o.decode_t);
+        (void)env_nonneg_double("FOLD8_PT", &o.tiers.global_t[CPU_TIER_P]);
+        (void)env_nonneg_double("FOLD8_PR", &o.tiers.global_t[CPU_TIER_PR]);
+        (void)env_nonneg_double("FOLD8_PRT", &o.tiers.global_t[CPU_TIER_PR]);
+        (void)env_nonneg_double("FOLD8_PREFILL_PT", &o.tiers.phase_t[CPU_PHASE_PREFILL][CPU_TIER_P]);
+        (void)env_nonneg_double("FOLD8_PREFILL_PR", &o.tiers.phase_t[CPU_PHASE_PREFILL][CPU_TIER_PR]);
+        (void)env_nonneg_double("FOLD8_PREFILL_PRT", &o.tiers.phase_t[CPU_PHASE_PREFILL][CPU_TIER_PR]);
+        (void)env_nonneg_double("FOLD8_DECODE_PT", &o.tiers.phase_t[CPU_PHASE_DECODE][CPU_TIER_P]);
+        (void)env_nonneg_double("FOLD8_DECODE_PR", &o.tiers.phase_t[CPU_PHASE_DECODE][CPU_TIER_PR]);
+        (void)env_nonneg_double("FOLD8_DECODE_PRT", &o.tiers.phase_t[CPU_PHASE_DECODE][CPU_TIER_PR]);
         if ((v = getenv("FOLD8_CPU_LIMIT")) && *v &&
             cpu_gov_parse_limit(v, &o.cpu_limit_pct, &o.cpu_limit_cpus) != 0)
             fprintf(stderr, "invalid FOLD8_CPU_LIMIT: %s; using default\n", v);
+        if ((v = getenv("FOLD8_PREFILL_CPU_LIMIT")) && *v &&
+            cpu_gov_parse_limit(v, &o.tiers.phase_limit_pct[CPU_PHASE_PREFILL], &o.tiers.phase_limit_cpus[CPU_PHASE_PREFILL]) != 0)
+            fprintf(stderr, "invalid FOLD8_PREFILL_CPU_LIMIT: %s; using default\n", v);
+        if ((v = getenv("FOLD8_DECODE_CPU_LIMIT")) && *v &&
+            cpu_gov_parse_limit(v, &o.tiers.phase_limit_pct[CPU_PHASE_DECODE], &o.tiers.phase_limit_cpus[CPU_PHASE_DECODE]) != 0)
+            fprintf(stderr, "invalid FOLD8_DECODE_CPU_LIMIT: %s; using default\n", v);
+        if ((v = getenv("FOLD8_PT_LIMIT")) && *v &&
+            cpu_gov_parse_limit(v, &o.tiers.tier_limit_pct[CPU_TIER_P], &o.tiers.tier_limit_cpus[CPU_TIER_P]) != 0)
+            fprintf(stderr, "invalid FOLD8_PT_LIMIT: %s; using default\n", v);
+        if ((v = getenv("FOLD8_PR_LIMIT")) && *v &&
+            cpu_gov_parse_limit(v, &o.tiers.tier_limit_pct[CPU_TIER_PR], &o.tiers.tier_limit_cpus[CPU_TIER_PR]) != 0)
+            fprintf(stderr, "invalid FOLD8_PR_LIMIT: %s; using default\n", v);
+        if ((v = getenv("FOLD8_PRT_LIMIT")) && *v &&
+            cpu_gov_parse_limit(v, &o.tiers.tier_limit_pct[CPU_TIER_PR], &o.tiers.tier_limit_cpus[CPU_TIER_PR]) != 0)
+            fprintf(stderr, "invalid FOLD8_PRT_LIMIT: %s; using default\n", v);
+        if ((v = getenv("FOLD8_TUNE")) && *v) {
+            if (!strcmp(v, "auto") || !strcmp(v, "1")) o.tune_auto = 1;
+            else if (!strcmp(v, "off") || !strcmp(v, "0")) o.tune_auto = 0;
+            else fprintf(stderr, "invalid FOLD8_TUNE: %s; using default\n", v);
+        }
+        if ((v = getenv("FOLD8_CPU_PERIOD")) && *v) o.cpu_period_ms = atoi(v);
         if ((v = getenv("FOLD8_CPU_PERIOD_MS")) && *v) o.cpu_period_ms = atoi(v);
         if ((v = getenv("FOLD8_CPU_DYN")) && *v) o.cpu_dyn_mode = cpu_gov_parse_mode(v);
         if ((v = getenv("FOLD8_CPU_DYN_STYLE")) && *v) o.cpu_dyn_style = cpu_gov_parse_style(v);
@@ -1664,10 +1782,27 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--kv-type")) o.kv_type = NEXT();
         else if (!strcmp(a, "--model-name")) o.model_name = NEXT();
         else if (!strcmp(a, "-c") || !strcmp(a, "--ctx")) o.ctx = atoi(NEXT());
-        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { if (option_double(a, NEXT(), &o.threads_f) != 0) return 1; if (o.threads_f < 0.01) o.threads_f = 0.01; }
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { if (option_double(a, NEXT(), &o.threads_f) != 0) return 1; if (o.threads_f < 0.01) o.threads_f = 0.01; o.threads_set = 1; }
         else if (!strcmp(a, "--prefill-t")) { if (option_double(a, NEXT(), &o.prefill_t) != 0) return 1; }
         else if (!strcmp(a, "--decode-t")) { if (option_double(a, NEXT(), &o.decode_t) != 0) return 1; }
+        else if (!strcmp(a, "--pt") || !strcmp(a, "-pt")) { if (option_nonneg_double(a, NEXT(), &o.tiers.global_t[CPU_TIER_P]) != 0) return 1; }
+        else if (!strcmp(a, "--pr") || !strcmp(a, "-pr") || !strcmp(a, "--prt") || !strcmp(a, "-prt")) { if (option_nonneg_double(a, NEXT(), &o.tiers.global_t[CPU_TIER_PR]) != 0) return 1; }
+        else if (!strcmp(a, "--prefill-pt")) { if (option_nonneg_double(a, NEXT(), &o.tiers.phase_t[CPU_PHASE_PREFILL][CPU_TIER_P]) != 0) return 1; }
+        else if (!strcmp(a, "--prefill-pr") || !strcmp(a, "--prefill-prt")) { if (option_nonneg_double(a, NEXT(), &o.tiers.phase_t[CPU_PHASE_PREFILL][CPU_TIER_PR]) != 0) return 1; }
+        else if (!strcmp(a, "--decode-pt")) { if (option_nonneg_double(a, NEXT(), &o.tiers.phase_t[CPU_PHASE_DECODE][CPU_TIER_P]) != 0) return 1; }
+        else if (!strcmp(a, "--decode-pr") || !strcmp(a, "--decode-prt")) { if (option_nonneg_double(a, NEXT(), &o.tiers.phase_t[CPU_PHASE_DECODE][CPU_TIER_PR]) != 0) return 1; }
         else if (!strcmp(a, "--cpu-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.cpu_limit_pct, &o.cpu_limit_cpus) != 0) { fprintf(stderr, "invalid --cpu-limit\n"); return 1; } }
+        else if (!strcmp(a, "--prefill-cpu-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.tiers.phase_limit_pct[CPU_PHASE_PREFILL], &o.tiers.phase_limit_cpus[CPU_PHASE_PREFILL]) != 0) { fprintf(stderr, "invalid --prefill-cpu-limit\n"); return 1; } }
+        else if (!strcmp(a, "--decode-cpu-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.tiers.phase_limit_pct[CPU_PHASE_DECODE], &o.tiers.phase_limit_cpus[CPU_PHASE_DECODE]) != 0) { fprintf(stderr, "invalid --decode-cpu-limit\n"); return 1; } }
+        else if (!strcmp(a, "--pt-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.tiers.tier_limit_pct[CPU_TIER_P], &o.tiers.tier_limit_cpus[CPU_TIER_P]) != 0) { fprintf(stderr, "invalid --pt-limit\n"); return 1; } }
+        else if (!strcmp(a, "--pr-limit") || !strcmp(a, "--prt-limit")) { if (cpu_gov_parse_limit(NEXT(), &o.tiers.tier_limit_pct[CPU_TIER_PR], &o.tiers.tier_limit_cpus[CPU_TIER_PR]) != 0) { fprintf(stderr, "invalid --prt-limit\n"); return 1; } }
+        else if (!strcmp(a, "--cpu-topo")) { o.cpu_topo_spec = NEXT(); }
+        else if (!strcmp(a, "--tune")) {
+            const char *v = NEXT();
+            if (!strcmp(v, "auto")) o.tune_auto = 1;
+            else if (!strcmp(v, "off")) o.tune_auto = 0;
+            else { fprintf(stderr, "invalid --tune: %s (expected auto or off)\n", v); return 1; }
+        }
         else if (!strcmp(a, "--cpu-period")) o.cpu_period_ms = atoi(NEXT());
         else if (!strcmp(a, "--cpu-dyn")) o.cpu_dyn_mode = CPU_GOV_BALANCED;
         else if (!strncmp(a, "--cpu-dyn=", 10)) o.cpu_dyn_mode = cpu_gov_parse_mode(a + 10);
@@ -1696,7 +1831,42 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--top-logits")) o.top_logits = 1;
         else if (!strcmp(a, "--gpu")) o.gpu = 1;
         else if (!strcmp(a, "--gpu-strict")) o.gpu = o.gpu_strict = 1;
+        else if (!strcmp(a, "--gpu-perf")) {
+            const char *v = NEXT();
+            if (strcmp(v, "high") && strcmp(v, "normal") && strcmp(v, "low")) {
+                fprintf(stderr, "invalid --gpu-perf: %s (expected high, normal, or low)\n", v);
+                return 1;
+            }
+            setenv("FOLD8_GPU_PERF", v, 1);
+        }
+        else if (!strcmp(a, "--gpu-mode")) {
+            const char *v = NEXT();
+            int gm = gpu_parse_mode(v);
+            if (gm <= 0) {
+                fprintf(stderr, "invalid --gpu-mode: %s (expected all, attn, prefill, decode, or head)\n", v);
+                return 1;
+            }
+            setenv("FOLD8_GPU_MODE", v, 1);
+            gpu_set_mode(gm);
+        }
+        else if (!strcmp(a, "--gpu-attn-mint")) { int v; char b[32]; if (option_int_range(a, NEXT(), 1, 65536, &v) != 0) return 1; snprintf(b, sizeof b, "%d", v); setenv("FOLD8_GPU_ATTN_MINT", b, 1); }
+        else if (!strcmp(a, "--gpu-min-macs")) { int v; char b[32]; if (option_int_range(a, NEXT(), 0, 1000000000, &v) != 0) return 1; snprintf(b, sizeof b, "%d", v); setenv("FOLD8_GPU_MIN_MACS", b, 1); }
+        else if (!strcmp(a, "--gpu-expert-mb")) { int v; char b[32]; if (option_int_range(a, NEXT(), 0, 4096, &v) != 0) return 1; snprintf(b, sizeof b, "%d", v); setenv("FOLD8_GPU_EXPERT_MB", b, 1); gpu_expert_set_budget((uint64_t)v << 20); }
         else if (!strcmp(a, "--npu")) o.npu = 1;
+        else if (!strcmp(a, "--npu-mm")) { int v; if (option_int_range(a, NEXT(), 0, 1, &v) != 0) return 1; setenv("FOLD8_NPU_MM", v ? "1" : "0", 1); }
+        else if (!strcmp(a, "--npu-mint")) { int v; char b[32]; if (option_int_range(a, NEXT(), 1, 65536, &v) != 0) return 1; snprintf(b, sizeof b, "%d", v); setenv("FOLD8_NPU_MM_MINT", b, 1); }
+        else if (!strcmp(a, "--npu-threads")) { int v; char b[32]; if (option_int_range(a, NEXT(), 2, 6, &v) != 0) return 1; snprintf(b, sizeof b, "%d", v); setenv("FOLD8_NPU_THREADS", b, 1); }
+        else if (!strcmp(a, "--npu-vote")) {
+            const char *v = NEXT();
+            if (strcmp(v, "max") && strcmp(v, "turbo") && strcmp(v, "nom") && strcmp(v, "svs")) {
+                fprintf(stderr, "invalid --npu-vote: %s (expected max, nom, or svs)\n", v);
+                return 1;
+            }
+            setenv("FOLD8_NPU_VOTE", v, 1);
+        }
+        else if (!strcmp(a, "--npu-cache-mb")) { int v; char b[32]; if (option_int_range(a, NEXT(), 0, 2048, &v) != 0) return 1; snprintf(b, sizeof b, "%d", v); setenv("FOLD8_NPU_CACHE_MB", b, 1); }
+        else if (!strcmp(a, "--npu-stage-threads")) { int v; char b[32]; if (option_int_range(a, NEXT(), 1, 4, &v) != 0) return 1; snprintf(b, sizeof b, "%d", v); setenv("FOLD8_NPU_STAGE_THREADS", b, 1); }
+        else if (!strcmp(a, "--npu-stage-overlap")) { int v; if (option_int_range(a, NEXT(), 0, 1, &v) != 0) return 1; setenv("FOLD8_NPU_STAGE_OVERLAP", v ? "1" : "0", 1); }
         else if (!strcmp(a, "--mtp-probe")) o.mtp_probe = 1;
         else if (!strcmp(a, "--mtp-spec")) o.mtp_spec = 1;
         else if (!strcmp(a, "--no-mtp-spec")) o.no_mtp_spec = 1;
@@ -1708,8 +1878,51 @@ int main(int argc, char **argv) {
     if (o.n_predict < 1) o.n_predict = 1;
     if (o.ctx < 16) o.ctx = 16;
     if (o.batch < 1) o.batch = 1;
+    if (o.cpu_topo_spec) {
+        if (cpu_topo_parse(o.cpu_topo_spec, &o.topo) != 0) {
+            fprintf(stderr, "invalid --cpu-topo: %s\n", o.cpu_topo_spec);
+            return 1;
+        }
+    } else {
+        cpu_topo_detect(&o.topo);
+    }
+    if (o.tune_auto && !o.threads_set && !cpu_tier_cfg_has_tiers(&o.tiers) &&
+        o.topo.n[CPU_TIER_P] >= 4 && o.topo.n[CPU_TIER_PR] >= 2) {
+        /* SM8850 (6P+2Pr) balanced preset: pin 4 Performance + 2 Prime cores (6 total),
+         * leaving 2 Performance cores free for Android / NPU staging / GPU driver. */
+        o.tiers.phase_t[CPU_PHASE_PREFILL][CPU_TIER_P]  = 4.0;
+        o.tiers.phase_t[CPU_PHASE_PREFILL][CPU_TIER_PR] = 2.0;
+        o.tiers.phase_t[CPU_PHASE_DECODE][CPU_TIER_P]   = 4.0;
+        o.tiers.phase_t[CPU_PHASE_DECODE][CPU_TIER_PR]  = 2.0;
+    }
+    for (int ph = 0; ph < 2; ph++) {
+        if (!cpu_tier_cfg_phase_explicit(&o.tiers, ph)) continue;
+        double sum = 0.0;
+        for (int k = 0; k < CPU_TIER_COUNT; k++) {
+            double v = o.tiers.phase_t[ph][k] >= 0.0 ? o.tiers.phase_t[ph][k]
+                     : (o.tiers.global_t[k] >= 0.0 ? o.tiers.global_t[k] : 0.0);
+            if (isfinite(v) && v > 0.0) sum += v;
+        }
+        if (sum <= 0.0) {
+            fprintf(stderr, "invalid %s core budget: pt + prt must be > 0\n",
+                    ph == CPU_PHASE_PREFILL ? "prefill" : "decode");
+            return 1;
+        }
+    }
     {
         double mt = isfinite(o.threads_f) ? o.threads_f : (double)default_threads();
+        if (cpu_tier_cfg_has_tiers(&o.tiers)) {
+            int p_nt = cpu_tier_cfg_phase_nt(&o.tiers, &o.topo, CPU_PHASE_PREFILL,
+                                             o.prefill_t > 0.0 ? o.prefill_t : mt);
+            int d_nt = cpu_tier_cfg_phase_nt(&o.tiers, &o.topo, CPU_PHASE_DECODE,
+                                             o.decode_t > 0.0 ? o.decode_t : mt);
+            double need = (double)(p_nt > d_nt ? p_nt : d_nt);
+            if (!o.threads_set && o.prefill_t <= 0.0 && o.decode_t <= 0.0 && o.cpu_dyn_max <= 0.0) {
+                mt = need;
+            } else if (need > mt) {
+                mt = need;
+            }
+        }
         if (isfinite(o.prefill_t) && o.prefill_t > mt) mt = o.prefill_t;
         if (isfinite(o.decode_t) && o.decode_t > mt) mt = o.decode_t;
         if (isfinite(o.cpu_dyn_max) && o.cpu_dyn_max > mt) mt = o.cpu_dyn_max;
@@ -1737,6 +1950,10 @@ int main(int argc, char **argv) {
     }
     if (!o.prompt) o.prompt = "Hello";
     if (o.seed == 0) o.seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
+
+    if (o.gpu_strict) gpu_set_strict(1);
+    if (o.gpu) setenv("FOLD8_GPU", "1", 1);
+    if (gpu_requested(o.gpu) || gx_requested()) gpu_prepare_env(argc, argv);
 
     if (dory_is_model(o.model)) {
         const char *mm = getenv("FOLD8_NPU_MM"), *dn = getenv("FOLD8_DORY_NPU");
@@ -1786,12 +2003,17 @@ int main(int argc, char **argv) {
         o.model, c->n_layer, c->n_embd, c->n_head, c->n_head_kv, c->head_dim, c->n_ff,
         c->n_vocab, c->n_ctx, pool_size(m.pool), m.max_batch, load_s, rss_mb());
 
-    if (o.info) { qwen_free(&m); free(prompt_buf); return 0; }
+    if (o.info) {
+        char tbuf[192];
+        cpu_topo_format(&o.topo, tbuf, sizeof(tbuf));
+        fprintf(stderr, "cpu topo: %s\n", tbuf);
+        qwen_free(&m); free(prompt_buf); return 0;
+    }
 
     if (o.bench) {
         sampler s;
         s.temp = 0.0f; s.top_k = 1; s.top_p = 1.0f; s.rep_pen = 1.0f; s.rng = o.seed;
-        int rc = run_bench(&m, &s, o.bench_pp, o.bench_tg, o.warmup);
+        int rc = run_bench(&m, &s, o.bench_pp, o.bench_tg, o.warmup, &o);
         qwen_free(&m); free(prompt_buf);
         return rc;
     }
@@ -1821,6 +2043,9 @@ int main(int argc, char **argv) {
     if (len < 1) { fprintf(stderr, "empty prompt\n"); return 1; }
 
     /* prefill */
+    cpu_gov q3gov;
+    opts_gov_start(&o, &q3gov, m.pool);
+    cpu_gov_update(&q3gov, CPU_PHASE_PREFILL, len, 1);
     double t0 = now_sec();
     float *logits = NULL;
     for (int off = 0; off < len; off += m.max_batch) {
@@ -1838,6 +2063,7 @@ int main(int argc, char **argv) {
     double t_dec = 0.0;
     double t_all = now_sec();
 
+    cpu_gov_update(&q3gov, CPU_PHASE_DECODE, pos, 1);
     for (int i = 0; i < o.n_predict; i++) {
         int next = qwen_sample(&m, logits, &s, ids, pos);
         if (is_stop(&m.tok, next)) break;
@@ -1851,6 +2077,7 @@ int main(int argc, char **argv) {
         logits = qwen_eval(&m, &ids[pos - 1], 1, pos - 1);
         t_dec += now_sec() - td;
         n_eval++;
+        cpu_gov_pace_token(&q3gov, pos);
     }
     double t_total = now_sec() - t_all;
     fprintf(stderr, "\n");
@@ -1858,6 +2085,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "decode : %d tok (%d fwd) in %.3f s = %.2f tok/s\n",
             gen, n_eval, t_dec, t_dec > 0 ? (double)n_eval / t_dec : 0.0);
     fprintf(stderr, "total  : %.3f s, rss %.0f MB\n", t_total, rss_mb());
+    opts_gov_stop(&q3gov);
 
     free(ids);
     free(prompt_buf);

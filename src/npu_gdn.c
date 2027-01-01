@@ -67,6 +67,7 @@ static struct {
     int n_ly, used_ly;
     npu_gdn_layer *lys;
     uint32_t seq;
+    int dsp_threads, vote_mode;
     double last_us, sum_dsp, sum_wall; long calls;
 } G;
 #include <time.h>
@@ -155,9 +156,38 @@ int npu_gdn_init(int n_layers, size_t extra) {
     flush_range(G.arena, G.arena_sz);
     flush_range((const void *)G.mb, 4096);
     { const char *e = getenv("FOLD8_NPU_GDN_MB"); G.mbox = !(e && *e && !strcmp(e, "0")); }
+    G.dsp_threads = (int)(out[0] >= 2 && out[0] <= 6 ? out[0] : 6);
+    G.vote_mode = 0;
+    {
+        int req_th = 0, req_vote = -1;
+        const char *et = getenv("FOLD8_NPU_THREADS");
+        if (et && *et) {
+            req_th = atoi(et);
+            if (req_th < 2) req_th = 2;
+            if (req_th > 6) req_th = 6;
+        }
+        const char *ev = getenv("FOLD8_NPU_VOTE");
+        if (ev && *ev) {
+            if (!strcmp(ev, "nom")) req_vote = 1;
+            else if (!strcmp(ev, "svs")) req_vote = 2;
+            else if (!strcmp(ev, "max") || !strcmp(ev, "turbo")) req_vote = 0;
+        }
+        if (req_th > 0 || req_vote >= 0) {
+            uint32_t cin[2] = { (uint32_t)req_th, req_vote >= 0 ? (uint32_t)req_vote : 99u };
+            uint32_t cout[2] = { (uint32_t)G.dsp_threads, (uint32_t)G.vote_mode };
+            rarg ca[2];
+            ca[0].buf.pv = cin; ca[0].buf.nLen = sizeof cin;
+            ca[1].buf.pv = cout; ca[1].buf.nLen = sizeof cout;
+            if (G.rinv(G.hd, MAKE_SC(13, 1, 1), ca) == 0) {
+                G.dsp_threads = (int)cout[0];
+                G.vote_mode = (int)cout[1];
+            }
+        }
+    }
     if (G.mbox && pthread_create(&G.th, NULL, inv_thread, NULL)) G.mbox = 0;
-    fprintf(stderr, "npu_gdn: init open %.0f ms, dsp init+alloc %.0f ms, %s, arena %.1f MB\n", (ti1 - ti0) / 1e3,
-            (now_us() - ti1) / 1e3, G.mbox ? "mailbox worker" : "per-call FastRPC", G.arena_sz / 1048576.0);
+    fprintf(stderr, "npu_gdn: init open %.0f ms, dsp init+alloc %.0f ms, %s, arena %.1f MB, dsp %dt vote=%s\n", (ti1 - ti0) / 1e3,
+            (now_us() - ti1) / 1e3, G.mbox ? "mailbox worker" : "per-call FastRPC", G.arena_sz / 1048576.0,
+            G.dsp_threads, G.vote_mode == 1 ? "nom" : G.vote_mode == 2 ? "svs" : "max");
     G.n_ly = n_layers;
     G.failed = 0;
     G.up = 1;
@@ -275,6 +305,7 @@ int npu_gdn_wait(double *dsp_us) {
     for (long spins = 0;; spins++) {
         cflush(&mb[16]);
         if (__atomic_load_n(&mb[16], __ATOMIC_ACQUIRE) == seq) break;
+        __asm__ volatile("yield" ::: "memory");
         if ((spins & 255) == 255) {
             if (G.th_done || now_us() - w0 > 5e6) {
                 fprintf(stderr, "npu_gdn: worker job %u timed out (invoke rc %d, %ld invokes, done %u)\n",
@@ -287,6 +318,22 @@ int npu_gdn_wait(double *dsp_us) {
     cflush(&mb[16]);
     *dsp_us = mb[18];
     if (!mb[19]) { fprintf(stderr, "npu_gdn: worker job %u failed\n", seq); return -1; }
+    return 0;
+}
+
+int npu_gdn_config(int dsp_threads, int vote_mode) {
+    if (!G.up || !G.rinv) return -1;
+    uint32_t cin[2] = {
+        (dsp_threads >= 2 && dsp_threads <= 6) ? (uint32_t)dsp_threads : 0u,
+        (vote_mode >= 0 && vote_mode <= 2) ? (uint32_t)vote_mode : 99u
+    };
+    uint32_t cout[2] = { (uint32_t)G.dsp_threads, (uint32_t)G.vote_mode };
+    rarg ca[2];
+    ca[0].buf.pv = cin; ca[0].buf.nLen = sizeof cin;
+    ca[1].buf.pv = cout; ca[1].buf.nLen = sizeof cout;
+    if (G.rinv(G.hd, MAKE_SC(13, 1, 1), ca) != 0) return -1;
+    G.dsp_threads = (int)cout[0];
+    G.vote_mode = (int)cout[1];
     return 0;
 }
 
