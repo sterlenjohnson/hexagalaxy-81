@@ -3,8 +3,8 @@
 A from-scratch C inference engine for Snapdragon 8 Elite Gen 5 (SM8850) phones — such as
 the Galaxy Z Fold 8 family, Galaxy S26-series models using that SoC, and other SM8850
 devices (ARMv9 SME, Hexagon v81 CDSP/HMX/HVX, Adreno 840 OpenCL 3.0). Developed and
-benchmarked on a 12 GB RAM / 512 GB storage Galaxy Z Fold 8 Ultra running in Termux without root, driven
-through Termius.
+benchmarked on a 12 GB RAM / 512 GB storage Galaxy Z Fold 8 Ultra, run on-device in Termyx
+(a Termux-compatible terminal) without root.
 The repository is `hexagalaxy-81`; the engine and its binary are called `fold8`.
 
 ## Target hardware & test setup
@@ -25,10 +25,9 @@ The repository is `hexagalaxy-81`; the engine and its binary are called `fold8`.
   README is measured on that device. Other SM8850 phones — different cooling, a 16 GB
   variant, different vendor libraries — can be faster or slower, especially under sustained
   thermal-throttled decode.
-- **How it was run:** built and run **on the phone in Termux** with `clang` + `make`, no
-  root, with the session driven through **Termius** (SSH terminal). Termius is only how the
-  Termux shell was reached — nothing runs on or offloads to Termius; all inference runs on
-  the phone.
+- **How it was run:** built and run **on the phone in Termyx** (a Termux-compatible
+  terminal app) with `clang` + `make`, no root. No SSH client was involved — build and
+  inference alike ran locally on the phone.
 
 ## Why this exists
 
@@ -63,9 +62,9 @@ This section reflects `main` after Phases 0–5 plus the Adreno 840 GPU backend,
 ## Build and run
 
 You need an SM8850 phone (reference device: 12 GB RAM / 512 GB storage Galaxy Z Fold 8
-Ultra), Termux, `clang`, and `make`. You can drive the on-phone Termux session through Termius over SSH — that only
-replaces the local terminal; the build and inference still run on the phone. Model files
-are not part of this repository.
+Ultra), and a Termux-compatible terminal on the phone — tested in **Termyx** — with
+`clang` and `make`. The build and inference run locally on the phone; no SSH session or
+second machine is needed. Model files are not part of this repository.
 If you have another Snapdragon 8 Elite Gen 5 phone (Fold 8, an S26-series SM8850 variant,
 or another SM8850 device) or another ARM64 Android phone, please
 [add your results and share your performance](CONTRIBUTING.md#share-your-performance),
