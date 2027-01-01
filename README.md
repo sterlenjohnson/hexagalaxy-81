@@ -1,7 +1,34 @@
 # fold8-engine
 
-A from-scratch C inference engine for the Galaxy Z Fold 8 Ultra (Snapdragon 8 Elite Gen 5 / SM8850, ARMv9 SME, Hexagon v81 CDSP/HMX/HVX, Adreno 840 OpenCL 3.0) running in Termux without root.
+A from-scratch C inference engine for Snapdragon 8 Elite Gen 5 (SM8850) phones — such as
+the Galaxy Z Fold 8 family, Galaxy S26-series models using that SoC, and other SM8850
+devices (ARMv9 SME, Hexagon v81 CDSP/HMX/HVX, Adreno 840 OpenCL 3.0). Developed and
+benchmarked on a 12 GB RAM / 512 GB storage Galaxy Z Fold 8 Ultra running in Termux without root, driven
+through Termius.
 The repository is `hexagalaxy-81`; the engine and its binary are called `fold8`.
+
+## Target hardware & test setup
+
+- **Target SoC:** Snapdragon 8 Elite Gen 5 (`SM8850`, platform `canoe`) — but **only the
+  reference Fold 8 Ultra below has been tested**. Despite the `fold8-engine` name, treat
+  every other phone as an untested same-chip candidate, not a supported device. Other
+  phones known to use this SoC include the Snapdragon variants of Samsung's Galaxy S26 /
+  S26+ / S26 Ultra, Z Fold8, and Z Flip8 (`SM8850-1-AD`, "for Galaxy"), and on the standard
+  `SM8850-AC` bin: OnePlus 15 / 15T, Xiaomi 17 / 17 Pro / 17 Pro Max / 17 Ultra, Honor
+  Magic8 series, iQOO 15, realme GT 8 Pro, and REDMAGIC 11 Pro. The CPU, Hexagon v81 NPU,
+  and Adreno 840 GPU paths assume SM8850-class hardware; clocks/bin, cooling, and
+  FastRPC/OpenCL access vary by model — on other ARM64 Android phones expect the CPU path,
+  with NPU/GPU only if that phone exposes usable libraries (see
+  [GPU and NPU](#gpu-and-npu-optional)).
+- **Tested on:** a **12 GB RAM / 512 GB storage** Galaxy Z Fold 8 Ultra (`SM-F976U`; Linux reports
+  `MemTotal ≈ 11.35 GB` — the remainder is reserved by the platform). Every speed in this
+  README is measured on that device. Other SM8850 phones — different cooling, a 16 GB
+  variant, different vendor libraries — can be faster or slower, especially under sustained
+  thermal-throttled decode.
+- **How it was run:** built and run **on the phone in Termux** with `clang` + `make`, no
+  root, with the session driven through **Termius** (SSH terminal). Termius is only how the
+  Termux shell was reached — nothing runs on or offloads to Termius; all inference runs on
+  the phone.
 
 ## Why this exists
 
@@ -13,7 +40,7 @@ root.
 
 This section reflects `main` after Phases 0–5 plus the Adreno 840 GPU backend, Hexagon v81 NPU pipeline overlap, per-core-type CPU budgeting, and CPU decode/GDP optimizations. Detailed design notes, benchmarks, and the historical optimization logs are linked under [Documentation](#documentation).
 
-### Supported models & measured speed (Galaxy Z Fold 8 Ultra)
+### Supported models & measured speed (12 GB / 512 GB Galaxy Z Fold 8 Ultra reference device)
 
 | Model | On disk | Reading (NPU / NPU+GPU prefill, tok/s) | Writing, tok/s | Pictures | Sound |
 |---|---|---|---|---|---|
@@ -35,9 +62,14 @@ This section reflects `main` after Phases 0–5 plus the Adreno 840 GPU backend,
 
 ## Build and run
 
-You need the phone, Termux, `clang`, and `make`. Model files are not part of this repository.
-If you have another Galaxy Z Fold 8 Ultra or another ARM64 Android phone, please
-[add your results and share your performance](CONTRIBUTING.md#share-your-performance).
+You need an SM8850 phone (reference device: 12 GB RAM / 512 GB storage Galaxy Z Fold 8
+Ultra), Termux, `clang`, and `make`. You can drive the on-phone Termux session through Termius over SSH — that only
+replaces the local terminal; the build and inference still run on the phone. Model files
+are not part of this repository.
+If you have another Snapdragon 8 Elite Gen 5 phone (Fold 8, an S26-series SM8850 variant,
+or another SM8850 device) or another ARM64 Android phone, please
+[add your results and share your performance](CONTRIBUTING.md#share-your-performance),
+including the exact model, RAM/storage size, and SoC.
 
 ```sh
 make
@@ -67,7 +99,7 @@ Fractional thread budgets (`-t 4.25`) run `ceil(t)` active threads with barrier-
 
 - **`--serve`** listens on `127.0.0.1:8080`. Web pages may call it only from `localhost`, `*.localhost`, `127.x.x.x`, or `[::1]` (any port); other origins get a `403`. Clients that send no `Origin` header are unaffected.
 - **Persistent sessions (`--cache-dir DIR`)**: saves KV + recurrent state checkpoints (`0600`/`0700`, checksummed, fingerprinted to model + layout, capped by `--cache-size-mb`, default 2048 MB) so conversations resume across server restarts without re-prefilling.
-- **Memory**: Qwen4 sizes its expert cache (256 MB to 3 GB) from `MemAvailable` after loading dense weights (`FOLD8_EXPERT_CACHE_MB` overrides). In server mode, `FOLD8_MEM_GUARD_MB` (default `1300`) automatically shrinks the expert cache and trims checkpoints under memory pressure.
+- **Memory**: Qwen4 sizes its expert cache (256 MB to 3 GB) from `MemAvailable` after loading dense weights (`FOLD8_EXPERT_CACHE_MB` overrides). In server mode, `FOLD8_MEM_GUARD_MB` (default `1300`) automatically shrinks the expert cache and trims checkpoints under memory pressure. This sizing is what lets the 21.3 GB Qwen4 GGUF run on the 12 GB reference device — its weights are not held wholly in RAM; experts are cached/streamed from flash (same idea as the Gemma 4 12B flash streaming below).
 - **Pictures**: require the model's `mmproj-*.gguf` next to it (or `--mmproj`). `--image-tokens` trades detail for speed.
 - **Sound**: requires `whisper-*.gguf` and `ast-*.gguf` in a `hearing` folder next to the model folders (or `--whisper`, `--sounds`). Gemma 4 ingests the audio directly and only uses sound labels. WAV, MP3, and FLAC are decoded natively; other formats use `ffmpeg`.
 - **Gemma 4**: auto-loads `mtp-*.gguf` when next to the model (`--no-mtp-spec` disables); streams layers from flash with `O_DIRECT` when models like 12B exceed RAM (`GEMMA_FLASH`).
