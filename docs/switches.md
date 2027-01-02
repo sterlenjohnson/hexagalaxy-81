@@ -30,10 +30,10 @@ Single reference table of active environment switches and runtime controls acros
 | Flag | Env Var | Default | Meaning |
 |---|---|---|---|
 | `--npu-mm <0\|1>` | `FOLD8_NPU_MM` | `1` | Enable Hexagon v81 HMX dense matmul prefill across Qwen4, Dory 2.0, and Gemma 4 |
-| `--npu-mint <n>` | `FOLD8_NPU_MM_MINT` | `16` | Minimum batch tokens `T` before offloading dense matrices to the NPU |
+| `--npu-mint <n>` | `FOLD8_NPU_MM_MINT` | `16` (Qwen4), `128` (Dory, Gemma) | Minimum batch tokens `T` before offloading dense matrices to the NPU |
 | `--npu-threads <2..6>` | `FOLD8_NPU_THREADS` | `6` | Active Hexagon DSP worker threads (`1` HMX driver + `1..5` HVX unpack/store workers) |
 | `--npu-vote <max\|nom\|svs>` | `FOLD8_NPU_VOTE` | `max` | Hexagon DSP clock/voltage corner vote; mailbox worker auto-drops to `svs` (sleep allowed) after 50 ms idle (e.g. during CPU decode) |
-| `--npu-cache-mb <n>` | `FOLD8_NPU_CACHE_MB` | `0` (Dory multi-loop: auto `512`/`256`) | DSP-mapped `dma_heap` fill-once cache (MB, `0..2048`) for staged GGUF weights (keeps cached tiles resident across loops/batches/chat turns; overflow uses the 2×36 MB double-buffered scratch; `--npu-cache-mb 0` disables auto-cache on Dory) |
+| `--npu-cache-mb <n>` | `FOLD8_NPU_CACHE_MB` | `0` | DSP-mapped `dma_heap` fill-once cache (MB, `0..2048`) for staged GGUF weights (keeps cached tiles resident across loops/batches/chat turns; overflow uses the 2×36 MB double-buffered scratch; `--npu-cache-mb 0` disables auto-cache on Dory) |
 | `--npu-stage-threads <1..4>` | `FOLD8_NPU_STAGE_THREADS` | `2` | CPU helper threads for overlapped weight staging into the double-buffered dma-buf |
 | `--npu-stage-overlap <0\|1>` | `FOLD8_NPU_STAGE_OVERLAP` | `1` | Overlap CPU weight staging of the next tile/matrix with DSP execution |
 | — | `FOLD8_NPU_GDN` | `1` | Qwen4 GDN recurrence + NPU prefill (`0` forces full CPU path) |
@@ -48,8 +48,8 @@ Single reference table of active environment switches and runtime controls acros
 
 | Flag | Env Var | Default | Meaning |
 |---|---|---|---|
-| `--gpu` | `FOLD8_GPU` | `0` (off) | Enable Adreno GPU offload (auto-bootstraps OpenCL ICD via `gpu_prepare_env()` — no manual `OCL_ICD_VENDORS` needed): FlashAttention-2 prefill on Gemma 4 & Dory 2.0, batched `BT=16` dense GEMM when `--npu-mm 0`, and Qwen4 head/attention/SSM/PLE/router/experts |
-| `--gpu-strict` | `FOLD8_GPU_STRICT` | `0` | Fail instead of silently falling back to CPU (implies `--gpu`) |
+| `--gpu` | `FOLD8_GPU` | `0` (off) | Enable Adreno GPU offload (auto-bootstraps OpenCL ICD via `gpu_prepare_env()` — no manual `OCL_ICD_VENDORS` needed): FlashAttention-2 prefill on Gemma 4 & Dory 2.0, batched `BT=16` dense GEMM when asked for with `FOLD8_GPU_MM=1`, and Qwen4 head/attention/SSM/PLE/router/experts |
+| `--gpu-strict` | `FOLD8_GPU_STRICT` | `0` | Fail instead of silently falling back to CPU (implies `--gpu`); also keeps the GPU on attention while heat holds its clock down, which otherwise goes to the CPU |
 | `--gpu-mode <m>` | `FOLD8_GPU_MODE` | `all` | Offload scope: `all` (attention + dense/Qwen4), `attn` (FlashAttention-2 prefill + NPU weight pre-staging overlap — ideal alongside NPU dense prefill), `prefill` (attention + prefill dense GEMM), `decode`, or `head` (output `lm_head` on GPU across Qwen4/Gemma4/Dory2) |
 | `--gpu-perf <p>` | `FOLD8_GPU_PERF` | `high` | Qualcomm Adreno context perf hint (`CL_CONTEXT_PERF_HINT_QCOM`): `high`, `normal`, or `low` |
 | `--gpu-attn-mint <n>` | `FOLD8_GPU_ATTN_MINT` | `32` | Minimum prompt batch tokens `T` before offloading attention to GPU FlashAttention-2 |
@@ -58,7 +58,8 @@ Single reference table of active environment switches and runtime controls acros
 | — | `FOLD8_GPU_GDP` | `0` | Offload Dory 2.0 GDP recurrence (`dory_gdp_m3`, register-resident FP32) to Adreno GPU instead of CPU Chunked WY-GDP |
 | — | `FOLD8_GPU_HEAD` | `0` | Force GPU `lm_head` offload on Gemma 4 & Dory 2.0 (also enabled by `--gpu-mode head`) |
 | — | `FOLD8_GPU_EXPERTS` | `0` | Offload Qwen4 routed MoE experts to Adreno GPU via `gx.c` (auto-bootstraps OpenCL ICD) |
-| — | `FOLD8_GPU_MM_MINT` | `16` | Minimum batch tokens `T` for GPU dense GEMM when `--npu-mm 0` |
+| — | `FOLD8_GPU_MM` | `0` | Dense matrices of Gemma 4 & Dory 2.0 on the GPU when `--npu-mm 0` (always on with `--gpu-strict` and `--gpu-mode decode`). Off because it is slower: Gemma read at 31 tok/s with it and 63 on four CPU cores |
+| — | `FOLD8_GPU_MM_MINT` | `16` | Minimum batch tokens `T` for it |
 | — | `FOLD8_OCL_DIR` | auto | Override Adreno OpenCL ICD directory (default auto-detects `tools/gpu/out/icd`) |
 
 ## Speculation, Routing, Memory & Server

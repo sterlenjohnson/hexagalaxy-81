@@ -65,6 +65,10 @@ static __attribute__((unused)) void *rt_sget(rt *m, size_t n) {
 }
 static __attribute__((unused)) float *rt_sgetf(rt *m, size_t n) { return (float *)rt_sget(m, n * 4); }
 
+/* Prompt length from which the NPU reads Dory and Gemma. Every batch copies all weights to it, whatever its length:
+ * 24 tokens took Dory 1.4 s there and 0.4 s on the CPU; the two meet near 128 (2027-01-01). */
+enum { RT_NPU_MINT = 128 };
+
 /* ---- vector math ---- */
 static inline float32x4_t vexp(float32x4_t x) {
     /* Cephes-style exp, relative error ~2e-7 */
@@ -265,15 +269,17 @@ static __attribute__((unused)) int rt_gpu_mm_ok(const rt *m, uint32_t type, int 
     if (m->fd_g < 0 && foff < 0) return 0;
     int gm = gpu_mode();
     if (gm != GPU_MODE_ALL && gm != GPU_MODE_PREFILL && gm != GPU_MODE_DECODE) return 0;
-    static int mint_p = -1;
+    static int mint_p = -1, want = 0;
     static uint64_t min_macs = 0;
     static int init = 0;
     if (!init) {
+        want = envi("FOLD8_GPU_MM", 0) || gpu_strict() || gm == GPU_MODE_DECODE;      /* only on request: a cool GPU read Gemma at 31 tok/s, four CPU cores at 63 (2027-01-01) */
         mint_p = envi("FOLD8_GPU_MM_MINT", 16);
         int mm = envi("FOLD8_GPU_MIN_MACS", 262144);
         min_macs = mm > 0 ? (uint64_t)mm : 0;
         init = 1;
     }
+    if (!want) return 0;
     if (gm == GPU_MODE_DECODE) { if (T < 1) return 0; }
     else { if (T < mint_p) return 0; }
     if (type == Q4_T_Q4_0 || type == Q4_T_Q8_0) { if (K < 256 || (K & 31) != 0) return 0; }

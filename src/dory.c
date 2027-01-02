@@ -140,7 +140,9 @@ static void gdp_heads(void *a, int tid, int nt, int n_) {
     (void)tid; (void)nt; (void)n_;
     gjob *J = a; dory *m = J->m; const int M = m->m, sk = m->sk, sv = m->sv, hv = m->hv, per = hv / m->hk, nu = J->nu, first = J->pos - J->base, keep = J->final - J->base; int h;
     const float sc = 1.0f / sqrtf((float)sk); float gr[8][8];
-    const int chunk_ok = (M == 3 && nu >= 8 && (sv % 4) == 0 && sv <= 64 && (sk % 8) == 0 && sk <= 128);
+    /* prompt batches only. nu also counts replayed tokens, so testing nu would let a guess check (or a
+     * plain step with tokens to replay) round differently from a plain step, and guesses change the text */
+    const int chunk_ok = (J->T >= 16 && !exact_mode && M == 3 && (sv % 4) == 0 && sv <= 64 && (sk % 8) == 0 && sk <= 128);
     while ((h = atomic_fetch_add_explicit(&J->next, 1, memory_order_relaxed)) < hv) {
         for (int mm = 0; mm < M; mm++) for (int t = 0; t < J->T; t++) conv_range(m, J->L, J->S, J->vkq, J->pos, t, mm * m->vd + h * sv, mm * m->vd + (h + 1) * sv, (float *)(uintptr_t)J->up[first + t]);
         float *S = J->S->S + (size_t)h * sv * sk; const int kh = h / per;
@@ -725,21 +727,9 @@ dory *dory_load(const char *path, int n_ctx, int threads, int batch, int loops, 
     m->eos = (int)gguf_u64(g, "tokenizer.ggml.eos_token_id", 11); if (tok_load(&m->tok, g)) return NULL;
     m->nth = threads; m->n_ctx = n_ctx; m->batch = batch > n_ctx ? n_ctx : batch; m->pool = pool_create(threads); m->fd_g = open(path, O_RDONLY | O_CLOEXEC); exact_mode = getenv("DORY_EXACT") != NULL; m->pk = envi("FOLD8_PACK8", 1) && !exact_mode ? 2 : 0;
     if (!exact_mode && envi("FOLD8_NPU_MM", 1) && envi("FOLD8_DORY_NPU", 1)) {
-        /* Multi-loop Dory reuses its 24-layer shared block on every loop and batch;
-         * auto-enable a 512 MB NPU weight cache when RAM is plentiful and unset. */
-        if (m->loops > 1 && !getenv("FOLD8_NPU_CACHE_MB")) {
-            FILE *mf = fopen("/proc/meminfo", "r");
-            if (mf) {
-                char lb[128]; long akb = 0;
-                while (fgets(lb, sizeof lb, mf)) if (sscanf(lb, "MemAvailable: %ld", &akb) == 1) break;
-                fclose(mf);
-                if (akb >= 4500L * 1024L) setenv("FOLD8_NPU_CACHE_MB", "512", 0);
-                else if (akb >= 3500L * 1024L) setenv("FOLD8_NPU_CACHE_MB", "256", 0);
-            }
-        }
         if (npu_mm_init_staged() == 0) {
             m->npu_on = 1;
-            m->npu_mint = envi("FOLD8_NPU_MM_MINT", 16);
+            m->npu_mint = envi("FOLD8_NPU_MM_MINT", RT_NPU_MINT);
             if (m->batch == 256 && n_ctx >= 512) m->batch = 512;
         }
     }

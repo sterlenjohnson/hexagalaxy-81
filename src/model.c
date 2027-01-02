@@ -281,7 +281,7 @@ int qwen_load(qwen_model *m, const char *path, int n_ctx, int n_threads, int max
     if (!c->n_embd || !c->n_layer || !c->n_head || !c->n_head_kv || !c->head_dim || !c->n_ff) {
         fprintf(stderr, "bad model config\n"); return -1;
     }
-    if (c->head_dim > 256) { fprintf(stderr, "head_dim %d unsupported\n", c->head_dim); return -1; }
+    if (c->head_dim > 256 || c->head_dim % 8) { fprintf(stderr, "head_dim %d unsupported\n", c->head_dim); return -1; }
     if (c->n_head % c->n_head_kv != 0) { fprintf(stderr, "bad GQA ratio\n"); return -1; }
     if (c->n_embd % QK8_0 || c->q_dim % QK8_0 || c->kv_dim % QK8_0 || c->n_ff % QK8_0) {
         fprintf(stderr, "dims not multiple of 32\n"); return -1;
@@ -295,6 +295,7 @@ int qwen_load(qwen_model *m, const char *path, int n_ctx, int n_threads, int max
     }
 
     m->L = (qwen_layer *)calloc((size_t)c->n_layer, sizeof(qwen_layer));
+    if (!m->L) { fprintf(stderr, "out of memory\n"); return -1; }
     char name[128];
     for (int l = 0; l < c->n_layer; l++) {
         qwen_layer *ly = &m->L[l];
@@ -344,6 +345,10 @@ int qwen_load(qwen_model *m, const char *path, int n_ctx, int n_threads, int max
     m->cos_tab = (float *)malloc(sizeof(float) * (size_t)c->n_ctx * half);
     m->sin_tab = (float *)malloc(sizeof(float) * (size_t)c->n_ctx * half);
     float *inv = (float *)malloc(sizeof(float) * (size_t)half);
+    if (!m->k_cache || !m->v_cache || !m->x || !m->xb || !m->q || !m->k || !m->v ||
+        !m->att || !m->gate || !m->up || !m->ff || !m->logits || !m->cos_tab || !m->sin_tab || !inv) {
+        free(inv); fprintf(stderr, "out of memory\n"); return -1;
+    }
     for (int i = 0; i < half; i++)
         inv[i] = powf(c->rope_theta, -(float)(2 * i) / (float)c->head_dim);
     for (int p = 0; p < c->n_ctx; p++) {
@@ -354,11 +359,6 @@ int qwen_load(qwen_model *m, const char *path, int n_ctx, int n_threads, int max
         }
     }
     free(inv);
-
-    if (!m->k_cache || !m->v_cache || !m->x || !m->xb || !m->q || !m->k || !m->v ||
-        !m->att || !m->gate || !m->up || !m->ff || !m->logits || !m->cos_tab || !m->sin_tab) {
-        fprintf(stderr, "out of memory\n"); return -1;
-    }
     return 0;
 }
 

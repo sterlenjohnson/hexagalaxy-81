@@ -40,6 +40,8 @@ one() {
     [ $rc = 0 ] || { OK=0; cp $O/$T.$1.err "$O/$T.$1.failed.$(date +%H%M%S)"; say "$1 exit code $rc: $(grep -v "^memguard\|^$" $O/$T.$1.err | tail -1 | cut -c1-160)"; }
     PP=$(awk '/^prefill/{for(i=1;i<=NF;i++) if($i=="tok/s") print $(i-1)}' $O/$T.$1.err | tail -1)
     TG=$(awk '/^decode/{for(i=1;i<=NF;i++) if($i=="tok/s") print $(i-1)}' $O/$T.$1.err | tail -1)
+    # the other models print one line: [prompt N tok, X tok/s | reply N tok, Y tok/s | ...]
+    [ -n "$PP" ] || read -r PP TG < <(sed -nE 's/^\[prompt [0-9]+ tok, ([0-9.]+) tok\/s \| reply [0-9]+ tok, ([0-9.]+) tok\/s.*/\1 \2/p' $O/$T.$1.err | tail -1)
     [ -n "$PP" ] || OK=0
     if [ -n "${MUST:-}" ] && [ $OK = 1 ]; then
         grep -qE "$MUST" $O/$T.$1.err && i=B || i=A

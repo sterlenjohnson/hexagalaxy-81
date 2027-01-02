@@ -4,6 +4,7 @@
 # free; a case without its model file or memory is SKIPPED and says so (it is not a pass).
 #   FOLD8_BIN=./fold8  binary under test (keep it inside the repo: copies elsewhere lose the NPU)
 #   MEM_WAIT=60        seconds to wait for memory before skipping
+# The *-guess cases compare each model with guessing against itself without.
 cd "$(dirname "$0")/.." || exit 1
 B=${FOLD8_BIN:-./fold8}; REF=tools/regress.txt; OUT=tools/out/regress; MW=${MEM_WAIT:-60}; D=${MODELS:-$HOME/models}
 mkdir -p "$OUT"
@@ -43,16 +44,37 @@ run qwen4-plain 2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 10
 run qwen4-long  2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
 run qwen4-npu   2300 "$Q4" "${SMALL[@]}" -- --engram "$EN" -c 2048 -n 24 -p "$LONG"
 run dory        3300 "$DO" FOLD8_DORY_NPU=0 -- -c 1024 -n 48 -p "$CODE"
-run dory-npu    3300 "$DO" -- -c 1024 -n 48 -p "$CODE"
+# the prompt is shorter than what the NPU reads by default
+run dory-npu    3300 "$DO" FOLD8_NPU_MM_MINT=16 -- -c 1024 -n 48 -p "$CODE"
 # free memory picks the draft length, and batches of another size can flip a near-tie word: fix both
 GD=(GEMMA_DRAFT=4 GEMMA_PMIN=0.8)
 run gemma-e4b   4300 "$G4" "${GD[@]}" FOLD8_GEMMA_NPU=0 -- -c 1024 -n 48 -p "$CODE"
-run gemma-npu   4300 "$G4" "${GD[@]}" -- -c 1024 -n 48 -p "$CODE"
+run gemma-npu   4300 "$G4" "${GD[@]}" FOLD8_NPU_MM_MINT=16 -- -c 1024 -n 48 -p "$CODE"
 run gemma-long  4300 "$G4" "${GD[@]}" -- -c 2048 -n 24 -p "$LONG"
 run inkling     4300 "$I2" -- -c 1024 -n 48 -p "$CODE"
-# speculation must not change the text
-if [ -s "$OUT/qwen4-cpu.txt" ] && [ -s "$OUT/qwen4-plain.txt" ] && [ ${#WANT[@]} -eq 0 ]; then
-    cmp -s "$OUT/qwen4-cpu.txt" "$OUT/qwen4-plain.txt" && echo "speculative = plain ok" || { echo "speculative = plain FAIL"; fail=$((fail + 1)); }
-fi
+# Guesses must not change the text. Long replies: in 48 tokens a wrong bit has rarely flipped a word yet
+# (Dory differed from word ~150 on, Gemma from ~160 on). The prompt asks for repeated code, so guesses are
+# made, held and rejected. Nothing is compared with regress.txt here, only the two arms with each other.
+REP="Write a Python class for a bank account with deposit and withdraw. Then write the same class again with a transfer method added, and explain the difference."
+both() {        # both NAME NEED_MB FILE ENV... -- ARGS... : with and without guesses
+    local name=$1 need=$2 file=$3 i a arm; shift 3
+    if [ ${#WANT[@]} -gt 0 ] && [[ " ${WANT[*]} " != *" $name "* ]]; then return; fi
+    [ $save = 1 ] && return
+    local ev=(); while [ "$1" != -- ]; do ev+=("$1"); shift; done; shift
+    [ -f "$file" ] || { echo "$name SKIPPED: no model file"; skip=$((skip + 1)); return; }
+    for arm in guess plain; do
+        for ((i = 0; ; i += 3)); do a=$(avail); [ "$a" -ge "$need" ] && break
+            [ "$i" -ge "$MW" ] && { echo "$name SKIPPED: $a MB free, needs $need"; skip=$((skip + 1)); return; }; sleep 3; done
+        local x=(); [ $arm = plain ] && x=(--no-mtp-spec)
+        env "${ev[@]}" bash tools/memguard.sh timeout 600 "$B" -m "$file" --temp 0 "$@" "${x[@]}" > "$OUT/$name.$arm.txt" 2> "$OUT/$name.$arm.err" && [ -s "$OUT/$name.$arm.txt" ] ||
+            { echo "$name FAIL: the $arm run: $(tail -1 "$OUT/$name.$arm.err")"; fail=$((fail + 1)); return; }
+    done
+    if cmp -s "$OUT/$name.guess.txt" "$OUT/$name.plain.txt"; then echo "$name ok: same text with and without guesses"; pass=$((pass + 1))
+    else echo "$name FAIL: guesses change the text, $(cmp "$OUT/$name.guess.txt" "$OUT/$name.plain.txt" 2>&1 | sed 's/.*differ: //')"; fail=$((fail + 1)); fi
+}
+both qwen4-guess   2000 "$Q4" "${SMALL[@]}" FOLD8_NPU_GDN=0 -- --engram "$EN" -c 1024 -n 250 -p "$REP"
+both dory-guess    3300 "$DO" -- -c 1024 -n 300 -p "$REP"
+both gemma-guess   4300 "$G4" GEMMA_DRAFT=7 GEMMA_PMIN=0.4 -- -c 1024 -n 300 -p "$REP"
+both inkling-guess 4300 "$I2" -- -c 1024 -n 150 -p "$REP"
 echo "passed $pass, failed $fail, skipped $skip"
 [ $fail -eq 0 ]

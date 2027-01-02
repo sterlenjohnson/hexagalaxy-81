@@ -59,6 +59,7 @@ $(TDIR)/test_engine: tools/test_engine.c src/engine.c src/engine.h src/jrule.c s
 $(TDIR)/test_media: tools/test_media.c src/media.c $(HDR)
 	$(CC) $(TCFLAGS) -ffunction-sections -fdata-sections -o $@ $< -Wl,--gc-sections -lm -ldl
 $(TDIR)/test_cli: tools/test_cli.sh fold8
+	@mkdir -p $(@D)
 	cp $< $@
 	chmod +x $@
 

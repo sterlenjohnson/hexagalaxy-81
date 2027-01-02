@@ -1,8 +1,8 @@
-dory a7e330641be6
-dory-npu 0529412977b6
-gemma-e4b 86c4b9ca8188
+dory 24849cc98e4a
+dory-npu 24849cc98e4a
+gemma-e4b 0c15c2c75758
 gemma-long 4ea96b87a693
-gemma-npu b2a55f9b58fc
+gemma-npu 4f2284c568a9
 inkling 47c59d4b2da3
 qwen4-cpu 562c56cff327
 qwen4-long 80a2c531a2d5

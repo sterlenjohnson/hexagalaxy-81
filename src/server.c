@@ -355,6 +355,7 @@ static const char *srv_find_crlf(const char *p, size_t n) {
 }
 
 #define SRV_REQ_DEADLINE_S 30.0
+#define SRV_MAX_CHUNK_LINE 1024u      /* chunk size and extensions */
 
 static ssize_t srv_recv_until(int fd, void *buf, size_t n, double deadline) {
     for (;;) {
@@ -382,18 +383,28 @@ static int srv_recv_raw(int fd, sb_t *raw, double deadline) {
     return 0;
 }
 
+/* Receive until the line at pos is complete; NULL after max bytes without CRLF. Only new bytes are
+ * searched: a client that sends one byte at a time must not make us scan everything again each time. */
+static const char *srv_recv_line(int fd, sb_t *raw, size_t pos, size_t max, double deadline) {
+    size_t from = pos;
+    for (;;) {
+        if (pos > raw->len) return NULL;
+        const char *crlf = raw->len > from ? srv_find_crlf(raw->data + from, raw->len - from) : NULL;
+        if (crlf) return (size_t)(crlf - raw->data) - pos > max ? NULL : crlf;
+        if (raw->len - pos > max) return NULL;
+        if (raw->len > pos) from = raw->len - 1;      /* the last byte can be the CR */
+        if (srv_recv_raw(fd, raw, deadline)) return NULL;
+    }
+}
+
 /* Consume the optional trailer section after the zero-sized chunk.  The last
  * chunk line is followed by zero or more trailer fields and an empty line;
  * requiring an immediately empty line rejects valid HTTP/1.1 requests. */
 static int srv_consume_trailers(int fd, sb_t *raw, size_t *pos, double deadline) {
     size_t used = 0;
     for (;;) {
-        if (*pos > raw->len) return -1;
-        const char *crlf = NULL;
-        while (!(crlf = srv_find_crlf(raw->data + *pos, raw->len - *pos))) {
-            if (raw->len - *pos > SRV_MAX_HDR) return -1;
-            if (srv_recv_raw(fd, raw, deadline)) return -1;
-        }
+        const char *crlf = srv_recv_line(fd, raw, *pos, SRV_MAX_HDR - 2, deadline);
+        if (!crlf) return -1;
         const size_t line = (size_t)(crlf - (raw->data + *pos));
         if (line > SRV_MAX_HDR - 2 || used > SRV_MAX_HDR - 2 - line) return -1;
         used += line + 2;
@@ -419,9 +430,10 @@ static int read_http_req(int fd, http_req_t *req) {
         }
         ssize_t r = srv_recv_until(fd, buf + len, 4096, deadline);
         if (r <= 0) { free(buf); return -1; }
+        const size_t from = len > 3 ? len - 3 : 0;    /* the new bytes, and an end split across two reads */
         len += (size_t)r;
         buf[len] = '\0';
-        hend = (char *)memmem(buf, len, "\r\n\r\n", 4);
+        hend = (char *)memmem(buf + from, len - from, "\r\n\r\n", 4);
     }
     size_t hlen = (size_t)(hend - buf);
     if (memchr(buf, '\0', hlen)) { free(buf); return -1; }
@@ -477,12 +489,8 @@ static int read_http_req(int fd, http_req_t *req) {
         sb_init(&out);
         size_t pos = 0;
         for (;;) {
-            if (pos > raw.len) goto chunk_fail;
-            const char *crlf = NULL;
-            while (!(crlf = srv_find_crlf(raw.data + pos, raw.len - pos))) {
-                if (srv_recv_raw(fd, &raw, deadline)) goto chunk_fail;
-                if (pos > raw.len) goto chunk_fail;
-            }
+            const char *crlf = srv_recv_line(fd, &raw, pos, SRV_MAX_CHUNK_LINE, deadline);
+            if (!crlf) goto chunk_fail;
             size_t csz;
             if (srv_parse_chunk_size(raw.data + pos, crlf, &csz) || csz > SRV_MAX_BODY) goto chunk_fail;
             pos = (size_t)(crlf - raw.data) + 2;
@@ -631,10 +639,6 @@ static int srv_json_has_nul_except(const jval_t *v, const jval_t *const *allow, 
         }
     }
     return 0;
-}
-
-static int srv_json_has_nul(const jval_t *v) {
-    return srv_json_has_nul_except(v, NULL, 0);
 }
 
 /* Stop sequences are matched with explicit lengths, so they may contain NUL.
