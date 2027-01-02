@@ -260,13 +260,11 @@ static inline __attribute__((always_inline)) void p8_run_i8(uint32_t type, const
                         s[0][r] = vmlaq_s32(vmlaq_s32(s[0][r], u, q6u[r]), v, q6v[r]);
                     } else if (!q4) {
                         int32x4_t z = vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u8(vqtbl1q_u8(scq, dup[r])), 24), 24);
-                        int32x4_t u = vaddq_s32(vdotq_s32(vdotq_s32(o, vqtbl1q_s8(nl, c0), x0), vqtbl1q_s8(nl, c1), x1),
-                                                vdotq_s32(vdotq_s32(o, vqtbl1q_s8(nl, c2), x2), vqtbl1q_s8(nl, c3), x3));
+                        int32x4_t u = vdotq_s32(vdotq_s32(vdotq_s32(vdotq_s32(o, vqtbl1q_s8(nl, c0), x0), vqtbl1q_s8(nl, c1), x1), vqtbl1q_s8(nl, c2), x2), vqtbl1q_s8(nl, c3), x3);
                         s[0][r] = vmlaq_s32(s[0][r], u, z);
                     } else {
                         int32x4_t z = vreinterpretq_s32_u8(vqtbl1q_u8(scq, dup[r]));
-                        int32x4_t u = vaddq_s32(vusdotq_s32(vusdotq_s32(o, c0, x0), c1, x1),
-                                                vusdotq_s32(vusdotq_s32(o, c2, x2), c3, x3));
+                        int32x4_t u = vusdotq_s32(vusdotq_s32(vusdotq_s32(vusdotq_s32(o, c0, x0), c1, x1), c2, x2), c3, x3);
                         s[0][r] = vmlaq_s32(s[0][r], u, z);
                     }
                 }

@@ -931,26 +931,17 @@ void q4_f32_to_bf16(const float *x, uint16_t *out, uint64_t n) {
 }
 
 /* bf16 weights x bf16 activations, 8 elements per vbfdotq_f32 (f32 lane
- * accumulation), scalar f32 tail. 4x unrolled accumulators hide 3-4 cycle
- * vbfdotq_f32 latency. */
+ * accumulation), scalar f32 tail. See quant.h for the numerics caveat.
+ * The one-token, two-token and hi+lo kernels all sum one vector per token and
+ * part, in order. Unrolling one of them alone changes its rounding, and
+ * speculative output then differs from plain output (test_token_exact). */
 __attribute__((target("bf16")))
 float q4_dot_row_bf16(const void *row, const uint16_t *xb, uint64_t n) {
-    const uint8_t *p = (const uint8_t *)row;
-    const uint8_t *x = (const uint8_t *)xb;
-    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+    const uint8_t *p = (const uint8_t *)row, *x = (const uint8_t *)xb;
+    float32x4_t acc = vdupq_n_f32(0.0f);
     uint64_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        a0 = vbfdotq_f32(a0, vld1q_bf16((const bfloat16_t *)(p + 2 * i)),      vld1q_bf16((const bfloat16_t *)(x + 2 * i)));
-        a1 = vbfdotq_f32(a1, vld1q_bf16((const bfloat16_t *)(p + 2 * i + 16)), vld1q_bf16((const bfloat16_t *)(x + 2 * i + 16)));
-        a2 = vbfdotq_f32(a2, vld1q_bf16((const bfloat16_t *)(p + 2 * i + 32)), vld1q_bf16((const bfloat16_t *)(x + 2 * i + 32)));
-        a3 = vbfdotq_f32(a3, vld1q_bf16((const bfloat16_t *)(p + 2 * i + 48)), vld1q_bf16((const bfloat16_t *)(x + 2 * i + 48)));
-    }
-    float32x4_t acc = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
-    for (; i + 8 <= n; i += 8) {
-        bfloat16x8_t w = vld1q_bf16((const bfloat16_t *)(p + 2 * i));
-        bfloat16x8_t xv = vld1q_bf16((const bfloat16_t *)(x + 2 * i));
-        acc = vbfdotq_f32(acc, w, xv);
-    }
+    for (; i + 8 <= n; i += 8)
+        acc = vbfdotq_f32(acc, vld1q_bf16((const bfloat16_t *)(p + 2 * i)), vld1q_bf16((const bfloat16_t *)(x + 2 * i)));
     float s = vaddvq_f32(acc);
     for (; i < n; i++)
         s += bf16_to_f32(ld16(p + 2 * i)) * bf16_to_f32(ld16(x + 2 * i));
@@ -962,23 +953,12 @@ void q4_dot_row_bf16_t2(const void *row, const uint16_t *xb0, const uint16_t *xb
                         uint64_t n, float *o0, float *o1) {
     const uint8_t *p = (const uint8_t *)row;
     const uint8_t *x0p = (const uint8_t *)xb0, *x1p = (const uint8_t *)xb1;
-    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, b0 = a0, b1 = a0;
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0;
     uint64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        bfloat16x8_t w0 = vld1q_bf16((const bfloat16_t *)(p + 2 * i));
-        bfloat16x8_t w1 = vld1q_bf16((const bfloat16_t *)(p + 2 * i + 16));
-        a0 = vbfdotq_f32(a0, w0, vld1q_bf16((const bfloat16_t *)(x0p + 2 * i)));
-        a1 = vbfdotq_f32(a1, w0, vld1q_bf16((const bfloat16_t *)(x1p + 2 * i)));
-        b0 = vbfdotq_f32(b0, w1, vld1q_bf16((const bfloat16_t *)(x0p + 2 * i + 16)));
-        b1 = vbfdotq_f32(b1, w1, vld1q_bf16((const bfloat16_t *)(x1p + 2 * i + 16)));
-    }
-    a0 = vaddq_f32(a0, b0); a1 = vaddq_f32(a1, b1);
     for (; i + 8 <= n; i += 8) {
         bfloat16x8_t w = vld1q_bf16((const bfloat16_t *)(p + 2 * i));
-        bfloat16x8_t x0 = vld1q_bf16((const bfloat16_t *)(x0p + 2 * i));
-        bfloat16x8_t x1 = vld1q_bf16((const bfloat16_t *)(x1p + 2 * i));
-        a0 = vbfdotq_f32(a0, w, x0);
-        a1 = vbfdotq_f32(a1, w, x1);
+        a0 = vbfdotq_f32(a0, w, vld1q_bf16((const bfloat16_t *)(x0p + 2 * i)));
+        a1 = vbfdotq_f32(a1, w, vld1q_bf16((const bfloat16_t *)(x1p + 2 * i)));
     }
     float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1);
     for (; i < n; i++) {
@@ -2159,10 +2139,12 @@ kq8_i8_t1_body(const int q5, const uint8_t *w0, const uint8_t *w1,
         else km_unpack16_pair(w0 + 4, w1 + 4, &U0, &U1);
         uint16x8_t m0w = vmovl_u8(vget_high_u8(U0)), m1w = vmovl_u8(vget_high_u8(U1));
         float32x4_t bl = vld1q_f32(bs), bh = vld1q_f32(bs + 4);
-        mv0 = vfmaq_n_f32(mv0, vfmaq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(m0w))), bl),
-                                         vcvtq_f32_u32(vmovl_u16(vget_high_u16(m0w))), bh), dm0);
-        mv1 = vfmaq_n_f32(mv1, vfmaq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(m1w))), bl),
-                                         vcvtq_f32_u32(vmovl_u16(vget_high_u16(m1w))), bh), dm1);
+        /* same operations in the same order as kq8_i8x2_body: a token must not depend on
+         * whether it is computed alone or while checking a guess (test_token_exact) */
+        mv0 = vfmaq_f32(vfmaq_f32(mv0, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(m0w))), dm0), bl),
+                        vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(m0w))), dm0), bh);
+        mv1 = vfmaq_f32(vfmaq_f32(mv1, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(m1w))), dm1), bl),
+                        vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(m1w))), dm1), bh);
         uint16x8_t s0w = vmovl_u8(vget_low_u8(U0)), s1w = vmovl_u8(vget_low_u8(U1));
         float32x4_t yl = vld1q_f32(dy), yh = vld1q_f32(dy + 4);
         float32x4_t S0l = vmulq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(s0w))), d0), yl);

@@ -19,6 +19,12 @@
 
 static int argmax(const float *l, int n) { int b = 0; for (int i = 1; i < n; i++) if (l[i] > l[b]) b = i; return b; }
 
+static float *row_buf(size_t n) {       /* logit rows, kept for the life of the process */
+    float *p = malloc(n * sizeof *p);
+    if (!p) { fprintf(stderr, "out of memory\n"); abort(); }
+    return p;
+}
+
 /* ---------- JSON rules: the usual choice is checked first, everything else only when it does not fit ---------- */
 typedef int (*draw_fn)(engine *e, float *logits, sampler *s, const int *hist, int pos);
 static int fits(engine *e, int id) {
@@ -121,7 +127,7 @@ static int q4_step(engine *e, sampler *s, int *hist, int pos, int room, int *don
             if (!ok) { qwen4_spec_reject(m, hist[pos]); hist[pos + 1] = a; *done = pos + 1; if (e->gov) cpu_gov_pace_token(e->gov, *done); return 1; }
             if (engine_stops(e, a)) { *done = pos + 2; if (e->gov) cpu_gov_pace_token(e->gov, *done); return 1; }
             const int b = ruled(e, q4_draw, qwen4_logits(m), s, hist, pos + 2);
-            if (b < 0) return -1;
+            if (b < 0) { qwen4_spec_reject(m, hist[pos]); return -1; }   /* both rows are in the recurrent state */
             *done = pos + 2;
             hist[pos + 2] = b;
             if (e->gov) cpu_gov_pace_token(e->gov, *done);
@@ -141,7 +147,7 @@ static size_t q4_rows(engine *e, int dir, int from, int to, void *b) { return qw
 static size_t q4_trim(engine *e, size_t bytes) { return qwen4_cache_shrink(((q4e *)e->m)->m, bytes); }
 void engine_qwen4(engine *e, qwen4_model *m, int spec) {
     static q4e q; const tokenizer *t = qwen4_tokenizer(m);
-    q.m = m; q.row0 = malloc(sizeof(float) * (size_t)qwen4_n_vocab(m));
+    q.m = m; q.row0 = row_buf((size_t)qwen4_n_vocab(m));
     *e = (engine){ .m = &q, .fmt = { .kind = CHAT_QWEN, .tok = t }, .arch = "qwen4exp", .kv_type = qwen4_kv_type_name(m), .kv_bytes = qwen4_kv_bytes(m),
         .n_ctx = qwen4_n_ctx(m), .n_vocab = qwen4_n_vocab(m), .spec = spec && qwen4_spec_ok(m), .eos = { t->id_im_end, t->id_eot }, .n_eos = 2,
         .read = q4_read, .sample = q4_sample, .step = q4_step, .back = q4_back, .state = q4_state, .rows = q4_rows, .trim = q4_trim, .pool = qwen4_pool(m) };
@@ -226,7 +232,7 @@ static size_t gm_rows(engine *e, int dir, int from, int to, void *b) { return ge
 static void gm_stats(engine *e, int n) { gemma_stats(((gme *)e->m)->m, n); }
 void engine_gemma(engine *e, gemma *m, int n_ctx, int spec) {
     static gme g; const tokenizer *t = gemma_tokenizer(m); const char *pm = getenv("GEMMA_PMIN"); const int V = gemma_n_vocab(m);
-    g.m = m; g.rows = malloc(sizeof(float) * (size_t)V * ENGINE_STEP); g.last = malloc(sizeof(float) * (size_t)V);
+    g.m = m; g.rows = row_buf((size_t)V * ENGINE_STEP); g.last = row_buf((size_t)V);
     g.nd = env_n("GEMMA_DRAFT", gemma_from_flash(m) ? 7 : 4); if (g.nd > 7) g.nd = 7;         /* a pass that reads flash costs the same for eight tokens */
     g.plook = spec && g.nd > 0;
     g.flash = gemma_from_flash(m);
@@ -292,7 +298,7 @@ static size_t dr_rows(engine *e, int dir, int from, int to, void *b) { return do
 static void dr_stats(engine *e, int n) { dory_stats(((dre *)e->m)->m, n); }
 void engine_dory(engine *e, dory *m, int n_ctx, int spec) {
     static dre d; const int V = dory_n_vocab(m); const char *pm = getenv("DORY_PMIN");
-    d.m = m; d.rows = malloc(sizeof(float) * (size_t)V * ENGINE_STEP); d.last = malloc(sizeof(float) * (size_t)V);
+    d.m = m; d.rows = row_buf((size_t)V * ENGINE_STEP); d.last = row_buf((size_t)V);
     d.nd = env_n("DORY_DRAFT", 0); if (d.nd > 7) d.nd = 7;
     d.plook = spec;
     d.pmin = pm && *pm ? (float)atof(pm) : 0.0f;
@@ -361,7 +367,7 @@ static void ik_stats(engine *e, int n) { ink2_stats(((ike *)e->m)->m, n); }
 static size_t ik_trim(engine *e, size_t bytes) { return ink2_cache_shrink(((ike *)e->m)->m, bytes); }
 void engine_ink2(engine *e, ink2 *m, int spec) {
     static ike k; const int V = ink2_n_vocab(m);
-    k.m = m; k.rows = malloc(sizeof(float) * (size_t)V * ENGINE_STEP); k.last = malloc(sizeof(float) * (size_t)V);
+    k.m = m; k.rows = row_buf((size_t)V * ENGINE_STEP); k.last = row_buf((size_t)V);
     k.fixed = env_n("INK2_DRAFT", -1); if (k.fixed > 7) k.fixed = 7;
     *e = (engine){ .m = &k, .fmt = { .kind = CHAT_INKLING, .tok = ink2_tokenizer(m) }, .arch = "inkling2", .kv_type = "f16", .kv_bytes = ink2_kv_bytes(m),
         .n_ctx = ink2_n_ctx(m), .n_vocab = V, .spec = spec, .eos = { ink2_eos(m) }, .n_eos = 1,

@@ -284,6 +284,27 @@ int gpu_requested(int cli_flag) {
     return s && *s && strcmp(s, "0") != 0;
 }
 
+/* Heat caps the clocks of both processors, and the GPU falls further: at 160 of 1300 MHz its attention took
+ * 3.2 s where a cool one took 0.4 s, and reading fell to half. At full clocks it is only ~20% ahead of the CPU
+ * here, so it is used while its share of the full clock is at least 0.8 of the CPU's. --gpu-strict never asks. */
+static long first_number(const char *path) {
+    char b[64]; const int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    const ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return 0;
+    b[n] = 0; return strtol(b, NULL, 10);
+}
+static int gpu_too_hot(void) {
+    if (gpu_strict()) return 0;
+    static long gpu_full, cpu_full;
+    if (!gpu_full) { gpu_full = first_number("/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies") / 1000000; if (gpu_full <= 0) gpu_full = -1; }
+    if (!cpu_full) { cpu_full = first_number("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq"); if (cpu_full <= 0) cpu_full = -1; }
+    const long gpu = first_number("/sys/class/kgsl/kgsl-3d0/max_clock_mhz"), cpu = first_number("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq");
+    if (gpu <= 0 || cpu <= 0 || gpu_full < 0 || cpu_full < 0) return 0;      /* unknown: as before */
+    if (5.0 * (double)gpu / (double)gpu_full >= 4.0 * (double)cpu / (double)cpu_full) return 0;
+    static int said;
+    if (!said) { said = 1; fprintf(stderr, "gpu: heat holds it at %ld of %ld MHz, the CPU takes over until that ends\n", gpu, gpu_full); }
+    return 1;
+}
+
 /* ---- OpenCL dynamic loader ---- */
 
 static void *sym(const char *name) {
@@ -1760,6 +1781,7 @@ int gpu_attn_prefill_start(const float *Q, const uint16_t *K, const uint16_t *V,
     if (!Q || !K || !V || !lo || !cnt || dev.attn_inflight) return 0;
     if (T < 1 || H < 1 || KV < 1 || (H % KV) != 0 || D < 64 || D > 512 || (D & 63) || cap < 1)
         return 0;
+    if (gpu_too_hot()) return 0;
     if (dev_init() != 0 || !dev.io.buf || !dev.io.va) return 0;
 
     int klen = 0;

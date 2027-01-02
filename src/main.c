@@ -276,7 +276,7 @@ static void usage(void) {
         "                          (f32 binary, len x n_vocab) over the prompt, exit\n"
         "      --top-logits        print top-20 prefill logits after generation setup\n"
         "      --gpu               enable Adreno GPU offload (auto-bootstraps OpenCL ICD;\n"
-        "                          FlashAttention prefill on Gemma4/Dory2, dense GEMM when --npu-mm 0,\n"
+        "                          FlashAttention prefill on Gemma4/Dory2, dense GEMM with FOLD8_GPU_MM=1,\n"
         "                          and Qwen4 head/attention/SSM/PLE/router/experts)\n"
         "      --gpu-strict        no silent CPU fallback; fail if a tensor type is unsupported\n"
         "                          (also FOLD8_GPU_STRICT=1; implies --gpu)\n"

@@ -387,6 +387,7 @@ struct qwen4_model {
     float *spec_snap;
     float *spec_snap2;   /* post-row checkpoints written during verify: row r at r*spec_ck_stride */
     int spec_ck_rows;    /* rows checkpointed by the next verify batch (1, or 2 for T=3) */
+    int spec_ck_cap;     /* checkpoints spec_snap2 has room for */
     size_t spec_ck_stride;
     float *mtp_h1;       /* row-1 residual of a T=3 verify */
     int spec_prev1, spec_prev2;
@@ -1336,7 +1337,9 @@ static int q4_t1_chunk_add(q4_t1 *t1, size_t want) {
             t1->rpc_bytes += cs;
             return 0;
         }
+        if (cs == want) break;
         cs >>= 1;
+        if (cs < want) cs = want;   /* the caller copies `want` bytes into it */
     }
     return -1;
 }
@@ -3191,6 +3194,7 @@ static int alloc_state(qwen4_model *m) {
             int gk = ks && !strcmp(ks, "auto") ? 4 : q4_env_int("FOLD8_MTP_K", 1);
             size_t nck = gk > 4 ? 4 : gk < 2 ? 2 : (size_t) gk;
             m->spec_snap2 = (float *)xcalloc(snap_elems ? nck * snap_elems : 1, 4);
+            m->spec_ck_cap = (int)nck;
         }
         m->spec_ck_stride = snap_elems;
         m->spec_ck_rows = 1;
@@ -3700,7 +3704,7 @@ void qwen4_free(qwen4_model *m) {
     free(m->shexp_gate); free(m->shexp_up); free(m->shexp_hidden); free(m->shexp_down);
     free(m->rope_cos); free(m->rope_sin);
     free(m->x_bf16); free(m->x_bf16_lo);
-    free(m->x_i8); free(m->x_hl); free(m->x_sx); free(m->x_bsum); free(m->x_sx8); free(m->x_bsum8); free(m->x_i8p);
+    free(m->x_i8); free(m->x_i8_lo); free(m->x_hl); free(m->x_sx); free(m->x_bsum); free(m->x_sx8); free(m->x_bsum8); free(m->x_i8p);
     for (int e = 0; e < m->n_kq_dsc; e++) free((void *) m->kq_dsc[e].dsc);
     free(m->mtp_res); free(m->mtp_h); free(m->mtp_h0); free(m->mtp_h_norm);
     free(m->mtp_e_norm); free(m->mtp_eh_in); free(m->mtp_logits);
@@ -4060,7 +4064,8 @@ static void mm_note(qwen4_model *m, const int *tok, int T, int pos0) {
         for (int p = 0; p < m->c.n_ctx; p++) mm_pos[p] = (mm_place){ p, p, p, p + 1 };
     }
     for (int t = 0; t < T; t++) {
-        int p = pos0 + t, b = p > 0 ? mm_pos[p - 1].next : 0; if (p >= m->c.n_ctx) return;
+        const int p = pos0 + t; if (p >= m->c.n_ctx) return;
+        int b = p > 0 ? mm_pos[p - 1].next : 0;
         if (tok[t] < MEDIA_ID) { mm_pos[p] = (mm_place){ b, b, b, b + 1 }; continue; }
         int w, h, i = media_place(tok[t] - MEDIA_ID, &w, &h); if (i > 0 && p > 0) b = mm_pos[p - 1].t;
         /* inside the picture `next` already points past it */
@@ -10473,7 +10478,7 @@ int qwen4_eval_verify_k(qwen4_model *m, const int *tokens, int T, int pos0, floa
     q4_batch *B = &m->B;
     static float *hx = NULL;
     if (!hx) hx = (float *) malloc(sizeof(float) * 5 * (size_t) c->n_embd);
-    if (!qwen4_spec_ok(m) || !hx || T < 1 || T > 5) return -1;
+    if (!qwen4_spec_ok(m) || !hx || T < 1 || T > 5 || T - 1 > m->spec_ck_cap) return -1;
     if (T == 1) {   /* no guess worth checking: plain forward */
         qwen4_eval_seq(m, tokens, 1, pos0);
         memcpy(out, m->logits, (size_t) c->n_vocab * sizeof(float));

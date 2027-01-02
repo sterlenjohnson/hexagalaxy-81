@@ -38,9 +38,22 @@ static int request(const char *wire, size_t len, http_req_t *req) {
     return rc;
 }
 
-static void expect_ok(const char *name, const char *wire, const char *want) {
+/* one byte per receive: every line end is split across two reads */
+static int request_bytes(const char *wire, size_t len, http_req_t *req) {
+    memset(req, 0, sizeof(*req));
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds)) return -2;
+    for (size_t i = 0; i < len; i++) if (send(fds[1], wire + i, 1, MSG_DONTWAIT) != 1) { close(fds[0]); close(fds[1]); return -2; }
+    shutdown(fds[1], SHUT_WR);
+    const int rc = read_http_req(fds[0], req);
+    close(fds[0]);
+    close(fds[1]);
+    return rc;
+}
+
+static void expect_ok_how(const char *name, const char *wire, const char *want, int bytes) {
     http_req_t req;
-    const int rc = request(wire, strlen(wire), &req);
+    const int rc = bytes ? request_bytes(wire, strlen(wire), &req) : request(wire, strlen(wire), &req);
     if (rc == -2) {
         fprintf(stderr, "FAIL %s: test socket setup failed\n", name);
         failures++;
@@ -53,6 +66,8 @@ static void expect_ok(const char *name, const char *wire, const char *want) {
     }
     free(req.body);
 }
+
+static void expect_ok(const char *name, const char *wire, const char *want) { expect_ok_how(name, wire, want, 0); expect_ok_how(name, wire, want, 1); }
 
 static void expect_bad(const char *name, const char *wire) {
     http_req_t req;
@@ -93,14 +108,14 @@ static void check_numeric_options(void) {
 static void check_nul_and_stops(void) {
     const char *nested = "{\"messages\":[{\"role\":\"user\",\"content\":\"a\\u0000b\"}]}";
     jval_t *o = j_parse(nested, strlen(nested));
-    if (!o || !srv_json_has_nul(o) || !srv_json_request_has_nul(o)) {
+    if (!o || !srv_json_has_nul_except(o, NULL, 0) || !srv_json_request_has_nul(o)) {
         fprintf(stderr, "FAIL nested embedded NUL was not rejected\n");
         failures++;
     }
     j_free(o);
     const char *ordinary = "{\"prompt\":\"ordinary text\"}";
     o = j_parse(ordinary, strlen(ordinary));
-    if (!o || srv_json_has_nul(o) || srv_json_request_has_nul(o)) {
+    if (!o || srv_json_has_nul_except(o, NULL, 0) || srv_json_request_has_nul(o)) {
         fprintf(stderr, "FAIL ordinary string rejected\n");
         failures++;
     }
@@ -178,6 +193,11 @@ int main(void) {
     expect_ok("chunk trailers", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\nX-Trailer: value\r\nAnother: yes\r\n\r\n", "A");
     expect_ok("empty chunks", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "");
 
+    {   /* a chunk-size line without an end is refused early, not searched again on every read */
+        static char w[8192]; const int h = snprintf(w, sizeof w, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;");
+        memset(w + h, 'x', 4000); memcpy(w + h + 4000, "\r\nA\r\n0\r\n\r\n", 13);
+        expect_bad("long chunk line", w);
+    }
     expect_bad("negative chunk", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n-1\r\nX");
     expect_bad("chunk overflow", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFF\r\n");
     expect_bad("chunk junk", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1x\r\nA\r\n0\r\n\r\n");

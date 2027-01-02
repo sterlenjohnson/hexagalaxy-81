@@ -33,7 +33,7 @@ static int make_file(const char *path, const unsigned char *data, size_t len) {
     return close(fd);
 }
 
-static void *aligned_alloc(size_t len) {
+static void *page_alloc(size_t len) {
     void *p = NULL;
     if (posix_memalign(&p, 4096, len) != 0) return NULL;
     return p;
@@ -59,7 +59,7 @@ int main(void) {
 
     enum { DATA_LEN = 8192 };
     unsigned char *data = malloc(DATA_LEN);
-    unsigned char *dst = aligned_alloc(8192);
+    unsigned char *dst = page_alloc(8192);
     if (!data || !dst) {
         fprintf(stderr, "allocation failed\n");
         return 1;

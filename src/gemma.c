@@ -135,11 +135,17 @@ static void attn_whole(void *a, int tid, int nt, int n) {
     }
     if (buf != sbuf) free(buf);
 }
-/* few tokens, long context: split the positions as well */
+/* Few tokens: split the positions as well. The borders depend on nothing but the number of positions a token
+ * sees, so a token gets the same bits alone, in a batch that checks guesses, and with any number of threads. */
+enum { ATT_FEW = 8, ATT_MAXCH = 16 };
+static inline int n_chunks(int cnt) { const int c = (cnt + 31) / 32; return c < 1 ? 1 : c > ATT_MAXCH ? ATT_MAXCH : c; }
+static inline int n_seen(const ajob *J, int t) { return J->pos[t] - first_pos(J, t) + 1 + J->G; }
 static void attn_chunk(void *a, int tid, int nt, int n) {
     (void)tid; (void)nt; (void)n; ajob *J = a; const int D = J->D, phase = J->phase; int u;
     while ((u = atomic_fetch_add_explicit(&J->next, 1, memory_order_relaxed)) < J->ng * J->T * J->nch) {
-        const int g = u / J->nch, c = u % J->nch; int t, h0, kh; const int nq = grp(J, g, &t, &h0, &kh), lo = first_pos(J, t), cnt = J->pos[t] - lo + 1 + J->G, c0 = (int)((long)cnt * c / J->nch), c1 = (int)((long)cnt * (c + 1) / J->nch);
+        const int g = u / J->nch, c = u % J->nch; int t, h0, kh; const int nq = grp(J, g, &t, &h0, &kh), lo = first_pos(J, t), cnt = n_seen(J, t), nch = n_chunks(cnt);
+        if (c >= nch) continue;                              /* another token of the batch sees more positions */
+        const int c0 = (int)((long)cnt * c / nch), c1 = (int)((long)cnt * (c + 1) / nch);
         float *s[4]; for (int h = 0; h < nq; h++) s[h] = J->s + ((size_t)g * 4 + h) * J->smax + c0;
         if (phase == 1) { float *mx = J->mx + (size_t)u * 4; for (int h = 0; h < nq; h++) mx[h] = -1e30f; score(nq, J->qh + ((size_t)t * J->H + h0) * D, J->S, kh, lo + c0, c1 - c0, s, mx); }
         else { float *o = J->part + (size_t)u * 4 * D; memset(o, 0, sizeof(float) * (size_t)nq * D); for (int h = 0; h < nq; h++) J->sum[(size_t)u * 4 + h] = expsum(s[h], c1 - c0, J->mx[(size_t)g * J->nch * 4 + h]); mix(nq, J->S, kh, lo + c0, c1 - c0, s, o); }
@@ -181,19 +187,20 @@ static void attend(gemma *m, const layer *L, const layer *S, const float *q, flo
         }
     }
     J.qh = sget(m, (size_t)T * H * D * 2); for (size_t i = 0; i < (size_t)T * H * D; i += 8) vst1q_f16(J.qh + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(q + i)), vcvt_f16_f32(vld1q_f32(q + i + 4))));
-    if (hi || J.ng * T >= 3 * m->nth || pos[T - 1] < 24) { atomic_store(&J.next, 0); pool_run(m->pool, attn_whole, &J, m->nth); m->sused = mark; return; }
-    J.nch = (2 * m->nth + J.ng * T - 1) / (J.ng * T); const int nu = J.ng * T * J.nch;
+    if (hi || T > ATT_FEW) { atomic_store(&J.next, 0); pool_run(m->pool, attn_whole, &J, m->nth); m->sused = mark; return; }
+    J.nch = 1; for (int t = 0; t < T; t++) { const int c = n_chunks(n_seen(&J, t)); if (c > J.nch) J.nch = c; }
+    const int nu = J.ng * T * J.nch;
     J.s = sgetf(m, (size_t)J.ng * T * 4 * J.smax); J.mx = sgetf(m, (size_t)nu * 4); J.sum = sgetf(m, (size_t)nu * 4); J.part = sgetf(m, (size_t)nu * 4 * D);
     J.phase = 1; atomic_store(&J.next, 0); pool_run(m->pool, attn_chunk, &J, m->nth);
-    for (int g = 0; g < J.ng * T; g++) for (int h = 0; h < 4; h++) { float *x = J.mx + (size_t)g * J.nch * 4 + h; for (int c = 1; c < J.nch; c++) if (x[4 * c] > x[0]) x[0] = x[4 * c]; }
+    for (int g = 0; g < J.ng * T; g++) { const int nch = n_chunks(n_seen(&J, g / J.ng)); for (int h = 0; h < 4; h++) { float *x = J.mx + (size_t)g * J.nch * 4 + h; for (int c = 1; c < nch; c++) if (x[4 * c] > x[0]) x[0] = x[4 * c]; } }
     J.phase = 2; atomic_store(&J.next, 0); pool_run(m->pool, attn_chunk, &J, m->nth);
     for (int g = 0; g < J.ng * T; g++) {
-        int t, h0, kh; const int nq = grp(&J, g, &t, &h0, &kh);
+        int t, h0, kh; const int nq = grp(&J, g, &t, &h0, &kh), nch = n_chunks(n_seen(&J, t));
         for (int h = 0; h < nq; h++) {
-            float s = 0; for (int c = 0; c < J.nch; c++) s += J.sum[((size_t)g * J.nch + c) * 4 + h];
+            float s = 0; for (int c = 0; c < nch; c++) s += J.sum[((size_t)g * J.nch + c) * 4 + h];
             float *y = o + ((size_t)t * H + h0 + h) * D; memset(y, 0, sizeof(float) * (size_t)D);
-            for (int c = 0; c < J.nch; c++) { const float *p = J.part + (((size_t)g * J.nch + c) * 4 + h) * D; for (int i = 0; i < D; i++) y[i] += p[i]; }
-            s = 1.0f / s; for (int i = 0; i < D; i++) y[i] *= s;
+            for (int c = 0; c < nch; c++) { const float *p = J.part + (((size_t)g * J.nch + c) * 4 + h) * D; for (int i = 0; i < D; i++) y[i] += p[i]; }
+            s = s > 0 ? 1.0f / s : 0; for (int i = 0; i < D; i++) y[i] *= s;
         }
     }
     m->sused = mark;
@@ -211,6 +218,18 @@ static void rotate(float *x, const float *cs, int D) {
 }
 static void rope_table(const float *f, int pos, float *cs, int D) { const int h = D / 2; for (int i = 0; i < h; i++) { const float a = (float)pos * f[i]; cs[i] = cosf(a); cs[h + i] = sinf(a); } }
 enum { V_INPUT, V_PLE, V_NORM, V_QKV, V_ATT, V_GELU, V_FFN, V_PGATE, V_PADD };
+/* x = (x + rmsnorm(y, w)) * scale in one pass. Multiply and add stay separate operations: fusing
+ * them changes the last bit, and with it near-tie words (tools/regress.txt) */
+static void add_normed(float *x, const float *y, const float *w, int E, float eps, float scale) {
+    const float k = 1.0f / sqrtf(dotf(y, y, E) / (float)E + eps);
+    const float32x4_t vk = vdupq_n_f32(k), vs = vdupq_n_f32(scale);
+    int i = 0;
+    for (; i + 4 <= E; i += 4) {
+        const float32x4_t v = vmulq_f32(vmulq_f32(vld1q_f32(y + i), vk), vld1q_f32(w + i));
+        vst1q_f32(x + i, vmulq_f32(vaddq_f32(vld1q_f32(x + i), v), vs));
+    }
+    for (; i < E; i++) { const float v = y[i] * k * w[i]; x[i] = (x[i] + v) * scale; }
+}
 static void vec_worker(void *a, int tid, int nt, int n_) {
     vjob *J = a; gemma *m = J->m; const layer *L = J->L; const int E = J->E, F = J->F, P = m->P;
     for (int t = n_ * tid / nt; t < n_ * (tid + 1) / nt; t++) {
@@ -237,67 +256,27 @@ static void vec_worker(void *a, int tid, int nt, int n_) {
             }
             break; }
         case V_ATT: {
-            /* Fused NEON: rmsnorm(y, pan) -> x += y (tracking sum(x^2)) -> n = x * k_fn * fn */
+            /* rmsnorm(y, pan), x += y, n = rmsnorm(x, fn) in two passes. The sum of x^2 is collected on the
+             * way with dotf's four accumulators, so the result has the bits of the separate steps */
             const float ky = 1.0f / sqrtf(dotf(y, y, E) / (float)E + m->eps);
             const float32x4_t vky = vdupq_n_f32(ky);
-            float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
-            const float *pan = L->pan, *fn = L->fn;
+            float32x4_t s[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
+            const float *pan = L->pan;
             int i = 0;
-            for (; i + 8 <= E; i += 8) {
-                float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(y + i), vky), vld1q_f32(pan + i));
-                float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(pan + i + 4));
-                float32x4_t x0 = vaddq_f32(vld1q_f32(x + i), y0);
-                float32x4_t x1 = vaddq_f32(vld1q_f32(x + i + 4), y1);
-                vst1q_f32(x + i, x0); vst1q_f32(x + i + 4, x1);
-                s0 = vfmaq_f32(s0, x0, x0); s1 = vfmaq_f32(s1, x1, x1);
+            for (; i + 16 <= E; i += 16) for (int k = 0; k < 4; k++) {
+                const int q = i + 4 * k;
+                const float32x4_t v = vaddq_f32(vld1q_f32(x + q), vmulq_f32(vmulq_f32(vld1q_f32(y + q), vky), vld1q_f32(pan + q)));
+                vst1q_f32(x + q, v); s[k] = vfmaq_f32(s[k], v, v);
             }
-            float ss = vaddvq_f32(vaddq_f32(s0, s1));
-            for (; i < E; i++) { x[i] += y[i] * ky * pan[i]; ss += x[i] * x[i]; }
+            float ss = vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
+            for (; i < E; i++) { const float v = y[i] * ky * pan[i]; x[i] += v; ss += x[i] * x[i]; }
             const float kx = 1.0f / sqrtf(ss / (float)E + m->eps);
-            const float32x4_t vkx = vdupq_n_f32(kx);
-            i = 0;
-            for (; i + 8 <= E; i += 8) {
-                vst1q_f32(n + i,     vmulq_f32(vmulq_f32(vld1q_f32(x + i),     vkx), vld1q_f32(fn + i)));
-                vst1q_f32(n + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vkx), vld1q_f32(fn + i + 4)));
-            }
-            for (; i < E; i++) n[i] = x[i] * kx * fn[i];
+            for (i = 0; i < E; i++) n[i] = x[i] * kx * L->fn[i];
             break; }
         case V_GELU: gelu_mul(J->g + (size_t)t * F, J->u + (size_t)t * F, F); break;
-        case V_FFN: {
-            const float ky = 1.0f / sqrtf(dotf(y, y, E) / (float)E + m->eps);
-            const float32x4_t vky = vdupq_n_f32(ky);
-            const float *pfn = L->pfn;
-            if (!J->ple) {
-                const float32x4_t vsc = vdupq_n_f32(L->scale);
-                int i = 0;
-                for (; i + 8 <= E; i += 8) {
-                    float32x4_t x0 = vfmaq_f32(vld1q_f32(x + i),     vmulq_f32(vld1q_f32(y + i),     vky), vld1q_f32(pfn + i));
-                    float32x4_t x1 = vfmaq_f32(vld1q_f32(x + i + 4), vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(pfn + i + 4));
-                    vst1q_f32(x + i, vmulq_f32(x0, vsc)); vst1q_f32(x + i + 4, vmulq_f32(x1, vsc));
-                }
-                for (; i < E; i++) x[i] = (x[i] + y[i] * ky * pfn[i]) * L->scale;
-            } else {
-                int i = 0;
-                for (; i + 8 <= E; i += 8) {
-                    vst1q_f32(x + i,     vfmaq_f32(vld1q_f32(x + i),     vmulq_f32(vld1q_f32(y + i),     vky), vld1q_f32(pfn + i)));
-                    vst1q_f32(x + i + 4, vfmaq_f32(vld1q_f32(x + i + 4), vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(pfn + i + 4)));
-                }
-                for (; i < E; i++) x[i] += y[i] * ky * pfn[i];
-            }
-            break; }
+        case V_FFN: add_normed(x, y, L->pfn, E, m->eps, J->ple ? 1.0f : L->scale); break;
         case V_PGATE: gelu_mul(J->g + (size_t)t * P, J->ple + (size_t)t * P * m->nl, P); break;
-        case V_PADD: {
-            const float ky = 1.0f / sqrtf(dotf(y, y, E) / (float)E + m->eps);
-            const float32x4_t vky = vdupq_n_f32(ky), vsc = vdupq_n_f32(L->scale);
-            const float *ppn = L->ppn;
-            int i = 0;
-            for (; i + 8 <= E; i += 8) {
-                float32x4_t x0 = vfmaq_f32(vld1q_f32(x + i),     vmulq_f32(vld1q_f32(y + i),     vky), vld1q_f32(ppn + i));
-                float32x4_t x1 = vfmaq_f32(vld1q_f32(x + i + 4), vmulq_f32(vld1q_f32(y + i + 4), vky), vld1q_f32(ppn + i + 4));
-                vst1q_f32(x + i, vmulq_f32(x0, vsc)); vst1q_f32(x + i + 4, vmulq_f32(x1, vsc));
-            }
-            for (; i < E; i++) x[i] = (x[i] + y[i] * ky * ppn[i]) * L->scale;
-            break; }
+        case V_PADD: add_normed(x, y, L->ppn, E, m->eps, L->scale); break;
         }
     }
 }
@@ -542,7 +521,7 @@ gemma *gemma_load(const char *path, const char *draft, int n_ctx, int threads, i
     m->nth = threads; m->n_ctx = n_ctx; m->batch = batch > n_ctx ? n_ctx : batch; m->pool = pool_create(threads); m->fd_g = open(path, O_RDONLY | O_CLOEXEC); m->pk = 2;
     if (envi("FOLD8_NPU_MM", 1) && envi("FOLD8_GEMMA_NPU", 1) && npu_mm_init_staged() == 0) {
         m->npu_on = 1;
-        m->npu_mint = envi("FOLD8_NPU_MM_MINT", 16);
+        m->npu_mint = envi("FOLD8_NPU_MM_MINT", RT_NPU_MINT);
         if (m->batch == 256 && n_ctx >= 512) m->batch = 512;
     }
     if (gpu_requested(0)) {
